@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-thread-join"
+description = "Waiting for a thread to end and passing on its panic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

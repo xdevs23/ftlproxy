@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-backend-hello-delay"
+description = "The delay of the replies of the vhost-user device to Hello, for tests of the guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-backend.workspace = true
+ftlproxy-mutex-lock.workspace = true

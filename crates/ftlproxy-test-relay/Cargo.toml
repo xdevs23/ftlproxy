@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-test-relay"
+description = "The relay of the forwarder with the hooks that tests of the guest need: delayed replies to Hello and delayed calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+ftlproxy-backend.workspace = true
+ftlproxy-backend-hello-delay.workspace = true
+ftlproxy-exec = { workspace = true, features = ["emulated"] }
+ftlproxy-exec-held.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-relay.workspace = true
+ftlproxy-report.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,26 @@
+{
+  "guests": "/nix/store/sglif499j7m86vgzwqijnvii5rdbcpc6-ftlproxy-host-guests.json",
+  "backend": {
+    "program": "/nix/store/60xrs0xiafjk4jmqc5m7cyb4izjbpa53-ftlproxy-test-relay-0.1.0/bin/ftlproxy-test-relay",
+    "args": []
+  },
+  "probe": "/nix/store/cfq1dgslv6ydzaz8y2p4zwdd817lmx67-ftlproxy-probe-0.1.0/bin/ftlproxy-probe",
+  "setup": {
+    "kernel": "k7_2",
+    "module": "/nix/store/nsyddrih89k56kx72hv37pr0n51g08am-ftlproxy-module-7.2.11/lib/modules/7.2.11/extra/ftlproxy.ko",
+    "residency": "mirrored",
+    "executor": "emulated:/nix/store/1wq0zpc938mi79xw1plys0ssxpzmcypq-ftlproxy-batch-sources/tests/snapshots/small-vram.json"
+  },
+  "plans": [
+    {
+      "path": "/nix/store/1wq0zpc938mi79xw1plys0ssxpzmcypq-ftlproxy-batch-sources/tests/plans/exec.toml",
+      "guest": {
+        "closure": "base",
+        "memory_mib": 2048,
+        "cpus": 4,
+        "timeout_seconds": 300,
+        "arguments": []
+      }
+    }
+  ]
+}

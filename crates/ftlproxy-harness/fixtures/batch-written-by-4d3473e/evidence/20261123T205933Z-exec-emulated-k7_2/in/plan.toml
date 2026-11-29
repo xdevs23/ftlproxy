@@ -1,0 +1,41 @@
+hello = "answered"
+
+[identity]
+vendor = 32902
+device = 57867
+revision = 0
+class = 196608
+subsystem_vendor = 32902
+subsystem_device = 4352
+driver = "xe"
+driver_desc = "Intel Xe2 Graphics"
+driver_major = 1
+driver_minor = 1
+driver_patch = 0
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+hold_open = []
+exists = []
+absent = []
+kernel_log = []
+
+[[step]]
+name = "device nodes"
+hold_open = []
+exists = []
+absent = []
+kernel_log = []
+
+[step.action.run]
+command = ["udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render"]
+status = 0
+stdout = []
+stderr = []
+
+[step.action.run.json]
+
+[step.action.run.json_matches]
+
+[step.action.run.identity]

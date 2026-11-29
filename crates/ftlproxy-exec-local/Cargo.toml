@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-exec-local"
+description = "The executor that runs the host side of forwarded calls on a render node of this machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "mm", "std"] }
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+ftlproxy-core.workspace = true
+ftlproxy-exec-objects.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-thread-join.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-walk.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+zerocopy.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

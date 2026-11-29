@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+kernel = "stable"
+memory = 2048
+cpus = 4
+
+[[batches]]
+name = "base"
+closure = "base"
+residency = "mirrored"
+plans = ["tests/plans/enumeration.toml", "tests/plans/exec.toml"]
+
+[[batches]]
+name = "nixos"
+closure = "nixos"
+residency = "direct"
+plans = [
+  "tests/plans/enumeration.toml",
+  "tests/plans/exec.toml",
+  "tests/plans/vulkan.toml",
+  "tests/plans/levelzero.toml",
+  "tests/plans/guest-memory.toml",
+]

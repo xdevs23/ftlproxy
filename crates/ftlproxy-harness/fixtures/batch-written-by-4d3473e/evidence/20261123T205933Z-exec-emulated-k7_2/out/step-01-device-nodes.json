@@ -1,0 +1,14 @@
+{
+  "step": "device nodes",
+  "ok": true,
+  "failures": [],
+  "seconds": 0.005162284,
+  "evidence": {
+    "run": {
+      "status": 0,
+      "stdout": "",
+      "stderr": "",
+      "timed_out": false
+    }
+  }
+}

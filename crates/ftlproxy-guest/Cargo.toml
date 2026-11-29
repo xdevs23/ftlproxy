@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+[package]
+name = "ftlproxy-guest"
+description = "Guest logic of the forwarder that runs without kernel services"
+version.workspace = true
+edition.workspace = true
+license = "GPL-2.0-only OR GPL-3.0-only"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-vm.workspace = true
+ftlproxy-walk.workspace = true
+ftlproxy-wire.workspace = true
+zerocopy.workspace = true

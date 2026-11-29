@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-log"
+description = "The JSON-lines log of the host programs: its events, the events that a plan expects and its writer to a file or to standard error"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+time = { workspace = true, features = ["serde-well-known"] }
+ftlproxy-core = { workspace = true, features = ["serde"] }
+ftlproxy-causes.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_results = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+let_underscore_must_use = "deny"
+
+[workspace.dependencies]
+ash = "=0.38.0"
+clap = { version = "=4.6.7", features = ["derive"] }
+glow = "=0.18.0"
+khronos-egl = { version = "=6.0.0", features = ["dynamic"] }
+libc = "=0.2.191"
+libloading = "=0.8.9"
+maud = "=0.27.0"
+nix = "=0.31.3"
+opencl3 = "=0.12.3"
+png = "=0.18.1"
+quote = "=1.0.47"
+regex = "=1.13.1"
+rustix = "=1.1.6"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+tempfile = "=3.27.0"
+time = "=0.3.55"
+toml = "=0.9.12"
+vhost = "=0.17.0"
+vhost-user-backend = "=0.23.0"
+virtio-bindings = "=0.2.7"
+virtio-queue = "=0.18.0"
+vm-memory = "=0.18.0"
+vmm-sys-util = "=0.15.0"
+vsock = "=0.5.4"
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client"] }
+wayland-protocols-misc = { version = "=0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+ftlproxy-backend = { path = "crates/ftlproxy-backend" }
+ftlproxy-backend-hello-delay = { path = "crates/ftlproxy-backend-hello-delay" }
+ftlproxy-backend-objects = { path = "crates/ftlproxy-backend-objects" }
+ftlproxy-backend-region = { path = "crates/ftlproxy-backend-region" }
+ftlproxy-backend-region-fake = { path = "crates/ftlproxy-backend-region-fake" }
+ftlproxy-backend-tests = { path = "crates/ftlproxy-backend-tests" }
+ftlproxy-causes = { path = "crates/ftlproxy-causes" }
+ftlproxy-clcompute = { path = "crates/ftlproxy-clcompute" }
+ftlproxy-compute = { path = "crates/ftlproxy-compute" }
+ftlproxy-core = { path = "crates/ftlproxy-core" }
+ftlproxy-desktop = { path = "crates/ftlproxy-desktop" }
+ftlproxy-exec = { path = "crates/ftlproxy-exec" }
+ftlproxy-exec-emulated = { path = "crates/ftlproxy-exec-emulated" }
+ftlproxy-exec-held = { path = "crates/ftlproxy-exec-held" }
+ftlproxy-exec-local = { path = "crates/ftlproxy-exec-local" }
+ftlproxy-exec-objects = { path = "crates/ftlproxy-exec-objects" }
+ftlproxy-exec-snapshot = { path = "crates/ftlproxy-exec-snapshot" }
+ftlproxy-exec-tests = { path = "crates/ftlproxy-exec-tests" }
+ftlproxy-exec-transport = { path = "crates/ftlproxy-exec-transport" }
+ftlproxy-exec-wrappers = { path = "crates/ftlproxy-exec-wrappers" }
+ftlproxy-executor = { path = "crates/ftlproxy-executor" }
+ftlproxy-forward-tests = { path = "crates/ftlproxy-forward-tests" }
+ftlproxy-guest = { path = "crates/ftlproxy-guest" }
+ftlproxy-guest-shares = { path = "crates/ftlproxy-guest-shares" }
+ftlproxy-gltest = { path = "crates/ftlproxy-gltest" }
+ftlproxy-harness = { path = "crates/ftlproxy-harness" }
+ftlproxy-host-driver = { path = "crates/ftlproxy-host-driver" }
+ftlproxy-hostd = { path = "crates/ftlproxy-hostd" }
+ftlproxy-init = { path = "crates/ftlproxy-init" }
+ftlproxy-levelzero = { path = "crates/ftlproxy-levelzero" }
+ftlproxy-log = { path = "crates/ftlproxy-log" }
+ftlproxy-mutex-lock = { path = "crates/ftlproxy-mutex-lock" }
+ftlproxy-media = { path = "crates/ftlproxy-media" }
+ftlproxy-out-dir = { path = "crates/ftlproxy-out-dir" }
+ftlproxy-plan = { path = "crates/ftlproxy-plan" }
+ftlproxy-plan-tests = { path = "crates/ftlproxy-plan-tests" }
+ftlproxy-probe = { path = "crates/ftlproxy-probe" }
+ftlproxy-qemu = { path = "crates/ftlproxy-qemu" }
+ftlproxy-relay = { path = "crates/ftlproxy-relay" }
+ftlproxy-relay-launcher = { path = "crates/ftlproxy-relay-launcher" }
+ftlproxy-render-nodes = { path = "crates/ftlproxy-render-nodes" }
+ftlproxy-report = { path = "crates/ftlproxy-report" }
+ftlproxy-residency = { path = "crates/ftlproxy-residency" }
+ftlproxy-residency-direct = { path = "crates/ftlproxy-residency-direct" }
+ftlproxy-residency-mirrored = { path = "crates/ftlproxy-residency-mirrored" }
+ftlproxy-spirv = { path = "crates/ftlproxy-spirv" }
+ftlproxy-test-relay = { path = "crates/ftlproxy-test-relay" }
+ftlproxy-thread-join = { path = "crates/ftlproxy-thread-join" }
+ftlproxy-uapi = { path = "crates/ftlproxy-uapi" }
+ftlproxy-uapi-xe = { path = "crates/ftlproxy-uapi-xe" }
+ftlproxy-vendors = { path = "crates/ftlproxy-vendors" }
+ftlproxy-vendors-tests = { path = "crates/ftlproxy-vendors-tests" }
+ftlproxy-vhost-test-frontend = { path = "crates/ftlproxy-vhost-test-frontend" }
+ftlproxy-vkcompute = { path = "crates/ftlproxy-vkcompute" }
+ftlproxy-vkdraw = { path = "crates/ftlproxy-vkdraw" }
+ftlproxy-vklist = { path = "crates/ftlproxy-vklist" }
+ftlproxy-vkray = { path = "crates/ftlproxy-vkray" }
+ftlproxy-vkray-interface = { path = "crates/ftlproxy-vkray-interface" }
+ftlproxy-vm = { path = "crates/ftlproxy-vm" }
+ftlproxy-vulkan = { path = "crates/ftlproxy-vulkan" }
+ftlproxy-walk = { path = "crates/ftlproxy-walk" }
+ftlproxy-wire = { path = "crates/ftlproxy-wire" }
+ftlproxy-xe = { path = "crates/ftlproxy-xe" }
+ftlproxy-xe-host = { path = "crates/ftlproxy-xe-host" }
+ftlproxy-xe-memtest = { path = "crates/ftlproxy-xe-memtest" }
+ftlproxy-xe-self-test = { path = "crates/ftlproxy-xe-self-test" }
+ftlproxy-zecompute = { path = "crates/ftlproxy-zecompute" }
+zerocopy = { version = "=0.8.63", features = ["derive"] }

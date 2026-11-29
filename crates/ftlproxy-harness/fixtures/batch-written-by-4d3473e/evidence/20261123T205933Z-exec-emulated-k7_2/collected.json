@@ -1,0 +1,49 @@
+{
+  "observation": {
+    "skipped": [
+      {
+        "step": "work on the GPU",
+        "requires": [
+          "work"
+        ]
+      }
+    ],
+    "console": {
+      "records": [
+        {
+          "step": "device presented",
+          "ok": true,
+          "received": "2026-11-23T20:59:42.021875077Z"
+        },
+        {
+          "step": "device nodes",
+          "ok": true,
+          "received": "2026-11-23T20:59:42.047710755Z"
+        }
+      ],
+      "fatal": [],
+      "init": {
+        "secs": 6,
+        "nanos": 341226499
+      },
+      "first_record": {
+        "secs": 8,
+        "nanos": 772376099
+      }
+    },
+    "ending": {
+      "timed_out": false,
+      "exit_status": 0,
+      "total": {
+        "secs": 9,
+        "nanos": 19966238
+      }
+    },
+    "relay": {
+      "exited": 0
+    },
+    "vm_actions": null
+  },
+  "executor": "emulated:/nix/store/1wq0zpc938mi79xw1plys0ssxpzmcypq-ftlproxy-batch-sources/tests/snapshots/small-vram.json",
+  "host_log": null
+}

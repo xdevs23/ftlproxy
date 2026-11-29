@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "transport function"
+action = "transport_device"
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "reset with a mapped object"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--objects", "vram-open", "--rebind", "{transport}",
+  "/dev/dri/by-path/pci-{presented}-render",
+]
+[step.action.run.json]
+"/steps/2/size" = 65536
+"/steps/5/step" = "write_pattern"
+"/steps/6/step" = "vm_destroy"
+"/steps/7/step" = "rebind"
+
+[[step]]
+name = "device presented after the reset"
+action = "presented_device"
+
+[[step]]
+name = "device nodes after the reset"
+action.run = { command = ["udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render"] }
+
+[[step]]
+name = "queries after the reset"
+[step.action.run]
+command = ["ftlproxy-probe", "queries", "--executor", "node:/dev/dri/by-path/pci-{presented}-render"]
+[step.action.run.identity]
+"/identity/pci/vendor" = "vendor"
+"/identity/pci/device" = "device"
+"/identity/drm/name" = "driver"

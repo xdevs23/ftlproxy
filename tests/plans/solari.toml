@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "Solari on Vulkan"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-solari-probe", "--out", "/out/solari"]
+json = { "/adapter/backend" = "vulkan", "/outcome" = "passed" }
+identity = { "/adapter/vendor" = "vendor", "/adapter/device" = "device" }
+json_files = ["/end/image"]
+[[step.relay_log]]
+event = "call"
+nr = 0x49

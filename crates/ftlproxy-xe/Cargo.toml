@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+[package]
+name = "ftlproxy-xe"
+description = "Walks, registries, rewrites and the guest driver of the xe uAPI"
+version.workspace = true
+edition.workspace = true
+license = "GPL-2.0-only OR GPL-3.0-only"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-uapi-xe.workspace = true
+ftlproxy-wire.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+ftlproxy-walk.workspace = true

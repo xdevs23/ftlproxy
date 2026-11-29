@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+functions = [
+  "zeInitDrivers",
+  "zeDeviceGet",
+  "zeDeviceGetProperties",
+  "zeDevicePciGetPropertiesExt",
+  "zeDeviceGetCommandQueueGroupProperties",
+  "zeContextCreate",
+  "zeContextDestroy",
+  "zeCommandListCreateImmediate",
+  "zeCommandListDestroy",
+  "zeCommandListHostSynchronize",
+  "zeCommandListAppendMemoryCopy",
+  "zeCommandListAppendLaunchKernel",
+  "zeModuleCreate",
+  "zeModuleDestroy",
+  "zeModuleBuildLogGetString",
+  "zeModuleBuildLogDestroy",
+  "zeKernelCreate",
+  "zeKernelDestroy",
+  "zeKernelSetArgumentValue",
+  "zeKernelSetGroupSize",
+  "zeKernelSuggestGroupSize",
+  "zeMemAllocHost",
+  "zeMemAllocDevice",
+  "zeMemFree",
+]
+enums = [
+  "_ze_structure_type_t",
+  "_ze_init_driver_type_flag_t",
+  "_ze_device_type_t",
+  "_ze_module_format_t",
+  "_ze_command_queue_mode_t",
+  "_ze_command_queue_flag_t",
+  "_ze_command_queue_group_property_flag_t",
+]

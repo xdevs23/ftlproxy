@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-relay"
+description = "The vhost-user device of the forwarder for one VM, backed by an executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rustix = { workspace = true, features = ["net", "std"] }
+ftlproxy-backend.workspace = true
+ftlproxy-causes.workspace = true
+ftlproxy-exec.workspace = true
+ftlproxy-exec-wrappers.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-residency.workspace = true
+ftlproxy-residency-direct.workspace = true
+ftlproxy-residency-mirrored.workspace = true
+ftlproxy-vendors = { workspace = true, features = ["host"] }
+ftlproxy-wire.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+vhost = { workspace = true, features = ["vhost-user-frontend"] }
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+vmm-sys-util.workspace = true
+ftlproxy-core.workspace = true
+ftlproxy-exec-snapshot.workspace = true
+ftlproxy-vhost-test-frontend.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }

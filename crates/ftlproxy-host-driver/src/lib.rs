@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::error::Error;
+use std::ffi::c_void;
+use std::fmt;
+use std::num::NonZeroU64;
+use std::ops::Range as Span;
+use std::os::unix::thread::RawPthread;
+use std::ptr;
+use std::sync::Arc;
+
+use ftlproxy_core::driver::Condition;
+use ftlproxy_core::host::HostVendor;
+use ftlproxy_log::CountedEngine;
+use ftlproxy_wire::{Called, Errno};
+
+use bind::{BindCompletion, BindError, MemoryBindError, MemoryBinder};
+use copy::{CopyEngine, CopyFailure};
+use region::RegionSizeError;
+
+pub mod bind;
+pub mod copy;
+pub mod device_file;
+mod errno;
+pub mod region;
+pub mod sweep;
+pub mod unknown_device;
+
+pub use errno::{wire_errno, wire_errno_from_raw};
+
+pub trait DeviceFile {
+    /// # Safety
+    ///
+    /// `arg` must point to the argument struct of `cmd`, and every pointer in it to memory that
+    /// the command may read or write, for as long as the ioctl runs.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error number of the ioctl.
+    unsafe fn ioctl(&self, cmd: u32, arg: *mut c_void) -> Result<(), Errno>;
+}
+
+pub trait Node: DeviceFile + Send + Sync {
+    /// # Errors
+    ///
+    /// Fails when the object cannot be mapped.
+    fn map(&self, handle: u32, size: u64) -> Result<Arc<dyn Mapped>, Errno>;
+
+    /// # Errors
+    ///
+    /// Fails when the thread cannot be signalled.
+    fn interrupt(&self, thread: RawPthread) -> Result<(), Errno>;
+}
+
+pub trait Mapped: Send + Sync {
+    /// # Errors
+    ///
+    /// Fails if the memory cannot be reached.
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Errno>;
+
+    /// # Errors
+    ///
+    /// Fails if the memory cannot be reached.
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), Errno>;
+
+    fn address(&self, offset: usize) -> u64;
+}
+
+/// # Safety
+///
+/// `arg` must be the argument struct of `cmd`, and every pointer in it must point to memory that
+/// the command may read or write, for as long as the ioctl runs.
+///
+/// # Panics
+///
+/// Panics unless `arg` has the size that `cmd` encodes.
+///
+/// # Errors
+///
+/// Fails with the error number of the ioctl.
+pub unsafe fn call<T: ?Sized>(file: &dyn DeviceFile, cmd: u32, arg: &mut T) -> Result<(), Errno> {
+    assert_eq!(
+        size_of_val(arg),
+        ftlproxy_uapi::ioc_size(cmd),
+        "the argument of {cmd:#x} has another size than its command"
+    );
+    // SAFETY: an ioctl takes its argument struct as a raw pointer, so it has no safe form. The
+    // pointer comes from the exclusive reference `arg`, so it is valid for reads and writes of
+    // the size that the command encodes while the ioctl runs, and the caller vouches that `arg` is
+    // the argument struct of `cmd` and for the pointers in it.
+    unsafe { file.ioctl(cmd, ptr::from_mut(arg).cast()) }
+}
+
+/// # Panics
+///
+/// Panics if the kernel reports a page of no bytes, or of more than a `u64` counts.
+#[must_use]
+pub fn page_size() -> NonZeroU64 {
+    let page = u64::try_from(rustix::param::page_size()).ok();
+    page.and_then(NonZeroU64::new)
+        .expect("the kernel reports a page of bytes that a u64 counts")
+}
+
+pub trait UserFenceWait: Send + Sync {
+    fn arm(&self);
+
+    fn disarm(&self);
+
+    /// # Safety
+    ///
+    /// The `u64` that the wait compares must remain readable for as long as the wait runs.
+    unsafe fn wait(&self, node: &dyn Node) -> WaitEnd;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitEnd {
+    Met,
+    Woken,
+    Disarmed,
+    QueueEnded(Errno),
+    Failed(Errno),
+}
+
+pub trait HostVendorDriver: HostVendor + HostDriver {}
+
+impl<T: HostVendor + HostDriver> HostVendorDriver for T {}
+
+/// # Errors
+///
+/// Fails with [`UnservedDriver`] when `pick` gives none.
+pub fn pick_vendor<V>(
+    name: &[u8],
+    pick: impl FnOnce(&[u8]) -> Option<V>,
+) -> Result<V, UnservedDriver> {
+    pick(name).ok_or_else(|| UnservedDriver {
+        drm_name: name.to_vec(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnservedDriver {
+    pub drm_name: Vec<u8>,
+}
+
+impl fmt::Display for UnservedDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = String::from_utf8_lossy(&self.drm_name);
+        write!(f, "the vendors do not support the DRM driver {name:?}")
+    }
+}
+
+impl Error for UnservedDriver {}
+
+pub trait HostDriver {
+    /// # Errors
+    ///
+    /// Fails with the error number of the driver.
+    fn mmap_offset(&self, node: &dyn Node, handle: u32) -> Result<u64, Errno>;
+
+    /// # Errors
+    ///
+    /// Fails with `EOPNOTSUPP` for a driver without such waits.
+    fn user_fence_wait(
+        &self,
+        addr: u64,
+        condition: Condition,
+        queue: Option<u32>,
+    ) -> Result<Arc<dyn UserFenceWait>, Errno>;
+
+    fn counted_engine(&self, name: &str) -> CountedEngine;
+
+    /// # Errors
+    ///
+    /// Fails with [`MemoryBindError`].
+    fn memory_binder(&self, node: &Arc<dyn Node>)
+    -> Result<Box<dyn MemoryBinder>, MemoryBindError>;
+
+    /// # Errors
+    ///
+    /// Fails with [`BindError`], refused with `EOPNOTSUPP` for a driver without binds of the host.
+    fn unbind(&self, node: &dyn Node, vm: u32, spans: &[Span<u64>]) -> Result<(), BindError>;
+
+    /// # Errors
+    ///
+    /// Fails with `EOPNOTSUPP` for a driver without binds that signal their completion.
+    fn bind_completion(&self, queue: Option<u32>) -> Result<Box<dyn BindCompletion>, Errno>;
+
+    /// # Errors
+    ///
+    /// Fails with the step of the opening that failed.
+    fn copy_engine(&self, node: &Arc<dyn Node>)
+    -> Result<Option<Box<dyn CopyEngine>>, CopyFailure>;
+
+    fn sweep(&self, call: &mut SessionCall<'_>);
+
+    /// # Errors
+    ///
+    /// Fails with [`RegionSizeError`].
+    fn shared_region_size(
+        &self,
+        call: &mut SessionCall<'_>,
+    ) -> Result<Option<NonZeroU64>, RegionSizeError>;
+}
+
+pub type SessionCall<'a> = dyn FnMut(u32, &[u8], &[u8]) -> Option<Called<Vec<u8>>> + 'a;

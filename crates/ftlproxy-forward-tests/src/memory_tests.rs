@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use core::num::NonZeroU64;
+
+use ftlproxy_guest::{UserMemory, forward};
+use ftlproxy_uapi::narrow;
+use ftlproxy_uapi_xe::*;
+use ftlproxy_wire::Errno;
+use ftlproxy_wire::session::{ObjectId, QueueId, VmId};
+use ftlproxy_xe::testing::{GEM_CREATE, VM_CREATE};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use self::file::GuestFile;
+use self::host::{Host, Sent};
+use crate::tests::{BASE, GUEST_PAGE_SIZE, Guest, Memory};
+
+mod binds;
+mod creates;
+mod execs;
+mod file;
+mod host;
+mod userptr;
+
+const FIRST_ID: u32 = 100;
+const VM: u32 = 7;
+const QUEUE: u32 = 9;
+const POINT: u64 = 3;
+
+struct Setup {
+    host: Host,
+    file: GuestFile,
+    memory: Memory,
+    page_size: NonZeroU64,
+}
+
+impl Setup {
+    fn new() -> Setup {
+        Setup {
+            host: Host::default(),
+            file: GuestFile::default(),
+            memory: Memory(vec![0; 0x1000]),
+            page_size: GUEST_PAGE_SIZE,
+        }
+    }
+
+    fn forward<T: IntoBytes + FromBytes>(&mut self, nr: u32, args: &mut T) -> Result<(), Errno> {
+        let Setup {
+            host,
+            file,
+            memory,
+            page_size,
+        } = self;
+        let args = args.as_mut_bytes();
+        let mut guest = Guest {
+            now: 0,
+            page_size: *page_size,
+        };
+        let result = forward::<_, _, _, _, Vec<u8>>(
+            &ftlproxy_xe::Xe,
+            host,
+            file,
+            memory,
+            &mut guest,
+            nr,
+            args,
+        );
+        file.held.clear();
+        file.mapped.clear();
+        result
+    }
+
+    fn write_at_base(&mut self, value: &(impl IntoBytes + Immutable + ?Sized)) {
+        self.memory.write(BASE, value.as_bytes()).unwrap();
+    }
+
+    fn sent(&self) -> &Sent {
+        self.host.sent.last().unwrap()
+    }
+
+    fn create(&mut self, size: u64) -> u32 {
+        let mut create = gem_create(size, 1, DRM_XE_GEM_CPU_CACHING_WB);
+        self.forward(GEM_CREATE, &mut create).unwrap();
+        create.handle
+    }
+
+    fn objects(&self, vm: u32) -> Vec<Option<ObjectId>> {
+        let mappings = self.file.vms[&VmId::new(vm).unwrap()].bindings.mappings();
+        mappings
+            .iter()
+            .map(|m| m.object.as_ref().map(|object| object.id))
+            .collect()
+    }
+
+    fn vm(&mut self, flags: u32) -> u32 {
+        let mut create = DrmXeVmCreate {
+            flags,
+            ..Default::default()
+        };
+        self.forward(VM_CREATE, &mut create).unwrap();
+        create.vm_id
+    }
+}
+
+fn id(raw: u32) -> ObjectId {
+    ObjectId::new(raw).unwrap()
+}
+
+fn gem_create(size: u64, placement: u32, cpu_caching: u32) -> DrmXeGemCreate {
+    DrmXeGemCreate {
+        size,
+        placement,
+        cpu_caching: narrow(cpu_caching),
+        ..Default::default()
+    }
+}
+
+fn bind_op(obj: u32, addr: u64, range: u64) -> DrmXeVmBindOp {
+    let mut op = DrmXeVmBindOp {
+        obj,
+        addr,
+        range,
+        op: DRM_XE_VM_BIND_OP_MAP,
+        ..Default::default()
+    };
+    op.anon_1.bindgen_union_field = [0];
+    op
+}
+
+fn bind(vm: u32, op: DrmXeVmBindOp, num_syncs: u32) -> DrmXeVmBind {
+    let mut bind = DrmXeVmBind {
+        vm_id: vm,
+        num_binds: 1,
+        num_syncs,
+        syncs: if num_syncs == 0 { 0 } else { BASE },
+        ..Default::default()
+    };
+    bind.anon_1 = zerocopy::transmute!(op);
+    bind
+}
+
+fn sync(type_: u32, flags: u32, handle: u64, value: u64) -> DrmXeSync {
+    let mut sync = DrmXeSync {
+        type_,
+        flags,
+        timeline_value: value,
+        ..Default::default()
+    };
+    sync.anon_1.bindgen_union_field = [handle];
+    sync
+}
+
+fn queue_id(raw: u32) -> QueueId {
+    QueueId::new(raw).unwrap()
+}

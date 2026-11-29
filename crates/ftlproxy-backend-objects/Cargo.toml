@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-backend-objects"
+description = "The objects of one session of the vhost-user device of the forwarder, with what the work of the GPU may use and change"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+ftlproxy-backend-region.workspace = true
+ftlproxy-core.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-residency.workspace = true
+ftlproxy-vm = { workspace = true, features = ["alloc"] }
+ftlproxy-walk.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+ftlproxy-uapi.workspace = true
+zerocopy.workspace = true

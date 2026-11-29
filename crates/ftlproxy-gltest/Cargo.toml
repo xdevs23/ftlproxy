@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-gltest"
+description = "Renders a scene with OpenGL in a surfaceless EGL context, checks the pixels, and reports as JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+plan-contract = []
+
+[dependencies]
+clap.workspace = true
+glow.workspace = true
+khronos-egl.workspace = true
+libloading.workspace = true
+png.workspace = true
+serde.workspace = true
+ftlproxy-compute.workspace = true
+ftlproxy-report.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

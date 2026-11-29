@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+include $(src)/../../kbuild/crates.mk
+
+obj-m := ftlproxy_core_check.o
+ftlproxy_core_check-y := check.o $(ftlproxy-crate-objs)
+
+RUSTFLAGS_check.o := $(ftlproxy-crate-externs) $(call ftlproxy_extern,ftlproxy_zerocopy)
+$(obj)/check.o: $(ftlproxy-crate-targets)

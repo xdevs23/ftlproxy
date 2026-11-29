@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "advertised codecs"
+requires = ["work"]
+action.run = { command = [
+  "vainfo", "--display", "drm", "--device", "/dev/dri/by-path/pci-{presented}-render",
+], stdout = ['^vainfo: Driver version: Intel iHD driver'] }
+
+[[step]]
+name = "decode"
+requires = ["work"]
+busy_engines = ["video_decode"]
+[step.action.run]
+command = [
+  "ftlproxy-media", "--device", "/dev/dri/by-path/pci-{presented}-render", "--out", "/out/media",
+  "decode",
+]
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+[[step.relay_log]]
+event = "call"
+nr = 0x49
+engine = "video_decode"
+
+[[step]]
+name = "encode"
+requires = ["work"]
+busy_engines = ["video_decode"]
+[step.action.run]
+command = [
+  "ftlproxy-media", "--device", "/dev/dri/by-path/pci-{presented}-render", "--out", "/out/media",
+  "encode", "--codec", "h264", "--codec", "hevc", "--codec", "vp9", "--codec", "av1",
+]
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+[[step.relay_log]]
+event = "call"
+nr = 0x49
+engine = "video_decode"
+
+[[step]]
+name = "transcode"
+requires = ["work"]
+busy_engines = ["video_decode"]
+[step.action.run]
+command = [
+  "ftlproxy-media", "--device", "/dev/dri/by-path/pci-{presented}-render", "--out", "/out/media",
+  "transcode", "--from", "hevc", "--to", "h264",
+]
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+[[step.relay_log]]
+event = "call"
+nr = 0x49
+engine = "video_decode"
+
+[[step]]
+name = "playback"
+requires = ["work"]
+busy_engines = ["video_decode"]
+[step.action.run]
+command = [
+  "ftlproxy-media", "--device", "/dev/dri/by-path/pci-{presented}-render", "--out", "/out/media",
+  "playback", "--codec", "h264",
+]
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+[[step.relay_log]]
+event = "call"
+nr = 0x49
+engine = "video_decode"

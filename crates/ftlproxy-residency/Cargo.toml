@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-residency"
+description = "The interface of the residencies of the backend, which set how the guest reaches the bytes of its objects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+ftlproxy-executor.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }

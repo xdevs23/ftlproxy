@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+
+#version 450
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, set = 0, binding = 0) buffer Values {
+    uint values[];
+};
+
+layout(push_constant) uniform Seed {
+    uint seed;
+};
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    values[index] = ~values[index] ^ seed;
+}

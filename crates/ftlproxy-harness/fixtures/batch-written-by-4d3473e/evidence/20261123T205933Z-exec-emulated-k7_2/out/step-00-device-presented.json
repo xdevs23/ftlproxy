@@ -1,0 +1,11 @@
+{
+  "step": "device presented",
+  "ok": true,
+  "failures": [],
+  "seconds": 0.000150091,
+  "evidence": {
+    "presented_device": {
+      "function": "0001:00:00.0"
+    }
+  }
+}

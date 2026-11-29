@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::num::NonZeroU64;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ftlproxy_core::walk::Completion;
+use ftlproxy_exec_objects::{Copier, Objects, SessionLog, Table};
+use ftlproxy_executor::{
+    CallError, Events, Executor, InProcessExecutor, InProcessSession, Session, errno,
+};
+use ftlproxy_host_driver::bind::MemoryBinder;
+use ftlproxy_host_driver::device_file::drm_version;
+use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor};
+use ftlproxy_log::{Event, Log};
+use ftlproxy_wire::session::{QueueId, SessionReply, SessionRequest};
+use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
+use rustix::fs::{Mode, OFlags};
+
+use fences::Fences;
+use in_process::BoundMemory;
+use node::RenderNode;
+pub use node::WakeSignal;
+pub use open_error::LocalOpenError;
+use watches::Watches;
+
+mod call;
+mod fences;
+mod in_process;
+mod node;
+mod open_error;
+mod usage;
+mod watches;
+
+use call::execute;
+
+pub struct Local<V> {
+    render: PathBuf,
+    wake: WakeSignal,
+    vendor: V,
+    driver: Vec<u8>,
+    sessions: AtomicU32,
+    log: Option<Arc<Log>>,
+}
+
+impl<V: HostVendorDriver> Local<V> {
+    /// # Errors
+    ///
+    /// Fails with [`LocalOpenError`] when the node cannot be opened, fails `DRM_IOCTL_VERSION`, or
+    /// `pick` gives no vendor for its driver.
+    pub fn open(
+        render: PathBuf,
+        wake: WakeSignal,
+        log: Option<Arc<Log>>,
+        pick: impl FnOnce(&[u8]) -> Option<V>,
+    ) -> Result<Local<V>, LocalOpenError> {
+        let node = open_node(&render).map_err(LocalOpenError::NodeUnopened)?;
+        let version = (drm_version(node.as_fd()))
+            .map_err(|errno| LocalOpenError::VersionUnread(ftlproxy_executor::io_error(errno)))?;
+        let vendor = pick_vendor(&version.name, pick).map_err(LocalOpenError::DriverUnserved)?;
+        Ok(Local {
+            render,
+            wake,
+            vendor,
+            driver: version.name,
+            sessions: AtomicU32::new(0),
+            log,
+        })
+    }
+
+    #[must_use]
+    pub fn vendor(&self) -> V {
+        self.vendor
+    }
+
+    /// # Errors
+    ///
+    /// Fails when the render node cannot be opened, or its device in sysfs cannot be resolved.
+    pub fn device(&self) -> io::Result<String> {
+        let device = fs::canonicalize(sysfs(&self.reopen()?.0)?)?;
+        let name = device
+            .file_name()
+            .ok_or_else(|| io::Error::other(format!("{} has no file name", device.display())))?;
+        Ok(name.to_string_lossy().into_owned())
+    }
+
+    fn reopen(&self) -> io::Result<(OwnedFd, DrmVersion<Vec<u8>>)> {
+        let fd = open_node(&self.render)?;
+        let version = drm_version(fd.as_fd()).map_err(ftlproxy_executor::io_error)?;
+        if version.name != self.driver {
+            return Err(ftlproxy_executor::io_error(Errno::ENODEV));
+        }
+        Ok((fd, version))
+    }
+
+    fn node(&self) -> io::Result<RenderNode<V>> {
+        RenderNode::new(self.reopen()?.0, self.wake, self.vendor)
+    }
+
+    fn session(&self, events: Events) -> Result<LocalSession<V>, Errno> {
+        let node = self.node().map_err(|error| errno(&error))?;
+        let id = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
+        let file = node.file().clone();
+        let log = self.log.clone();
+        Ok(LocalSession::new(
+            id,
+            self.vendor,
+            Arc::new(node),
+            file,
+            events,
+            log,
+            page_size(),
+        ))
+    }
+
+    fn read_identity(&self) -> io::Result<DeviceIdentity<Vec<u8>>> {
+        let (fd, drm) = self.reopen()?;
+        let mut pci_config = PciConfigHeader([0; _]);
+        File::open(sysfs(&fd)?.join("config"))?.read_exact(&mut pci_config.0)?;
+        Ok(DeviceIdentity { pci_config, drm })
+    }
+}
+
+impl<V: HostVendorDriver> Executor for Local<V> {
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+        self.read_identity().map_err(|error| errno(&error))
+    }
+
+    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+        Ok(Box::new(self.session(events)?))
+    }
+
+    fn health(&self) -> Health {
+        match self.reopen() {
+            Ok(_) => Health::Ok,
+            Err(_) => Health::Lost,
+        }
+    }
+
+    fn replies(&self) -> bool {
+        true
+    }
+
+    fn runs_work(&self) -> bool {
+        true
+    }
+}
+
+impl<V: HostVendorDriver> InProcessExecutor for Local<V> {
+    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+        Ok(Box::new(self.session(events)?))
+    }
+}
+
+pub struct LocalSession<V: HostVendorDriver> {
+    id: SessionId,
+    vendor: V,
+    watches: Watches<V>,
+    state: SessionState,
+    file: Arc<File>,
+    lost: bool,
+    log: Option<Arc<Log>>,
+}
+
+struct SessionState {
+    node: Arc<dyn Node>,
+    objects: Objects,
+    vms: HashMap<u32, Completion>,
+    queues: Table<Queue>,
+    fences: Fences,
+    memory: BoundMemory,
+    binder: Option<Box<dyn MemoryBinder>>,
+    lost: bool,
+    page: NonZeroU64,
+}
+
+struct Queue {
+    handle: u32,
+    completion: Completion,
+}
+
+impl SessionState {
+    fn new<V: HostVendorDriver>(
+        vendor: V,
+        node: Arc<dyn Node>,
+        events: Events,
+        log: Option<SessionLog>,
+        page: NonZeroU64,
+    ) -> SessionState {
+        let engine_node = node.clone();
+        let copier = Copier::new(move || vendor.copy_engine(&engine_node), log);
+        SessionState {
+            fences: Fences::new(node.clone(), events),
+            objects: Objects::new(copier),
+            memory: BoundMemory::new(vendor, node.clone()),
+            binder: None,
+            node,
+            vms: HashMap::new(),
+            queues: Table::default(),
+            lost: false,
+            page,
+        }
+    }
+
+    fn queue_handle(&self, queue: QueueId) -> Result<u32, Errno> {
+        Ok(self.queues.get(queue.get())?.handle)
+    }
+
+    fn signals_timeline(&self, queue: QueueId) -> Result<bool, Errno> {
+        Ok(self.queues.get(queue.get())?.completion == Completion::Syncobj)
+    }
+
+    fn add_vm(&mut self, vm: u32, completion: Completion) {
+        let _none_for_a_new_vm = self.vms.insert(vm, completion);
+    }
+
+    fn has_vm(&self, vm: u32) -> bool {
+        self.vms.contains_key(&vm)
+    }
+
+    fn close_vm(&mut self, vm: u32) {
+        let _closed_vm = self.vms.remove(&vm);
+        self.memory.release_vm(vm);
+    }
+
+    fn add_queue(&mut self, handle: u32, vm: u32) -> Result<QueueId, Errno> {
+        let completion = *self.vms.get(&vm).ok_or(Errno::EIO)?;
+        let id = self.queues.insert(Queue { handle, completion })?;
+        Ok(QueueId(id))
+    }
+
+    fn close_queue(&mut self, queue: QueueId) -> Result<(), Errno> {
+        let _closed_queue = self.queues.remove(queue.get());
+        self.fences.remove(queue)
+    }
+}
+
+impl<V: HostVendorDriver> LocalSession<V> {
+    #[must_use]
+    pub fn new(
+        id: SessionId,
+        vendor: V,
+        node: Arc<dyn Node>,
+        file: Arc<File>,
+        events: Events,
+        log: Option<Arc<Log>>,
+        page: NonZeroU64,
+    ) -> LocalSession<V> {
+        let copier_log = (log.clone()).map(|log| SessionLog { log, session: id });
+        LocalSession {
+            id,
+            vendor,
+            watches: Watches::new(vendor, node.clone(), events.clone()),
+            state: SessionState::new(vendor, node, events, copier_log, page),
+            file,
+            lost: false,
+            log,
+        }
+    }
+
+    fn lost(&mut self) -> bool {
+        self.lost |= self.state.lost || self.state.fences.failed();
+        self.lost
+    }
+}
+
+impl<V: HostVendorDriver> Session for LocalSession<V> {
+    fn id(&self) -> SessionId {
+        self.id
+    }
+
+    fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let reply = self.serve(request);
+        self.lost = matches!(reply, Err(CallError::Lost));
+        reply
+    }
+}
+
+impl<V: HostVendorDriver> Drop for LocalSession<V> {
+    fn drop(&mut self) {
+        if let Some(log) = &self.log {
+            log.write(Event::EngineBusy {
+                session: self.id.0,
+                counters: usage::engine_counters(&self.file, |name| {
+                    self.vendor.counted_engine(name)
+                }),
+            });
+        }
+    }
+}
+
+impl<V: HostVendorDriver> LocalSession<V> {
+    fn serve(
+        &mut self,
+        request: SessionRequest<&[u8]>,
+    ) -> Result<SessionReply<Vec<u8>>, CallError> {
+        let state = &mut self.state;
+        let node = &*state.node;
+        Ok(match request {
+            SessionRequest::Call { nr, args, segments } => {
+                SessionReply::Executed(execute(&self.vendor, nr, args, segments, state)?)
+            }
+            SessionRequest::Read(range) => SessionReply::Bytes(state.objects.read(node, range)?),
+            SessionRequest::Write(changes) => {
+                state.objects.write(node, changes)?;
+                SessionReply::Done
+            }
+            SessionRequest::ReadChanged(ranges) => {
+                SessionReply::Changes(state.objects.read_changed(node, ranges)?)
+            }
+            SessionRequest::Watch(watch) => {
+                let queue = (watch.queue.map(|queue| state.queue_handle(queue))).transpose()?;
+                let (mapping, size) = state.objects.mapping(node, watch.object)?;
+                self.watches.start(watch, queue, mapping, size)?;
+                SessionReply::Done
+            }
+            SessionRequest::WatchQueue(watch) => {
+                let queue = state.queue_handle(watch.queue)?;
+                self.watches.start_queue(watch.watch, queue)?;
+                SessionReply::Done
+            }
+            SessionRequest::CancelWatch { watch } => {
+                self.watches.cancel(watch)?;
+                SessionReply::Done
+            }
+        })
+    }
+}
+
+fn open_node(render: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDWR | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(render, flags, Mode::empty())?)
+}
+
+fn sysfs(node: &OwnedFd) -> io::Result<PathBuf> {
+    let rdev = rustix::fs::fstat(node)?.st_rdev;
+    let (major, minor) = (rustix::fs::major(rdev), rustix::fs::minor(rdev));
+    Ok(PathBuf::from(format!(
+        "/sys/dev/char/{major}:{minor}/device"
+    )))
+}
+
+fn queue_id(raw: u32) -> Result<QueueId, Errno> {
+    QueueId::new(raw).ok_or(Errno::ENOENT)
+}
+
+fn host_buffer(len: usize, sent: &[u8]) -> Result<Vec<u8>, Errno> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+    buffer.extend_from_slice(sent);
+    buffer.resize(len, 0);
+    Ok(buffer)
+}

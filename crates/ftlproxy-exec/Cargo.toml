@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-exec"
+description = "Executors that run the host side of forwarded calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+emulated = ["dep:ftlproxy-exec-emulated"]
+
+[dependencies]
+serde.workspace = true
+ftlproxy-exec-emulated = { workspace = true, optional = true }
+ftlproxy-exec-local.workspace = true
+ftlproxy-exec-snapshot.workspace = true
+ftlproxy-exec-transport.workspace = true
+ftlproxy-exec-wrappers.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-wire.workspace = true

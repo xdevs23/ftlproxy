@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+#![forbid(unsafe_code)]
+
+use std::convert::Infallible;
+use std::ffi::OsStr;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{self, Command, ExitCode, ExitStatus};
+
+use clap::builder::NonEmptyStringValueParser;
+use clap::{Args, Parser};
+use ftlproxy_qemu::{SocketPath, SocketPathError, TransportDevice};
+use ftlproxy_render_nodes::KernelDevices;
+use ftlproxy_report::print_failure;
+use launch_error::{LaunchError, SocketJournal};
+use nix::sys::signal::{SigSet, Signal};
+use relay::RelayProgram;
+use render_node::RenderNode;
+use transient_units::{
+    BUSCTL, HostChanges, JOURNALCTL, PKCHECK, SYSTEMD_RUN, ScopePermission, ServedVm,
+    manage_units_check_arguments, socket_journal_arguments,
+};
+use vm_name::VmName;
+
+mod launch_error;
+mod relay;
+mod render_node;
+#[cfg(test)]
+mod tests;
+mod transient_units;
+mod vm_name;
+
+#[derive(Parser)]
+#[command(about)]
+enum Cli {
+    /// Serves the VM until the launcher ends, as Ctrl-C ends it, and prints the -readconfig file of
+    /// the VM once its socket listens.
+    Serve(Serve),
+    /// Prints the file that the VM's QEMU reads with -readconfig to attach the transport device on
+    /// the socket of the VM, without serving the VM.
+    Config {
+        /// The name of the VM.
+        #[arg(long)]
+        vm: VmName,
+    },
+    /// Prints the file that QEMU reads with -readconfig to attach the transport device on
+    /// `socket`, for a VM whose relay another program serves on that socket.
+    SocketConfig {
+        /// The socket of the relay. QEMU resolves a relative path against its working directory.
+        #[arg(long, value_parser = parse_socket_path)]
+        socket: SocketPath,
+    },
+    /// Prints the path of the node of the render node that serve runs the relay on, after the
+    /// checks that serve applies to it and after opening it as this user, for a VM whose relay
+    /// another program runs as this user.
+    RenderNode(RenderNodeChoice),
+    /// Runs the relay on the render node as the service of serve runs it, with the listening
+    /// socket of the VM as its standard input, for a VM whose socket another program listens on.
+    Relay(RenderNodeChoice),
+}
+
+#[derive(Args)]
+struct Serve {
+    /// The name of the VM, of letters, digits, '_' and '-'. Its socket is /run/ftlproxy-<vm>.sock,
+    /// and its units are ftlproxy-relay-<vm>.scope, .socket and .service.
+    #[arg(long)]
+    vm: VmName,
+    /// The group that the VM's QEMU runs in, whose members may connect to the socket.
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    qemu_group: String,
+    #[command(flatten)]
+    render_node: RenderNodeChoice,
+}
+
+#[derive(Args)]
+struct RenderNodeChoice {
+    /// The render node that the relay runs the calls of the guest on, such as
+    /// /dev/dri/by-path/pci-<address>-render. Without it, the relay runs on the render node of
+    /// this machine when it has exactly one.
+    #[arg(long)]
+    render_node: Option<PathBuf>,
+}
+
+impl RenderNodeChoice {
+    fn choose(&self, kernel: &KernelDevices) -> Result<RenderNode, LaunchError> {
+        RenderNode::choose(kernel, self.render_node.as_deref())
+    }
+}
+
+fn main() -> ExitCode {
+    let printed = match Cli::parse() {
+        Cli::Serve(arguments) => serve(&arguments).map(|never| match never {}),
+        Cli::Config { vm } => print_config_file(&vm.transport_device(), io::stdout().lock()),
+        Cli::SocketConfig { socket } => {
+            print_config_file(&TransportDevice { socket }, io::stdout().lock())
+        }
+        Cli::RenderNode(choice) => {
+            print_usable_render_node(&KernelDevices::running(), &choice, io::stdout().lock())
+        }
+        Cli::Relay(choice) => run_relay(&choice).map(|never| match never {}),
+    };
+    match printed {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            print_failure("ftlproxy-relay-launcher", &error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve(arguments: &Serve) -> Result<Infallible, LaunchError> {
+    let render_node = arguments.render_node.choose(&KernelDevices::running())?;
+    let sigterm = SigSet::from_iter([Signal::SIGTERM]);
+    sigterm.thread_block().map_err(LaunchError::BlockSigterm)?;
+    let relay = RelayProgram::hold()?;
+    let served = ServedVm {
+        vm: &arguments.vm,
+        qemu_group: &arguments.qemu_group,
+        render_node: &render_node,
+        relay_command: relay.command_on(&render_node),
+    };
+    eprintln!("{}", HostChanges(&served));
+    let status = run(BUSCTL, served.scope_arguments(process::id()))?;
+    if !status.success() {
+        return Err(LaunchError::ScopeRefused {
+            vm: arguments.vm.clone(),
+            status,
+            permission: ScopePermission::from(run_to_stderr(
+                PKCHECK,
+                manage_units_check_arguments(process::id()),
+            )),
+        });
+    }
+    let status = run(SYSTEMD_RUN, served.units_arguments())?;
+    if !status.success() {
+        return Err(LaunchError::UnitsRefused {
+            vm: arguments.vm.clone(),
+            status,
+        });
+    }
+    print_config_file(&arguments.vm.transport_device(), io::stdout().lock())?;
+    let _only_sigterm_is_awaited = sigterm.wait().map_err(LaunchError::WaitForSigterm)?;
+    Err(LaunchError::ScopeStopped {
+        vm: arguments.vm.clone(),
+        journal: SocketJournal::from(run_to_stderr(
+            JOURNALCTL,
+            socket_journal_arguments(&arguments.vm),
+        )),
+    })
+}
+
+fn print_config_file(device: &TransportDevice, mut out: impl Write) -> Result<(), LaunchError> {
+    out.write_all(device.config_file().as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(LaunchError::WriteConfigFile)
+}
+
+fn print_usable_render_node(
+    kernel: &KernelDevices,
+    choice: &RenderNodeChoice,
+    mut out: impl Write,
+) -> Result<(), LaunchError> {
+    let render_node = choice.choose(kernel)?;
+    render_node
+        .open_as_relay()
+        .map_err(LaunchError::RenderNodeUnopenable)?;
+    (out.write_all(render_node.path().as_os_str().as_bytes()))
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+        .map_err(LaunchError::WriteRenderNode)
+}
+
+fn run_relay(choice: &RenderNodeChoice) -> Result<Infallible, LaunchError> {
+    let render_node = choice.choose(&KernelDevices::running())?;
+    let relay = RelayProgram::hold()?;
+    let error = (Command::new(relay.path()))
+        .args(RelayProgram::arguments_on(&render_node))
+        .exec();
+    Err(LaunchError::RunRelay {
+        relay: relay.path().to_owned(),
+        error,
+    })
+}
+
+fn parse_socket_path(path: &str) -> Result<SocketPath, SocketPathError> {
+    SocketPath::new(PathBuf::from(path))
+}
+
+fn run(
+    program: &'static str,
+    arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<ExitStatus, LaunchError> {
+    run_to_stderr(program, arguments).map_err(|error| LaunchError::RunSystemd { program, error })
+}
+
+fn run_to_stderr(
+    program: &str,
+    arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> io::Result<ExitStatus> {
+    Command::new(program)
+        .args(arguments)
+        .stdout(io::stderr())
+        .status()
+}

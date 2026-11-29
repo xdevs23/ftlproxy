@@ -1,0 +1,104 @@
+{
+  "outcome": "incomplete",
+  "findings": [
+    {
+      "finding": "step_skipped",
+      "step": "work on the GPU",
+      "requires": [
+        "work"
+      ]
+    },
+    {
+      "finding": "emulated"
+    }
+  ],
+  "steps": [
+    {
+      "step": "device presented",
+      "records": 1,
+      "ok": true,
+      "sessions": {
+        "window": {
+          "after": null,
+          "until": "2026-11-23T20:59:42.021875077Z"
+        },
+        "inside": [],
+        "unplaced": [
+          {
+            "session": 1,
+            "why": "untimed"
+          }
+        ]
+      }
+    },
+    {
+      "step": "device nodes",
+      "records": 1,
+      "ok": true,
+      "sessions": {
+        "window": {
+          "after": "2026-11-23T20:59:42.021875077Z",
+          "until": "2026-11-23T20:59:42.047710755Z"
+        },
+        "inside": [],
+        "unplaced": [
+          {
+            "session": 1,
+            "why": "untimed"
+          }
+        ]
+      }
+    }
+  ],
+  "skipped": [
+    {
+      "step": "work on the GPU",
+      "requires": [
+        "work"
+      ]
+    }
+  ],
+  "emulated": true,
+  "unexpected": [],
+  "fatal": [],
+  "timed_out": false,
+  "exit_status": 0,
+  "relay": {
+    "exited": 0
+  },
+  "denied": [],
+  "host_log": null,
+  "missing_events": [],
+  "vm_actions": null,
+  "engine_activity": {
+    "sessions": [
+      {
+        "session": 1,
+        "opened": "2026-11-23T20:59:33.273430006Z",
+        "recorded": {
+          "by": "nowhere"
+        }
+      }
+    ]
+  },
+  "busy_engines": [],
+  "seconds": {
+    "init": 6.341226499,
+    "first_record": 8.772376099,
+    "total": 9.019966238
+  },
+  "artifacts": [
+    {
+      "path": "step-00-device-presented.json",
+      "bytes": 176,
+      "sha256": "b58fc2f208aeb812d41f553c5c2368af79fdb6b846c8984af5970b643edd85dc",
+      "kind": "text"
+    },
+    {
+      "path": "step-01-device-nodes.json",
+      "bytes": 210,
+      "sha256": "b0b4c7af8cab9908adf51912b9a57bd80749269f497a4a19ffe7e45d615ffbaa",
+      "kind": "text"
+    }
+  ]
+}

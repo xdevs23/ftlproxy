@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[relay_log]]
+event = "call"
+nr = 0x49
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle",
+  "/dev/dri/by-path/pci-{presented}-card", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "vulkaninfo summary"
+requires = ["work"]
+action.run = { command = ["vulkaninfo", "--summary"], stdout = [
+  '^\s+vendorID\s+= 0x(?<vendor>[0-9a-f]+)$',
+  '^\s+deviceID\s+= 0x(?<device>[0-9a-f]+)$',
+  '^\s+deviceName\s+= Intel\(R\) Arc\(tm\) B580 Graphics \(BMG G21\)$',
+  '^\s+driverID\s+= DRIVER_ID_INTEL_OPEN_SOURCE_MESA$',
+] }
+
+[[step]]
+name = "results directory"
+action.run = { command = ["mkdir", "-p", "/out/vulkan"] }
+
+# Source of the numbers of cases: counted on 2026-10-27 in the mustpass lists
+# external/vulkancts/mustpass/main/vk-default/**/*.txt of the tag vulkan-cts-1.4.6.1 of
+# https://github.com/KhronosGroup/VK-GL-CTS.
+[[step]]
+name = "api smoke"
+requires = ["work"]
+exists = ["/out/vulkan/cts-api-smoke.qpa"]
+[step.action.run]
+command = [
+  "deqp-vk",
+  "--deqp-case=dEQP-VK.api.smoke.*",
+  "--deqp-log-filename=/out/vulkan/cts-api-smoke.qpa",
+  "--deqp-vk-device-id=1",
+  "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-shadercache=disable",
+]
+stdout = [
+  '^  Passed:\s+6/6 \(100\.0%\)$',
+  '^  Failed:\s+0/6 ',
+  '^  Not supported:\s+0/6 ',
+  '^  Warnings:\s+0/6 ',
+]
+
+[[step]]
+name = "headless wsi"
+requires = ["work"]
+exists = ["/out/vulkan/cts-wsi-headless.qpa"]
+[step.action.run]
+command = [
+  "deqp-vk",
+  """--deqp-case=\
+    dEQP-VK.wsi.headless.surface.create,\
+    dEQP-VK.wsi.headless.surface.create_custom_allocator,\
+    dEQP-VK.wsi.headless.surface.create_simulate_oom,\
+    dEQP-VK.wsi.headless.surface.destroy_null_handle,\
+    dEQP-VK.wsi.headless.surface.query_support,\
+    dEQP-VK.wsi.headless.surface.query_capabilities,\
+    dEQP-VK.wsi.headless.surface.query_formats,\
+    dEQP-VK.wsi.headless.surface.query_present_modes,\
+    dEQP-VK.wsi.headless.swapchain.create.clipped,\
+    dEQP-VK.wsi.headless.swapchain.create.composite_alpha,\
+    dEQP-VK.wsi.headless.swapchain.create.image_array_layers,\
+    dEQP-VK.wsi.headless.swapchain.create.image_extent,\
+    dEQP-VK.wsi.headless.swapchain.create.image_format,\
+    dEQP-VK.wsi.headless.swapchain.create.image_usage,\
+    dEQP-VK.wsi.headless.swapchain.create.min_image_count,\
+    dEQP-VK.wsi.headless.swapchain.create.pre_transform,\
+    dEQP-VK.wsi.headless.swapchain.create.present_mode,\
+    dEQP-VK.wsi.headless.swapchain.render.basic,\
+    dEQP-VK.wsi.headless.swapchain.render.basic2,\
+    dEQP-VK.wsi.headless.swapchain.get_images.count,\
+    dEQP-VK.wsi.headless.swapchain.get_images.incomplete""",
+  "--deqp-log-filename=/out/vulkan/cts-wsi-headless.qpa",
+  "--deqp-vk-device-id=1",
+  "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-shadercache=disable",
+]
+stdout = [
+  '^  Passed:\s+21/21 \(100\.0%\)$',
+  '^  Failed:\s+0/21 ',
+  '^  Not supported:\s+0/21 ',
+  '^  Warnings:\s+0/21 ',
+]
+
+[[step]]
+name = "drawing"
+requires = ["work"]
+exists = ["/out/vulkan/cts-draw.qpa"]
+[step.action.run]
+command = [
+  "deqp-vk",
+  """--deqp-case=\
+    dEQP-VK.draw.renderpass.simple_draw.*,\
+    dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.simple_draw.*,\
+    dEQP-VK.draw.renderpass.depth_bias.*""",
+  "--deqp-log-filename=/out/vulkan/cts-draw.qpa",
+  "--deqp-vk-device-id=1",
+  "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-shadercache=disable",
+]
+stdout = [
+  '^  Passed:\s+14/14 \(100\.0%\)$',
+  '^  Failed:\s+0/14 ',
+  '^  Not supported:\s+0/14 ',
+  '^  Warnings:\s+0/14 ',
+]
+
+[[step]]
+name = "images"
+requires = ["work"]
+exists = ["/out/vulkan/cts-image.qpa"]
+[step.action.run]
+command = [
+  "deqp-vk",
+  "--deqp-case=dEQP-VK.image.image_size.*,dEQP-VK.image.qualifiers.*",
+  "--deqp-log-filename=/out/vulkan/cts-image.qpa",
+  "--deqp-vk-device-id=1",
+  "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-shadercache=disable",
+]
+stdout = [
+  '^  Passed:\s+164/164 \(100\.0%\)$',
+  '^  Failed:\s+0/164 ',
+  '^  Not supported:\s+0/164 ',
+  '^  Warnings:\s+0/164 ',
+]

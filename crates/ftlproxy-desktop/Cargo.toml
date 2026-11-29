@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-desktop"
+description = "Runs a headless Wayland desktop on the GPU, sends virtual input to a client of it, captures it, and reports as JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+png.workspace = true
+regex.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
+ftlproxy-compute.workspace = true
+ftlproxy-report.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

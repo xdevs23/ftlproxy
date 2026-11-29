@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-exec-snapshot"
+description = "The snapshot file of a device, and the executor that replies to calls from one"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+time = { workspace = true, features = ["serde-well-known"] }
+ftlproxy-executor.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc", "serde"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+ftlproxy-core.workspace = true
+ftlproxy-log.workspace = true

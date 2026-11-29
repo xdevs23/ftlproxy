@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[relay_log]]
+event = "request"
+request = "read"
+bytes = { object = 1, offset = 0, len = 65536 }
+
+[[relay_log]]
+event = "request"
+request = "write"
+bytes = [{ object = 1, offset = 4096, len = 4096 }]
+
+[[relay_log]]
+event = "call"
+nr = 0x45
+
+[[relay_log]]
+event = "call"
+nr = 0x45
+
+[[relay_log]]
+event = "call"
+nr = 0x09
+
+[[relay_log]]
+event = "call"
+nr = 0x44
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x45
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x45
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x09
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x44
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "object in VRAM"
+[step.action.run]
+command = ["ftlproxy-xe-memtest", "--objects", "vram", "/dev/dri/by-path/pci-{presented}-render"]
+[step.action.run.json]
+"/steps/2/size" = 65536
+"/steps/5/step" = "write_pattern"
+"/steps/5/offset" = 4096
+"/steps/6/step" = "bind"
+"/steps/7/step" = "unbind"
+"/steps/9/step" = "gem_close"
+"/steps/10/step" = "vm_destroy"
+
+[[step]]
+name = "private mapping of an object in VRAM"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--map-private", "--objects", "vram",
+  "/dev/dri/by-path/pci-{presented}-render",
+]
+[step.action.run.json]
+"/steps/4/step" = "map_private"

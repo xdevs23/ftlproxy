@@ -1,0 +1,64 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Sends the removal of every region of the shadow table of a vhost-user device with
+VHOST_USER_REM_MEM_REG, without looking up the memory region of QEMU behind it, in QEMU 11.1.2.
+
+A guest reset of a device removes the mappings of its VIRTIO shared memory regions while the device
+is stopped, and a stopped device defers changes of its memory table to its next start. Their
+regions stay in the shadow table, so that start removes them, and looking up the memory region
+of a mapping that no longer exists dereferences NULL in vhost_user_get_mr_data and crashes QEMU.
+Looking up the memory region only gave the file descriptor, to remove only regions that the
+backend got with one. Every region in the memory table of a vhost-user device has one, since
+vhost_section skips a section without a file descriptor for a backend with
+vhost_no_private_memslots, which vhost-user sets. The backend still maps such a region until it gets the removal.
+
+Not in QEMU master or stable-11.1 (checked on 2026-11-21).
+
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -773,8 +773,7 @@
+ {
+     struct vhost_user *u = dev->opaque;
+     struct vhost_memory_region *shadow_reg;
+-    int i, fd, shadow_reg_idx, ret;
+-    ram_addr_t offset;
++    int i, shadow_reg_idx, ret;
+     VhostUserMemoryRegion region_buffer;
+ 
+     /*
+@@ -786,24 +785,20 @@
+         shadow_reg = remove_reg[i].region;
+         shadow_reg_idx = remove_reg[i].reg_idx;
+ 
+-        vhost_user_get_mr_data(shadow_reg->userspace_addr, &offset, &fd);
+-
+-        if (fd > 0) {
+-            msg->hdr.request = VHOST_USER_REM_MEM_REG;
+-            vhost_user_fill_msg_region(dev, &region_buffer, shadow_reg, 0);
+-            msg->payload.mem_reg.region = region_buffer;
++        msg->hdr.request = VHOST_USER_REM_MEM_REG;
++        vhost_user_fill_msg_region(dev, &region_buffer, shadow_reg, 0);
++        msg->payload.mem_reg.region = region_buffer;
++
++        ret = vhost_user_write(dev, msg, NULL, 0);
++        if (ret < 0) {
++            return ret;
++        }
+ 
+-            ret = vhost_user_write(dev, msg, NULL, 0);
+-            if (ret < 0) {
++        if (reply_supported) {
++            ret = process_message_reply(dev, msg);
++            if (ret) {
+                 return ret;
+             }
+-
+-            if (reply_supported) {
+-                ret = process_message_reply(dev, msg);
+-                if (ret) {
+-                    return ret;
+-                }
+-            }
+         }
+ 
+         /*

@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "game on Vulkan"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-orbit-yard", "verify", "--backend", "vulkan", "--out", "/out/vulkan"]
+json = { "/adapter/backend" = "vulkan", "/passed" = true }
+identity = { "/adapter/vendor" = "vendor", "/adapter/device" = "device" }
+json_files = ["/recording", "/frames/*/file"]
+[[step.relay_log]]
+event = "call"
+nr = 0x49
+
+[[step]]
+name = "game on OpenGL"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-orbit-yard", "verify", "--backend", "gl", "--out", "/out/opengl"]
+json = { "/adapter/backend" = "gl", "/passed" = true }
+identity = { "/adapter/vendor" = "vendor", "/adapter/device" = "device" }
+json_files = ["/recording", "/frames/*/file"]
+[[step.relay_log]]
+event = "call"
+nr = 0x49

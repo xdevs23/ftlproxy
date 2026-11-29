@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "desktop"
+requires = ["work"]
+[step.action.run]
+command = [
+  "ftlproxy-desktop", "session", "--render-node", "/dev/dri/by-path/pci-{presented}-render",
+  "--out", "/out/desktop",
+]
+[step.action.run.json]
+"/outputs" = ["HEADLESS-1"]
+"/compositor/pci_address" = "{presented}"
+[step.action.run.identity]
+"/compositor/vendor_id" = "vendor"
+"/compositor/device_id" = "device"
+[[step.relay_log]]
+event = "call"
+nr = 0x49

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-vkray"
+description = "Traces rays with hardware ray tracing on a Vulkan device, compares them with a CPU reference, and reports as JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash.workspace = true
+clap.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-vkray-interface.workspace = true
+ftlproxy-vulkan.workspace = true
+zerocopy.workspace = true
+
+[build-dependencies]
+ftlproxy-out-dir.workspace = true
+ftlproxy-spirv.workspace = true
+ftlproxy-vkray-interface.workspace = true

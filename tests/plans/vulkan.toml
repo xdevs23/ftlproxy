@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle",
+  "/dev/dri/by-path/pci-{presented}-card", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "vulkaninfo summary"
+requires = ["work"]
+action.run = { command = ["vulkaninfo", "--summary"], stdout = [
+  '^\s+vendorID\s+= 0x(?<vendor>[0-9a-f]+)$',
+  '^\s+deviceID\s+= 0x(?<device>[0-9a-f]+)$',
+  '^\s+driverID\s+= DRIVER_ID_INTEL_OPEN_SOURCE_MESA$',
+] }
+
+[[step]]
+name = "compute"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-vkcompute"]
+[step.action.run.json]
+"/buffers/0/memory/device_local" = false
+"/buffers/1/memory/device_local" = true
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"

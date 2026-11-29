@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+obj-m := ftlproxy_unbuildable.o
+ftlproxy_unbuildable-y := unbuildable.o

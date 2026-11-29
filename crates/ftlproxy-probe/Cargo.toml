@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-probe"
+description = "Decodes a snapshot of a device to JSON with the report of its vendor, and compares two decodings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+ftlproxy-exec = { workspace = true, features = ["emulated"] }
+ftlproxy-exec-snapshot.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-vendors = { workspace = true, features = ["host"] }
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+ftlproxy-xe.workspace = true

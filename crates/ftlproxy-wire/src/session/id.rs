@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+use core::fmt;
+use core::num::NonZeroU32;
+
+use crate::WireError;
+
+/// A buffer object of a session, by the id that the executor gave it. No object has the id 0,
+/// which frames take for no object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId(pub NonZeroU32);
+
+/// A VM of a session, by the id that the kernel gave it. A driver gives no VM the id 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VmId(pub NonZeroU32);
+
+/// A queue of a session, by the id that the executor gave it. No queue has the id 0, which
+/// the frames take for no queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueueId(pub NonZeroU32);
+
+/// A watch of a session, by the id that the executor chose for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WatchId(pub u32);
+
+impl fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Display for VmId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Display for QueueId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Display for WatchId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl ObjectId {
+    /// The object of the id `raw`, unless it is 0.
+    #[must_use]
+    pub const fn new(raw: u32) -> Option<ObjectId> {
+        match NonZeroU32::new(raw) {
+            Some(id) => Some(ObjectId(id)),
+            None => None,
+        }
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    pub(crate) fn read(raw: u32) -> Result<ObjectId, WireError> {
+        ObjectId::new(raw).ok_or(WireError::Malformed)
+    }
+}
+
+impl VmId {
+    /// The VM of the id `raw`, unless it is 0.
+    #[must_use]
+    pub const fn new(raw: u32) -> Option<VmId> {
+        match NonZeroU32::new(raw) {
+            Some(id) => Some(VmId(id)),
+            None => None,
+        }
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl QueueId {
+    /// The queue of the id `raw`, unless it is 0.
+    #[must_use]
+    pub const fn new(raw: u32) -> Option<QueueId> {
+        match NonZeroU32::new(raw) {
+            Some(id) => Some(QueueId(id)),
+            None => None,
+        }
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    pub(super) fn raw(queue: Option<QueueId>) -> u32 {
+        queue.map_or(0, QueueId::get)
+    }
+}

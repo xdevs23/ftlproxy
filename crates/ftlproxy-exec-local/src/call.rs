@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::vec;
+
+use ftlproxy_core::policy::Policy;
+use ftlproxy_core::walk::{
+    Backing, Binding, BoundObject, Dir, Feature, Field, Link, Name, Rule, Signal, SubmittedWork,
+    SyncUse, Syncs, Visitor, Walk, WalkError,
+};
+use ftlproxy_executor::{CallError, Denied, DeniedUse, GpuAccess, MemoryChange, MemoryRun};
+use ftlproxy_host_driver::bind::BindCompletion;
+use ftlproxy_host_driver::{HostDriver, HostVendorDriver, Node};
+use ftlproxy_walk::{Counterpart, Reported, walk_each};
+use ftlproxy_wire::segment::{self, Segments};
+use ftlproxy_wire::session::{Executed, Fence, ObjectId, VmId};
+use ftlproxy_wire::{Called, Errno};
+use zerocopy::{FromBytes, IntoBytes};
+
+use super::{SessionState, host_buffer, queue_id};
+
+pub(crate) struct MemoryRequest {
+    pub(crate) vm: VmId,
+    pub(crate) runs: Vec<MemoryRun>,
+    pub(crate) changes: Vec<MemoryChange>,
+}
+
+pub(crate) fn execute<R: HostVendorDriver>(
+    registry: &R,
+    nr: u32,
+    args: &[u8],
+    segments: &[u8],
+    state: &mut SessionState,
+) -> Result<Executed<Vec<u8>>, Stop> {
+    execute_with_memory(registry, nr, args, segments, state, None)
+}
+
+pub(crate) fn execute_with_memory<R: HostVendorDriver>(
+    registry: &R,
+    nr: u32,
+    args: &[u8],
+    segments: &[u8],
+    state: &mut SessionState,
+    memory: Option<MemoryRequest>,
+) -> Result<Executed<Vec<u8>>, Stop> {
+    let request = args.to_vec();
+    if let Some(errno) = length_failure(registry, nr, &request, segments, state)? {
+        return Ok(Executed {
+            called: Called {
+                result: Err(errno),
+                args: request,
+            },
+            fence: None,
+        });
+    }
+
+    let runs = memory
+        .as_ref()
+        .map(|memory| memory.runs.clone().into_iter());
+    let Rebuilt {
+        cmd,
+        args: mut returned_args,
+        kept_alive: _kept_alive,
+        returning,
+        pending,
+        submits_exec,
+    } = rebuild(registry, nr, &request, segments, state, runs)?;
+    let binds_memory = matches!(pending, Some(Pending::Bind { .. }));
+    let issued = issue(&*state.node, cmd, &mut returned_args);
+    let (result, fence) = match (issued, pending) {
+        (Ok(()), Some(Pending::Exec(fence))) => {
+            state.fences.submitted(fence).map_err(|_| Stop::Lost)?;
+            (Ok(()), Some(fence))
+        }
+        (Ok(()), Some(Pending::Bind(completion))) => (completion.wait(&*state.node), None),
+        (issued, _) => (issued, None),
+    };
+
+    if let Some(memory) = memory
+        && issued.is_ok()
+        && binds_memory
+    {
+        if result.is_ok() {
+            state.memory.apply(memory.vm.0.get(), memory.changes);
+        } else {
+            state.memory.retain_unknown(memory.vm.0.get(), memory.runs);
+            state.lost = true;
+            return Err(Stop::Lost);
+        }
+    }
+
+    if submits_exec {
+        return Ok(Executed {
+            called: Called {
+                result: result.map(|()| Vec::new()),
+                args: request,
+            },
+            fence,
+        });
+    }
+
+    let mut returned = Vec::new();
+    let mut collect = Collect {
+        returned_args: Counterpart::new(&mut returned_args),
+        returning: returning.into_iter(),
+        segments: result.is_ok().then_some(&mut returned),
+        state,
+    };
+    let walk = registry
+        .ioctl::<Collect<'_>>(nr)
+        .ok_or(Denied::Unregistered(nr))?;
+    walk.walk(&mut request.clone(), &mut collect)
+        .map_err(|error| error.or_size(Errno::EIO))?;
+    Ok(Executed {
+        called: Called {
+            result: result.map(|()| returned),
+            args: returned_args,
+        },
+        fence,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) enum Stop {
+    Denied(Denied),
+    Failed(Errno),
+    Lost,
+}
+
+impl From<Errno> for Stop {
+    fn from(errno: Errno) -> Stop {
+        Stop::Failed(errno)
+    }
+}
+
+impl From<Denied> for Stop {
+    fn from(denied: Denied) -> Stop {
+        Stop::Denied(denied)
+    }
+}
+
+impl From<Stop> for CallError {
+    fn from(stop: Stop) -> CallError {
+        match stop {
+            Stop::Denied(denied) => denied.into(),
+            Stop::Failed(errno) => CallError::Refused(errno),
+            Stop::Lost => CallError::Lost,
+        }
+    }
+}
+
+enum Pending {
+    Exec(Fence),
+    Bind(Box<dyn BindCompletion>),
+}
+
+fn issue(node: &dyn Node, cmd: u32, args: &mut [u8]) -> Result<(), Errno> {
+    // SAFETY: the walk sized `args` as the struct of the command, and every pointer in it points
+    // to a host buffer of the length that the struct gives, which lives until after the ioctl.
+    unsafe { node.ioctl(cmd, args.as_mut_ptr().cast()) }
+}
+
+fn length_failure<R: HostVendorDriver>(
+    registry: &R,
+    nr: u32,
+    request: &[u8],
+    segments: &[u8],
+    state: &mut SessionState,
+) -> Result<Option<Errno>, Stop> {
+    let lengths = registry
+        .ioctl::<Reported>(nr)
+        .ok_or(Denied::Unregistered(nr))?;
+    let mut ask = request.to_vec();
+    let mut asked = Reported::ask();
+    lengths.walk(&mut ask, &mut asked).map_err(Denied::Walk)?;
+    if !asked.claims() {
+        return Ok(None);
+    }
+    let mut asking = rebuild(registry, nr, &ask, segments, state, None)?;
+    if let Err(errno) = issue(&*state.node, asking.cmd, &mut asking.args) {
+        return Ok(Some(errno));
+    }
+    let mut reported = Reported::read();
+    lengths
+        .walk(&mut asking.args, &mut reported)
+        .map_err(|_| Errno::EIO)?;
+    Ok((!reported.admits(&asked)).then_some(Errno::EINVAL))
+}
+
+struct Rebuilt {
+    cmd: u32,
+    args: Vec<u8>,
+    kept_alive: Vec<Vec<u8>>,
+    returning: Vec<Vec<u8>>,
+    pending: Option<Pending>,
+    submits_exec: bool,
+}
+
+fn rebuild<R: HostVendorDriver>(
+    registry: &R,
+    nr: u32,
+    request: &[u8],
+    segments: &[u8],
+    state: &mut SessionState,
+    memory: Option<vec::IntoIter<MemoryRun>>,
+) -> Result<Rebuilt, Stop> {
+    let mut args = request.to_vec();
+    let mut sent = segments.to_vec();
+    let mut rebuild = Rebuild {
+        policy: registry,
+        driver: registry,
+        sent: Segments::new(&mut sent),
+        state,
+        memory,
+        kept_alive: Vec::new(),
+        returning: Vec::new(),
+        pending: None,
+        submits_exec: false,
+    };
+    let walk = registry
+        .ioctl::<Rebuild<'_>>(nr)
+        .ok_or(Denied::Unregistered(nr))?;
+    walk.walk(&mut args, &mut rebuild).map_err(walk_stop)?;
+    if rebuild.sent.next().is_some()
+        || rebuild
+            .memory
+            .as_mut()
+            .is_some_and(|runs| runs.next().is_some())
+    {
+        return Err(Denied::Segments.into());
+    }
+    Ok(Rebuilt {
+        cmd: walk.cmd,
+        args,
+        kept_alive: rebuild.kept_alive,
+        returning: rebuild.returning,
+        pending: rebuild.pending,
+        submits_exec: rebuild.submits_exec,
+    })
+}
+
+fn walk_stop(error: WalkError<Stop>) -> Stop {
+    match error {
+        WalkError::Size { expected, got } => Denied::Walk(WalkError::Size { expected, got }).into(),
+        WalkError::Visitor(stop) => stop,
+    }
+}
+
+struct Rebuild<'a> {
+    policy: &'a dyn Policy,
+    driver: &'a dyn HostDriver,
+    sent: Segments<'a>,
+    state: &'a mut SessionState,
+    memory: Option<vec::IntoIter<MemoryRun>>,
+    kept_alive: Vec<Vec<u8>>,
+    returning: Vec<Vec<u8>>,
+    pending: Option<Pending>,
+    submits_exec: bool,
+}
+
+impl<'a> Rebuild<'a> {
+    fn sent(&mut self, len: Option<usize>) -> Result<&'a mut [u8], Denied> {
+        match self.sent.next() {
+            Some(Ok(sent)) if len.is_none_or(|len| len == sent.len()) => Ok(sent),
+            _ => Err(Denied::Segments),
+        }
+    }
+
+    fn walk_each<W: Walk>(
+        &mut self,
+        bytes: &mut [u8],
+        work: Option<SubmittedWork>,
+    ) -> Result<(), Stop> {
+        let mut nested = Nested {
+            rebuild: self,
+            work,
+        };
+        walk_each::<W, _>(bytes, &mut nested).map_err(walk_stop)
+    }
+
+    fn signal(&mut self, work: SubmittedWork) -> Result<Option<Signal>, Errno> {
+        let (signal, pending) = match work {
+            SubmittedWork::Exec { queue, .. } => {
+                let queue = queue_id(queue)?;
+                if !self.state.signals_timeline(queue)? {
+                    return Ok(None);
+                }
+                let (handle, fence) = self.state.fences.next(queue)?;
+                let signal = Signal::Timeline {
+                    handle,
+                    point: fence.point.get(),
+                };
+                (signal, Pending::Exec(fence))
+            }
+            SubmittedWork::Bind { queue, .. } => {
+                let queue = queue.map(queue_id).transpose()?;
+                let queue = (queue.map(|queue| self.state.queue_handle(queue))).transpose()?;
+                let completion = self.driver.bind_completion(queue)?;
+                (completion.signal(), Pending::Bind(completion))
+            }
+        };
+        self.pending = Some(pending);
+        Ok(Some(signal))
+    }
+
+    fn point(&mut self, ptr: &mut u64, buffer: Vec<u8>, dir: Dir) {
+        *ptr = buffer.as_ptr().addr() as u64;
+        if dir.returns() {
+            self.returning.push(buffer);
+        } else {
+            self.kept_alive.push(buffer);
+        }
+    }
+}
+
+fn zero<T: Field>(field: &T, denied: Denied) -> Result<(), Stop> {
+    if field.is_zero() {
+        Ok(())
+    } else {
+        Err(denied.into())
+    }
+}
+
+fn bytes_of<T>(count: u32) -> Result<usize, Errno> {
+    size_of::<T>()
+        .checked_mul(count as usize)
+        .ok_or(Errno::EINVAL)
+}
+
+impl Visitor for Rebuild<'_> {
+    type Error = Stop;
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Stop> {
+        zero(field, Denied::MustBeZero)
+    }
+
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Stop> {
+        zero(field, Denied::Reserved)
+    }
+
+    fn blob(&mut self, ptr: &mut u64, len: u32, dir: Dir) -> Result<(), Stop> {
+        *ptr = 0;
+        if len == 0 {
+            return Ok(());
+        }
+        let len = len as usize;
+        let sent = if dir.sends() {
+            self.sent(Some(len))?
+        } else {
+            &mut []
+        };
+        let buffer = host_buffer(len, sent)?;
+        self.point(ptr, buffer, dir);
+        Ok(())
+    }
+
+    fn array<W: Walk>(&mut self, ptr: &mut u64, count: u32, dir: Dir) -> Result<(), Stop> {
+        let len = bytes_of::<W::Struct>(count)?;
+        if !dir.sends() {
+            return self.blob(ptr, u32::try_from(len).map_err(|_| Errno::EINVAL)?, dir);
+        }
+        *ptr = 0;
+        if len == 0 {
+            return Ok(());
+        }
+        let structs = self.sent(Some(len))?;
+        self.walk_each::<W>(structs, None)?;
+        let buffer = host_buffer(len, structs)?;
+        self.point(ptr, buffer, dir);
+        Ok(())
+    }
+
+    fn chain<L: Link>(&mut self, ptr: &mut u64) -> Result<(), Stop> {
+        *ptr = 0;
+        let size = size_of::<L::Struct>();
+        let links = self.sent(None)?;
+        self.walk_each::<L>(links, None)?;
+        let mut buffer = host_buffer(links.len(), links)?;
+        let start = buffer.as_ptr().addr();
+        let mut next = start;
+        for link in buffer.chunks_exact_mut(size) {
+            let mut s = L::Struct::read_from_bytes(link).map_err(|_| Errno::EINVAL)?;
+            next += size;
+            *L::next(&mut s) = if next < start + links.len() {
+                next as u64
+            } else {
+                0
+            };
+            s.write_to(link).map_err(|_| Errno::EINVAL)?;
+        }
+        if !buffer.is_empty() {
+            *ptr = start as u64;
+        }
+        self.kept_alive.push(buffer);
+        Ok(())
+    }
+
+    fn syncs<S: Syncs>(
+        &mut self,
+        ptr: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), Stop> {
+        let len = bytes_of::<S::Struct>(*count)?;
+        let mut entries = if len == 0 {
+            Vec::new()
+        } else {
+            self.sent(Some(len))?.to_vec()
+        };
+        self.walk_each::<S>(&mut entries, Some(work))?;
+        self.submits_exec |= matches!(work, SubmittedWork::Exec { .. });
+        *ptr = 0;
+        if let Some(signal) = self.signal(work)? {
+            entries.extend_from_slice(S::signal(signal).as_bytes());
+            *count = count.checked_add(1).ok_or(Errno::EINVAL)?;
+        }
+        if !entries.is_empty() {
+            self.point(ptr, entries, Dir::In);
+        }
+        Ok(())
+    }
+
+    fn syncobj(
+        &mut self,
+        handle: &mut u32,
+        point: Option<&mut u64>,
+        sync_use: SyncUse,
+    ) -> Result<(), Stop> {
+        if point.is_none() || sync_use == SyncUse::Signal {
+            return Err(Errno::EINVAL.into());
+        }
+        let queue = queue_id(*handle).map_err(|_| Errno::EINVAL)?;
+        *handle = self.state.fences.syncobj(queue).ok_or(Errno::EINVAL)?;
+        Ok(())
+    }
+
+    fn user_fence(&mut self, _: &mut u64, _: &mut u64) -> Result<(), Stop> {
+        Err(Errno::EINVAL.into())
+    }
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Stop> {
+        let unknown = match name {
+            Name::Vm { unknown } | Name::ClosedVm { unknown } | Name::VmAttributes { unknown } => {
+                Some((*field, unknown))
+            }
+            Name::NewQueue { vm, unknown, .. } => Some((vm, unknown)),
+            Name::NewObject { vm, unknown, .. } => vm.map(|vm| (vm.get(), unknown)),
+            Name::Object | Name::ClosedObject => {
+                let id = ObjectId::new(*field).ok_or(Errno::ENOENT)?;
+                *field = self.state.objects.handle(id)?;
+                None
+            }
+            Name::Queue | Name::ClosedQueue => {
+                *field = self.state.queue_handle(queue_id(*field)?)?;
+                None
+            }
+            Name::NewVm { .. } => None,
+        };
+        match unknown {
+            Some((vm, errno)) if !self.state.has_vm(vm) => Err(errno.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn uses<F: Feature>(&mut self, used: F) -> Result<(), Stop> {
+        if used.maps_process_memory() && self.memory.is_some() {
+            return Ok(());
+        }
+        let checked = self.policy.check_use(&used);
+        checked.map_err(|denied| Denied::Use(DeniedUse::new(used, denied)).into())
+    }
+
+    fn binds(&mut self, object: BoundObject<'_>, binding: Binding) -> Result<(), Stop> {
+        if let Binding::Map {
+            addr,
+            range,
+            backing: Backing::Memory { addr: start },
+            writable,
+        } = binding
+            && matches!(object, BoundObject::Handle(0))
+        {
+            let runs = self.memory.as_mut().ok_or(Errno::EINVAL)?;
+            let run = runs.next().ok_or(Errno::EINVAL)?;
+            let access = if writable {
+                GpuAccess::ReadWrite
+            } else {
+                GpuAccess::Read
+            };
+            run.check(access, self.state.page)
+                .map_err(|_| Errno::EINVAL)?;
+            let expected = run.memory.as_ptr().addr() + run.offset;
+            if run.addr != addr || run.len as u64 != range || start != expected as u64 {
+                return Err(Errno::EINVAL.into());
+            }
+            return Ok(());
+        }
+        match object {
+            BoundObject::Handle(handle) if *handle == 0 => Ok(()),
+            BoundObject::Handle(handle) => self.names(handle, Name::Object),
+            BoundObject::Memory(_) => Err(Errno::EINVAL.into()),
+        }
+    }
+
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Stop> {
+        Err(Denied::Walk(WalkError::Visitor(rule)).into())
+    }
+}
+
+struct Nested<'r, 'a> {
+    rebuild: &'r mut Rebuild<'a>,
+    work: Option<SubmittedWork>,
+}
+
+impl Visitor for Nested<'_, '_> {
+    type Error = Stop;
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Stop> {
+        self.rebuild.must_be_zero(field)
+    }
+
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Stop> {
+        self.rebuild.reserved(field)
+    }
+
+    fn blob(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Stop> {
+        Err(Errno::EINVAL.into())
+    }
+
+    fn array<W: Walk>(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Stop> {
+        Err(Errno::EINVAL.into())
+    }
+
+    fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Stop> {
+        Err(Errno::EINVAL.into())
+    }
+
+    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Stop> {
+        Err(Errno::EINVAL.into())
+    }
+
+    fn syncobj(
+        &mut self,
+        handle: &mut u32,
+        point: Option<&mut u64>,
+        sync_use: SyncUse,
+    ) -> Result<(), Stop> {
+        self.rebuild.syncobj(handle, point, sync_use)
+    }
+
+    fn user_fence(&mut self, _: &mut u64, _: &mut u64) -> Result<(), Stop> {
+        match self.work {
+            Some(SubmittedWork::Exec { .. }) => Ok(()),
+            _ => Err(Errno::EINVAL.into()),
+        }
+    }
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Stop> {
+        self.rebuild.names(field, name)
+    }
+
+    fn uses<F: Feature>(&mut self, used: F) -> Result<(), Stop> {
+        self.rebuild.uses(used)
+    }
+
+    fn binds(&mut self, object: BoundObject<'_>, binding: Binding) -> Result<(), Stop> {
+        self.rebuild.binds(object, binding)
+    }
+
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Stop> {
+        self.rebuild.deny(rule)
+    }
+}
+
+struct Collect<'a> {
+    returned_args: Counterpart<'a>,
+    returning: vec::IntoIter<Vec<u8>>,
+    segments: Option<&'a mut Vec<u8>>,
+    state: &'a mut SessionState,
+}
+
+impl Visitor for Collect<'_> {
+    type Error = Errno;
+
+    fn args<W: Walk>(&mut self, s: &mut W::Struct) -> Result<(), Errno> {
+        self.returned_args.place(s);
+        W::walk(s, self)
+    }
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, _: &T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn reserved<T: Field>(&mut self, _: &T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn blob(&mut self, ptr: &mut u64, len: u32, dir: Dir) -> Result<(), Errno> {
+        self.returned_args.copy(ptr).ok_or(Errno::EIO)?;
+        if len == 0 || !dir.returns() {
+            return Ok(());
+        }
+        let buffer = self.returning.next().ok_or(Errno::EIO)?;
+        if let Some(list) = self.segments.as_deref_mut() {
+            let returned = segment::push(list, len).map_err(|_| Errno::ENOMEM)?;
+            returned.copy_from_slice(&buffer);
+        }
+        Ok(())
+    }
+
+    fn array<W: Walk>(&mut self, ptr: &mut u64, count: u32, dir: Dir) -> Result<(), Errno> {
+        let len = bytes_of::<W::Struct>(count).map_err(|_| Errno::EIO)?;
+        self.blob(ptr, u32::try_from(len).map_err(|_| Errno::EIO)?, dir)
+    }
+
+    fn chain<L: Link>(&mut self, ptr: &mut u64) -> Result<(), Errno> {
+        self.returned_args.copy(ptr).ok_or(Errno::EIO)
+    }
+
+    fn syncs<S: Syncs>(
+        &mut self,
+        ptr: &mut u64,
+        count: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), Errno> {
+        self.returned_args.copy(ptr).ok_or(Errno::EIO)?;
+        self.returned_args.copy(count).ok_or(Errno::EIO)
+    }
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
+        let succeeded = self.segments.is_some();
+        let state = &mut *self.state;
+        match name {
+            Name::NewObject { size, vm, .. } if succeeded => {
+                let handle = self.returned_args.get(field).ok_or(Errno::EIO)?;
+                *field = state.objects.insert(handle, size, vm)?.get();
+            }
+            Name::ClosedObject if succeeded => {
+                if let Some(id) = ObjectId::new(*field) {
+                    state.objects.remove(id);
+                }
+            }
+            Name::NewQueue { vm, .. } if succeeded => {
+                let handle = self.returned_args.get(field).ok_or(Errno::EIO)?;
+                *field = state.add_queue(handle, vm)?.0.get();
+            }
+            Name::ClosedQueue if succeeded => state.close_queue(queue_id(*field)?)?,
+            Name::NewVm { completion } => {
+                if succeeded {
+                    let vm = self.returned_args.get(field).ok_or(Errno::EIO)?;
+                    state.add_vm(vm, completion);
+                }
+                return Ok(());
+            }
+            Name::ClosedVm { .. } => {
+                if succeeded {
+                    state.close_vm(*field);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.returned_args.copy(field).ok_or(Errno::EIO)
+    }
+
+    fn deny(&mut self, _: &'static dyn Rule) -> Result<(), Errno> {
+        Err(Errno::EIO)
+    }
+}

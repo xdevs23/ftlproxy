@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs::File;
+use std::num::NonZeroU64;
+use std::os::unix::thread::RawPthread;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ftlproxy_core::walk::{
+    Binding, BoundObject, Dir, Field, Link, Name, Registry, Report, Rule, SubmittedWork, Syncs,
+    Visitor, Walk,
+};
+use ftlproxy_exec_objects::Objects;
+use ftlproxy_exec_snapshot::{Replay, Snapshot};
+use ftlproxy_executor::{
+    BindCall, CallError, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
+    InProcessSession, MemoryBind, MemoryChange, MemoryError, MemoryWatch, ObjectFile,
+    ObjectFileError, Session, errno,
+};
+use ftlproxy_host_driver::{DeviceFile, Mapped, Node, wire_errno};
+use ftlproxy_mutex_lock::lock;
+use ftlproxy_walk::walk_each;
+use ftlproxy_wire::segment::Segments;
+use ftlproxy_wire::session::{Executed, ObjectId, SessionReply, SessionRequest, VmId, Watch};
+use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
+use rustix::fs::{MemfdFlags, memfd_create};
+
+pub struct Emulated<R> {
+    registry: R,
+    replay: Replay,
+    sessions: AtomicU32,
+    page: NonZeroU64,
+}
+
+impl<R> Emulated<R> {
+    pub fn new(registry: R, snapshot: Snapshot, page: NonZeroU64) -> Emulated<R> {
+        Emulated {
+            registry,
+            replay: Replay::new(snapshot),
+            sessions: AtomicU32::new(0),
+            page,
+        }
+    }
+
+    fn session(&self, events: Events) -> Result<EmulatedSession<R>, Errno>
+    where
+        R: Copy,
+    {
+        let id = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
+        Ok(EmulatedSession {
+            id,
+            registry: self.registry,
+            replay: self.replay.open(events)?,
+            state: State::default(),
+            page: self.page,
+        })
+    }
+}
+
+impl<R: Registry + Copy + Send + Sync + 'static> InProcessExecutor for Emulated<R> {
+    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+        Ok(Box::new(self.session(events)?))
+    }
+}
+
+impl<R: Registry + Copy + Send + Sync + 'static> Executor for Emulated<R> {
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+        self.replay.identity()
+    }
+
+    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+        Ok(Box::new(self.session(events)?))
+    }
+
+    fn health(&self) -> Health {
+        Health::Ok
+    }
+
+    fn replies(&self) -> bool {
+        self.replay.replies()
+    }
+}
+
+struct EmulatedSession<R> {
+    id: SessionId,
+    registry: R,
+    replay: Box<dyn Session>,
+    state: State,
+    page: NonZeroU64,
+}
+
+#[derive(Default)]
+struct State {
+    objects: Objects,
+    vms: HashSet<VmId>,
+    last_vm: u32,
+    files: HashMap<ObjectId, Arc<File>>,
+}
+
+impl<R: Registry + Send> Session for EmulatedSession<R> {
+    fn id(&self) -> SessionId {
+        self.id
+    }
+
+    fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
+        let state = &mut self.state;
+        match request {
+            SessionRequest::Call { nr, args, segments } => {
+                match state.call(&self.registry, self.page, nr, args, segments) {
+                    Some(called) => Ok(SessionReply::Executed(Executed {
+                        called,
+                        fence: None,
+                    })),
+                    None => self.replay.run(request),
+                }
+            }
+            SessionRequest::Read(range) => {
+                Ok(SessionReply::Bytes(state.objects.read(&InMemory, range)?))
+            }
+            SessionRequest::Write(changes) => {
+                state.objects.write(&InMemory, changes)?;
+                Ok(SessionReply::Done)
+            }
+            SessionRequest::ReadChanged(ranges) => Ok(SessionReply::Changes(
+                state.objects.read_changed(&InMemory, ranges)?,
+            )),
+            SessionRequest::Watch(_)
+            | SessionRequest::WatchQueue(_)
+            | SessionRequest::CancelWatch { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
+        }
+    }
+}
+
+impl<R: Registry + Send> InProcess for EmulatedSession<R> {
+    fn bind_memory(&mut self, bind: MemoryBind) -> Result<(), MemoryError> {
+        for (index, run) in bind.runs.iter().enumerate() {
+            run.check(bind.access, self.page)
+                .map_err(|fault| MemoryError::Run { run: index, fault })?;
+        }
+        Ok(())
+    }
+
+    fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
+        for run in call.changes.iter().filter_map(|change| match change {
+            MemoryChange::Map(run) => Some(run),
+            MemoryChange::Unmap(_) => None,
+        }) {
+            run.check(GpuAccess::ReadWrite, self.page)
+                .map_err(|_| CallError::Refused(Errno::EINVAL))?;
+        }
+        let called = self
+            .state
+            .call(&self.registry, self.page, call.nr, call.args, call.segments)
+            .ok_or(CallError::Refused(Errno::EOPNOTSUPP))?;
+        Ok(Executed {
+            called,
+            fence: None,
+        })
+    }
+
+    fn watch_memory(&mut self, _: Watch, _: MemoryWatch) -> Result<(), CallError> {
+        Err(CallError::Refused(Errno::EOPNOTSUPP))
+    }
+
+    fn unbind(&mut self, vm: VmId, _: u64, _: u64) -> Result<(), MemoryError> {
+        self.state
+            .vms
+            .contains(&vm)
+            .then_some(())
+            .ok_or(MemoryError::UnknownVm(vm))
+    }
+
+    fn object_file(&mut self, object: ObjectId) -> Result<ObjectFile, ObjectFileError> {
+        let len = self
+            .state
+            .objects
+            .size(object)
+            .map_err(|_| ObjectFileError::UnknownObject(object))?;
+        if let Some(file) = self.state.files.get(&object) {
+            return Ok(ObjectFile {
+                file: file.clone(),
+                offset: 0,
+                len,
+            });
+        }
+        let fd = memfd_create("ftlproxy-emulated-object", MemfdFlags::CLOEXEC)
+            .map_err(|error| ObjectFileError::Offset(wire_errno(error)))?;
+        let file = Arc::new(File::from(fd));
+        file.set_len(len)
+            .map_err(|error| ObjectFileError::Offset(errno(&error)))?;
+        let _none_for_a_new_object = self.state.files.insert(object, file.clone());
+        Ok(ObjectFile {
+            file,
+            offset: 0,
+            len,
+        })
+    }
+}
+
+impl State {
+    fn call(
+        &mut self,
+        registry: &impl Registry,
+        page: NonZeroU64,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+    ) -> Option<Called<Vec<u8>>> {
+        let mut returned = args.to_vec();
+        let failed = |errno| {
+            Some(Called {
+                result: Err(errno),
+                args: args.to_vec(),
+            })
+        };
+        for commit in [false, true] {
+            let mut sent = segments.to_vec();
+            let mut emulate = Emulate {
+                state: self,
+                segments: Segments::new(&mut sent),
+                commit,
+                answers: false,
+                vm: None,
+                page,
+            };
+            let walk = registry.ioctl::<Emulate<'_, '_>>(nr)?;
+            let walked = walk.walk(&mut returned, &mut emulate);
+            if !emulate.answers {
+                return None;
+            }
+            if let Err(error) = walked {
+                return failed(error.or_size(Errno::EINVAL));
+            }
+        }
+        Some(Called {
+            result: Ok(Vec::new()),
+            args: returned,
+        })
+    }
+}
+
+struct Emulate<'s, 'g> {
+    state: &'s mut State,
+    segments: Segments<'g>,
+    commit: bool,
+    answers: bool,
+    vm: Option<VmId>,
+    page: NonZeroU64,
+}
+
+impl Emulate<'_, '_> {
+    fn next_segment(&mut self) -> Result<Vec<u8>, Errno> {
+        let segment = self.segments.next().ok_or(Errno::EINVAL)?;
+        Ok(segment.map_err(|_| Errno::EINVAL)?.to_vec())
+    }
+
+    fn is_object_size_of_whole_pages(&self, size: u64) -> bool {
+        size.is_multiple_of(self.page.get())
+    }
+
+    fn skip_segment(&mut self) -> Result<(), Errno> {
+        match self.segments.next() {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(_)) | None => Err(Errno::EINVAL),
+        }
+    }
+
+    fn object(&self, id: u32) -> Result<ObjectId, Errno> {
+        let id = ObjectId::new(id).ok_or(Errno::ENOENT)?;
+        self.state.objects.handle(id).map(|_| id)
+    }
+
+    fn check_object(&self, id: u32) -> Result<(), Errno> {
+        self.object(id).map(|_exists| ())
+    }
+
+    fn vm(&self, id: u32, missing: Errno) -> Result<VmId, Errno> {
+        let id = VmId::new(id).ok_or(missing)?;
+        self.state.vms.contains(&id).then_some(id).ok_or(missing)
+    }
+}
+
+impl Visitor for Emulate<'_, '_> {
+    type Error = Errno;
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        zero(field)
+    }
+
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        zero(field)
+    }
+
+    fn blob(&mut self, _: &mut u64, len: u32, dir: Dir) -> Result<(), Errno> {
+        if len != 0 && dir.returns() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if len != 0 && dir.sends() {
+            self.skip_segment()?;
+        }
+        Ok(())
+    }
+
+    fn reported_out(&mut self, _: &mut u64, _: &mut u32, _: Report) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn array<W: Walk>(&mut self, _: &mut u64, count: u32, dir: Dir) -> Result<(), Errno> {
+        if count == 0 {
+            return Ok(());
+        }
+        if dir.returns() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut structs = self.next_segment()?;
+        walk_each::<W, _>(&mut structs, self).map_err(|error| error.or_size(Errno::EINVAL))
+    }
+
+    fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Errno> {
+        let mut links = self.next_segment()?;
+        walk_each::<L, _>(&mut links, self).map_err(|error| error.or_size(Errno::EINVAL))
+    }
+
+    fn syncs<S: Syncs>(
+        &mut self,
+        _: &mut u64,
+        count: &mut u32,
+        at: SubmittedWork,
+    ) -> Result<(), Errno> {
+        if matches!(at, SubmittedWork::Exec { .. }) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if *count != 0 {
+            self.skip_segment()?;
+        }
+        Ok(())
+    }
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
+        if let Name::VmAttributes { .. } = name {
+            return Ok(());
+        }
+        self.answers = true;
+        let commit = self.commit;
+        match name {
+            Name::NewObject { size, .. } if !self.is_object_size_of_whole_pages(size) => {
+                return Err(Errno::EINVAL);
+            }
+            Name::NewObject {
+                vm: Some(vm),
+                unknown,
+                ..
+            } if !commit => {
+                let _known = self.vm(vm.get(), unknown)?;
+            }
+            Name::NewObject { size, vm, .. } if commit => {
+                *field = self.state.objects.insert(0, size, vm)?.get();
+            }
+            Name::Object => self.check_object(*field)?,
+            Name::ClosedObject => {
+                let object = self.object(*field)?;
+                if commit {
+                    self.state.objects.remove(object);
+                    drop(self.state.files.remove(&object));
+                }
+            }
+            Name::Vm { unknown } => self.vm = Some(self.vm(*field, unknown)?),
+            Name::NewVm { .. } if commit => {
+                self.state.last_vm += 1;
+                let vm = VmId::new(self.state.last_vm).ok_or(Errno::ENOMEM)?;
+                *field = vm.get();
+                let _new_vm = self.state.vms.insert(vm);
+            }
+            Name::ClosedVm { unknown } => {
+                let vm = self.vm(*field, unknown)?;
+                if commit {
+                    let _closed_vm = self.state.vms.remove(&vm);
+                }
+            }
+            Name::NewObject { .. } | Name::NewVm { .. } | Name::VmAttributes { .. } => {}
+            Name::Queue | Name::NewQueue { .. } | Name::ClosedQueue => {
+                return Err(Errno::EOPNOTSUPP);
+            }
+        }
+        Ok(())
+    }
+
+    fn binds(&mut self, object: BoundObject<'_>, _: Binding) -> Result<(), Errno> {
+        self.answers = true;
+        match object {
+            BoundObject::Handle(0) => {}
+            BoundObject::Handle(id) => self.check_object(*id)?,
+            BoundObject::Memory(id) => self.check_object(id.get())?,
+        }
+        self.vm.is_some().then_some(()).ok_or(Errno::EINVAL)
+    }
+
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Errno> {
+        self.answers = true;
+        Err(rule.errno())
+    }
+}
+
+fn zero<T: Field>(field: &T) -> Result<(), Errno> {
+    field.is_zero().then_some(()).ok_or(Errno::EINVAL)
+}
+
+struct InMemory;
+
+impl DeviceFile for InMemory {
+    unsafe fn ioctl(&self, _: u32, _: *mut c_void) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+}
+
+impl Node for InMemory {
+    fn map(&self, _: u32, size: u64) -> Result<Arc<dyn Mapped>, Errno> {
+        let size = usize::try_from(size).map_err(|_| Errno::ENOMEM)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve(size).map_err(|_| Errno::ENOMEM)?;
+        bytes.resize(size, 0);
+        Ok(Arc::new(Memory(Mutex::new(bytes))))
+    }
+
+    fn interrupt(&self, _: RawPthread) -> Result<(), Errno> {
+        Ok(())
+    }
+}
+
+struct Memory(Mutex<Vec<u8>>);
+
+impl Mapped for Memory {
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Errno> {
+        let bytes = lock(&self.0);
+        let bytes = bytes.get(offset..offset + out.len()).ok_or(Errno::EINVAL)?;
+        out.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), Errno> {
+        let mut memory = lock(&self.0);
+        let target = memory.get_mut(offset..offset + bytes.len());
+        target.ok_or(Errno::EINVAL)?.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn address(&self, _: usize) -> u64 {
+        0
+    }
+}

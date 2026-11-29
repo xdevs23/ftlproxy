@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "clinfo"
+requires = ["work"]
+action.run = { command = ["clinfo"], stdout = [
+  '^\s+Device Vendor ID\s+0x(?<vendor>[0-9a-f]+)$',
+  '^\s+Device Type\s+GPU$',
+  '^\s+Device PCI bus info \(KHR\)\s+PCI-E, {presented}$',
+] }
+
+[[step]]
+name = "compute"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-clcompute"]
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"

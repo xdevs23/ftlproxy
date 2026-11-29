@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[workspace]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Each version is the newest release on crates.io, not yanked, and OSV lists no advisory for it:
+# cargo-lock 11.1.0, serde 1.0.229 and toml 1.2.3 (all three checked on 2026-11-26).
+[workspace.dependencies]
+cargo-lock = "=11.1.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+toml = "=1.2.3"
+ftlproxy-causes = { path = "../../crates/ftlproxy-causes" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_results = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+let_underscore_must_use = "deny"
+
+[package]
+name = "ftlproxy-lock-closure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cargo-lock.workspace = true
+ftlproxy-causes.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[workspace]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# None is yanked, and OSV lists no advisory for them. syn 3.0.10 is newer than 3.0.9, which
+# `tools/uapi-gen` uses too, like prettyplease 0.3.0 (all checked on 2026-11-27).
+[workspace.dependencies]
+prettyplease = "=0.3.0"
+quote = "=1.0.47"
+syn = { version = "=3.0.9", features = ["full", "visit-mut"] }
+ftlproxy-causes = { path = "../../crates/ftlproxy-causes" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_results = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+let_underscore_must_use = "deny"
+
+[package]
+name = "ftlproxy-sys-lint-clean"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ftlproxy-causes.workspace = true
+prettyplease.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+[lints]
+workspace = true

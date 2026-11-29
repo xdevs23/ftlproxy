@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-backend-region"
+description = "The shared memory region of the vhost-user device of the forwarder, where the frontend maps the files of host objects for the guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vhost = { workspace = true, features = ["vhost-user-backend"] }
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+ftlproxy-causes.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-mutex-lock.workspace = true
+ftlproxy-residency.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+tempfile.workspace = true

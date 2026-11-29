@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-vulkan"
+description = "The Vulkan instance, the selection of a physical device, the logical device that runs recorded commands, and its buffers, images and other objects, shared by the Vulkan tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash.workspace = true
+serde.workspace = true
+ftlproxy-compute.workspace = true
+ftlproxy-report.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

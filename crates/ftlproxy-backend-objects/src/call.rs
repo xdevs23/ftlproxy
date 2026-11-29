@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use ftlproxy_core::host::HostVendor;
+use ftlproxy_core::policy::Policy;
+use ftlproxy_core::walk::{
+    Binding, BoundObject, Completion, Dir, DriverQueueState, Feature, Field, Ioctl, Link, Name,
+    PartialVisitor, Queue, Residence, Rule, SubmittedWork, Syncs, Visitor, Walk,
+};
+use ftlproxy_executor::{CallError, Denied, DeniedUse};
+use ftlproxy_walk::sent::{self, SentSegments};
+use ftlproxy_walk::walk_each;
+use ftlproxy_wire::pages::{Entries, PageRun};
+use ftlproxy_wire::segment::Segments;
+use ftlproxy_wire::session::{ObjectId, QueueId, VmId};
+use ftlproxy_wire::{Errno, WireError};
+
+use super::{Failure, New};
+use crate::usage::Usage;
+
+#[derive(Default)]
+pub(super) struct Call {
+    pub(super) new: Option<New>,
+    pub(super) closed: Option<ObjectId>,
+    pub(super) vm: Option<VmId>,
+    pub(super) binds: Vec<(Option<ObjectId>, Binding)>,
+    pub(super) new_queue: Option<(VmId, DriverQueueState)>,
+    pub(super) closed_queue: Option<QueueId>,
+    pub(super) closed_vm: Option<VmId>,
+    pub(super) exec: Option<Exec>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Exec {
+    pub(super) queue: QueueId,
+    pub(super) completion: Option<Completion>,
+    pub(super) writes_user_fences: Option<bool>,
+    pub(super) user_fence: Option<UserFence>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UserFence {
+    pub(super) addr: u64,
+    pub(super) value: u64,
+}
+
+pub(super) enum Rejected {
+    Malformed,
+    Denied(DeniedUse),
+}
+
+impl From<WireError> for Rejected {
+    fn from(_: WireError) -> Rejected {
+        Rejected::Malformed
+    }
+}
+
+pub(super) enum CallFailure {
+    Refused(Errno),
+    Denied(DeniedUse),
+    Failed(Failure),
+}
+
+impl From<Rejected> for CallFailure {
+    fn from(rejected: Rejected) -> CallFailure {
+        match rejected {
+            Rejected::Malformed => CallFailure::Refused(Errno::EINVAL),
+            Rejected::Denied(denied) => CallFailure::Denied(denied),
+        }
+    }
+}
+
+impl From<CallError> for CallFailure {
+    fn from(error: CallError) -> CallFailure {
+        CallFailure::Failed(Failure::Call(error))
+    }
+}
+
+impl From<Failure> for CallFailure {
+    fn from(failure: Failure) -> CallFailure {
+        CallFailure::Failed(failure)
+    }
+}
+
+impl CallFailure {
+    pub(super) fn into_failure(self, registry: &impl HostVendor, nr: u32, args: &[u8]) -> Failure {
+        let selector = || registry.selector(nr, args);
+        match self {
+            CallFailure::Refused(errno) => Failure::Refused {
+                nr,
+                selector: selector(),
+                errno,
+            },
+            CallFailure::Denied(denied) => Failure::Denied {
+                nr,
+                selector: selector(),
+                denied: Denied::Use(denied),
+            },
+            CallFailure::Failed(failure) => failure,
+        }
+    }
+}
+
+pub(super) struct Sent<'a> {
+    policy: &'a dyn Policy,
+    usage: &'a Usage,
+    segments: Segments<'a>,
+    pages: Entries<'a>,
+    call: Call,
+    check: bool,
+}
+
+impl<'a> Sent<'a> {
+    pub(super) fn read(
+        registry: &impl HostVendor,
+        usage: &'a Usage,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+        pages: &mut [u8],
+        check: bool,
+    ) -> Result<Option<Call>, Rejected> {
+        let mut segments = segments.to_vec();
+        let Some(walk) = registry.ioctl::<Sent<'_>>(nr) else {
+            return Ok(None);
+        };
+        let mut sent = Sent {
+            policy: registry,
+            usage,
+            segments: Segments::new(&mut segments),
+            pages: Entries::new(pages),
+            call: Call::default(),
+            check,
+        };
+        let walked = walk.walk(&mut args.to_vec(), &mut sent);
+        walked.map_err(|error| error.or_size(Rejected::Malformed))?;
+        if sent.pages.next().is_some() || (check && sent.segments.next().is_some()) {
+            return Err(Rejected::Malformed);
+        }
+        Ok(Some(sent.call))
+    }
+
+    fn runs(&mut self, size: u64) -> Result<Vec<PageRun>, WireError> {
+        let runs: Vec<PageRun> = self.pages.next().ok_or(WireError::Truncated)??.collect();
+        let len = runs
+            .iter()
+            .try_fold(0u64, |len, run| len.checked_add(run.len));
+        if len != Some(size) {
+            return Err(WireError::Malformed);
+        }
+        Ok(runs)
+    }
+}
+
+impl<'a> SentSegments<'a> for Sent<'a> {
+    fn next_segment(&mut self) -> Result<&'a mut [u8], Rejected> {
+        Ok(self.segments.next().ok_or(WireError::Truncated)??)
+    }
+
+    fn not_structs() -> Rejected {
+        Rejected::Malformed
+    }
+}
+
+impl Visitor for Sent<'_> {
+    type Error = Rejected;
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Rejected> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Rejected> {
+        (!self.check || field.is_zero())
+            .then_some(())
+            .ok_or(Rejected::Malformed)
+    }
+
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Rejected> {
+        self.must_be_zero(field)
+    }
+
+    fn blob(&mut self, _: &mut u64, len: u32, dir: Dir) -> Result<(), Rejected> {
+        sent::blob(self, len, dir)
+    }
+
+    fn array<W: Walk>(&mut self, _: &mut u64, count: u32, dir: Dir) -> Result<(), Rejected> {
+        sent::array::<W, _>(self, count, dir)
+    }
+
+    fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Rejected> {
+        sent::chain(self)
+    }
+
+    fn syncs<S: Syncs>(
+        &mut self,
+        _: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), Rejected> {
+        if let SubmittedWork::Exec {
+            queue,
+            completion,
+            writes_user_fences,
+            ..
+        } = work
+        {
+            self.call.exec = QueueId::new(queue).map(|queue| Exec {
+                queue,
+                completion,
+                writes_user_fences,
+                user_fence: None,
+            });
+        }
+        if let Some(entries) = sent::syncs(self, *count)?
+            && self.call.exec.is_some()
+        {
+            walk_each::<S, _>(entries, self).map_err(|error| error.or_size(Rejected::Malformed))?;
+        }
+        Ok(())
+    }
+
+    fn user_fence(&mut self, addr: &mut u64, value: &mut u64) -> Result<(), Rejected> {
+        if let Some(exec) = &mut self.call.exec {
+            exec.user_fence = Some(UserFence {
+                addr: *addr,
+                value: *value,
+            });
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self, queue: u32) -> Result<Option<Queue>, Rejected> {
+        Ok(QueueId::new(queue).and_then(|queue| self.usage.queue(queue)))
+    }
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Rejected> {
+        match name {
+            Name::NewObject {
+                size, residence, ..
+            } => {
+                self.call.new = Some(match residence {
+                    Residence::GuestRam => New::GuestRam {
+                        size,
+                        runs: self.runs(size)?,
+                    },
+                    Residence::Host => New::Host { size },
+                });
+            }
+            Name::ClosedObject => self.call.closed = ObjectId::new(*field),
+            Name::Vm { .. } => self.call.vm = VmId::new(*field),
+            Name::NewQueue { vm, state, .. } => {
+                self.call.new_queue = VmId::new(vm).map(|vm| (vm, state));
+            }
+            Name::ClosedQueue => self.call.closed_queue = QueueId::new(*field),
+            Name::ClosedVm { .. } => self.call.closed_vm = VmId::new(*field),
+            Name::Object | Name::NewVm { .. } | Name::VmAttributes { .. } | Name::Queue => {}
+        }
+        Ok(())
+    }
+
+    fn binds(&mut self, object: BoundObject<'_>, binding: Binding) -> Result<(), Rejected> {
+        let id = match object {
+            BoundObject::Handle(id) => ObjectId::new(*id),
+            BoundObject::Memory(id) => Some(ObjectId(id)),
+        };
+        self.call.binds.push((id, binding));
+        Ok(())
+    }
+
+    fn uses<F: Feature>(&mut self, used: F) -> Result<(), Rejected> {
+        if self.check {
+            self.policy
+                .check_use(&used)
+                .map_err(|denied| Rejected::Denied(DeniedUse::new(used, denied)))?;
+        }
+        Ok(())
+    }
+
+    fn deny(&mut self, _: &'static dyn Rule) -> Result<(), Rejected> {
+        if self.check {
+            Err(Rejected::Malformed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Returned {
+    pub(super) object: Option<ObjectId>,
+    pub(super) vm: Option<(VmId, Completion)>,
+    pub(super) queue: Option<QueueId>,
+}
+
+impl PartialVisitor for Returned {
+    type Error = Errno;
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
+        match name {
+            Name::NewObject { .. } => self.object = ObjectId::new(*field),
+            Name::NewVm { completion } => self.vm = VmId::new(*field).map(|vm| (vm, completion)),
+            Name::NewQueue { .. } => self.queue = QueueId::new(*field),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn deny(&mut self, _: &'static dyn Rule) -> Result<(), Errno> {
+        Ok(())
+    }
+}
+
+pub(super) fn write_new_object_id(
+    create: &Ioctl<NewObjectId>,
+    args: &mut [u8],
+    id: ObjectId,
+) -> Result<(), Errno> {
+    let mut new = NewObjectId { id, named: false };
+    create.walk(args, &mut new).map_err(|_| Errno::EINVAL)?;
+    if new.named { Ok(()) } else { Err(Errno::EIO) }
+}
+
+pub(super) struct NewObjectId {
+    id: ObjectId,
+    named: bool,
+}
+
+impl PartialVisitor for NewObjectId {
+    type Error = &'static dyn Rule;
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), &'static dyn Rule> {
+        if let Name::NewObject { .. } = name {
+            *field = self.id.get();
+            self.named = true;
+        }
+        Ok(())
+    }
+
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), &'static dyn Rule> {
+        Err(rule)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[relay_log]]
+event = "call"
+nr = 0x49
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle",
+  "/dev/dri/by-path/pci-{presented}-card", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "results directory"
+action.run = { command = ["mkdir", "-p", "/out/vulkan"] }
+
+[[step]]
+name = "draw"
+requires = ["work"]
+exists = ["/out/vulkan/draw.png"]
+[step.action.run]
+command = ["ftlproxy-vkdraw", "draw", "--output", "/out/vulkan/draw.png"]
+[step.action.run.json]
+"/device/name" = "Intel(R) Arc(tm) B580 Graphics (BMG G21)"
+"/device/driver/name" = "Intel open-source Mesa driver"
+"/device/device_type" = "discrete_gpu"
+"/target/width" = 256
+"/target/height" = 256
+"/frames/0/drawn/pixels" = 65536
+"/frames/0/drawn/mismatches" = 0
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+
+[[step]]
+name = "present"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-vkdraw", "present", "--frames", "4"]
+[step.action.run.json]
+"/device/name" = "Intel(R) Arc(tm) B580 Graphics (BMG G21)"
+"/device/driver/name" = "Intel open-source Mesa driver"
+"/device/device_type" = "discrete_gpu"
+"/frames/0/drawn/mismatches" = 0
+"/frames/1/drawn/mismatches" = 0
+"/frames/2/drawn/mismatches" = 0
+"/frames/3/drawn/mismatches" = 0
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+
+[[step]]
+name = "capture"
+requires = ["work"]
+exists = [
+  "/out/vulkan/frames/0.png", "/out/vulkan/frames/1.png",
+  "/out/vulkan/frames/2.png", "/out/vulkan/frames/3.png",
+]
+[step.action.run]
+command = [
+  "sh", "-c",
+  "ftlproxy-vkdraw --report /out/vulkan/capture.json present --frames 4 --capture; status=$?; if [ -d /tmp/vulkan/frames ]; then cp -r /tmp/vulkan/frames /out/vulkan/ || exit; fi; exit \"$status\"",
+]
+env = { VK_LAYER_MESA_SCREENSHOT_CONFIG = "frames=all,output_dir=/tmp/vulkan/frames" }
+json_file = "/out/vulkan/capture.json"
+[step.action.run.json]
+"/device/name" = "Intel(R) Arc(tm) B580 Graphics (BMG G21)"
+"/device/driver/name" = "Intel open-source Mesa driver"
+"/device/device_type" = "discrete_gpu"
+"/frames/0/drawn/mismatches" = 0
+"/frames/1/drawn/mismatches" = 0
+"/frames/2/drawn/mismatches" = 0
+"/frames/3/drawn/mismatches" = 0
+"/frames/0/captured/mismatches" = 0
+"/frames/1/captured/mismatches" = 0
+"/frames/2/captured/mismatches" = 0
+"/frames/3/captured/mismatches" = 0
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"

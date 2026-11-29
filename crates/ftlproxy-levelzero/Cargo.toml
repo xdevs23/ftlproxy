@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-levelzero"
+description = "Rust bindings of the part of the Level Zero API that the Level Zero sample calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libloading.workspace = true
+zerocopy.workspace = true

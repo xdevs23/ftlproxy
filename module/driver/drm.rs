@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! The DRM device of a forwarded GPU.
+
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+
+use ftlproxy_uapi::drm::{DRM_COMMAND_BASE, DRM_COMMAND_END};
+use ftlproxy_uapi::{ioc_size, is_dense, Ioctl};
+use kernel::error::{from_err_ptr, to_result};
+use kernel::prelude::*;
+use kernel::str::CString;
+
+use crate::sys;
+
+/// The identity of a DRM driver, as `DRM_IOCTL_VERSION` reports it.
+pub struct Version {
+    /// The name, by which userspace selects its driver.
+    pub name: CString,
+    /// The description.
+    pub desc: CString,
+    /// The major version.
+    pub major: c_int,
+    /// The minor version.
+    pub minor: c_int,
+    /// The patch level.
+    pub patchlevel: c_int,
+}
+
+/// What a DRM device does with the files that userspace opens on it and their ioctls.
+pub trait Files: Send + Sync + 'static {
+    /// The state of one open file.
+    type File: Send + Sync + 'static;
+
+    /// The state of a file that userspace opens. An error fails the open.
+    fn open(&self) -> impl PinInit<Self::File, Error>;
+
+    /// Handles the ioctl `nr` of `file`.
+    fn ioctl(&self, file: &Self::File, drm_file: DrmFile<'_>, nr: u32, args: &mut [u8]) -> Result;
+
+    /// Ends `file`, which userspace closed.
+    fn close(&self, file: &Self::File);
+}
+
+/// The DRM file of an ioctl, for as long as the ioctl runs.
+#[derive(Clone, Copy)]
+pub struct DrmFile<'a> {
+    drm: *mut sys::drm_device,
+    file: *mut sys::drm_file,
+    ioctl: PhantomData<&'a sys::drm_file>,
+}
+
+impl DrmFile<'_> {
+    /// The device, which is valid while the ioctl runs.
+    pub fn drm(&self) -> *mut sys::drm_device {
+        self.drm
+    }
+
+    /// The file, which is open while the ioctl runs.
+    pub fn file(&self) -> *mut sys::drm_file {
+        self.file
+    }
+}
+
+const MODESET_SO_THAT_MESA_LISTS_NO_DISPLAYS: u32 = sys::drm_driver_feature_DRIVER_MODESET;
+
+const FEATURES: u32 = sys::drm_driver_feature_DRIVER_GEM
+    | MODESET_SO_THAT_MESA_LISTS_NO_DISPLAYS
+    | sys::drm_driver_feature_DRIVER_RENDER
+    | sys::drm_driver_feature_DRIVER_SYNCOBJ
+    | sys::drm_driver_feature_DRIVER_SYNCOBJ_TIMELINE;
+
+const MAX_COMMANDS: usize = (DRM_COMMAND_END - DRM_COMMAND_BASE) as usize;
+
+/// A registered DRM device. Dropping it unplugs the device.
+pub struct Registration(NonNull<sys::drm_device>);
+
+impl Registration {
+    /// # Safety
+    ///
+    /// `parent` is a valid device.
+    pub unsafe fn new<F: Files>(
+        parent: *mut sys::device,
+        version: &Version,
+        files: F,
+        commands: &'static [Ioctl],
+    ) -> Result<Self> {
+        // SAFETY: the parent is valid.
+        let drm = unsafe { alloc(parent, version, files, commands) }?;
+        // SAFETY: the device is allocated and not registered.
+        if let Err(error) = to_result(unsafe { sys::drm_dev_register(drm.as_ptr(), 0) }) {
+            // SAFETY: the reference of the allocation is the only one.
+            unsafe { sys::drm_dev_put(drm.as_ptr()) };
+            return Err(error);
+        }
+        Ok(Self(drm))
+    }
+}
+
+// SAFETY: the registration only unplugs and puts the device when it drops, which the DRM core
+// allows from any thread.
+unsafe impl Send for Registration {}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // SAFETY: the device is registered, and the registration has a reference of it.
+        unsafe {
+            sys::drm_dev_unplug(self.0.as_ptr());
+            sys::drm_dev_put(self.0.as_ptr());
+        }
+    }
+}
+
+/// # Safety
+///
+/// `parent` is a valid device.
+unsafe fn alloc<F: Files>(
+    parent: *mut sys::device,
+    version: &Version,
+    files: F,
+    commands: &'static [Ioctl],
+) -> Result<NonNull<sys::drm_device>> {
+    let driver = KBox::into_raw(Driver::new(version, files, commands)?);
+    // SAFETY: the parent is valid and the driver complete. The device is the whole allocation.
+    let allocated = from_err_ptr(unsafe {
+        sys::__drm_dev_alloc(
+            parent,
+            &raw const (*driver).raw,
+            size_of::<sys::drm_device>(),
+            0,
+        )
+    });
+    let drm = match allocated {
+        // SAFETY: the allocation returns a device or an error, never null.
+        Ok(drm) => unsafe { NonNull::new_unchecked(drm.cast::<sys::drm_device>()) },
+        Err(error) => {
+            // SAFETY: there is no device, so nothing refers to the driver.
+            drop(unsafe { KBox::from_raw(driver) });
+            return Err(error);
+        }
+    };
+    // SAFETY: the device is valid. Its release calls `release_driver` with the driver.
+    let added = to_result(unsafe {
+        sys::__drmm_add_action(
+            drm.as_ptr(),
+            Some(release_driver::<F>),
+            driver.cast(),
+            c"ftlproxy driver".as_ptr().cast(),
+        )
+    });
+    if let Err(error) = added {
+        // SAFETY: the reference of the allocation is the only one, and the device goes before
+        // the driver it refers to.
+        unsafe {
+            sys::drm_dev_put(drm.as_ptr());
+            drop(KBox::from_raw(driver));
+        }
+        return Err(error);
+    }
+    // SAFETY: the device is valid and not registered. Its release cleans the mode configuration up
+    // before it releases the driver, whose functions the configuration points to, because the
+    // device releases in the reverse order of the actions added.
+    let configured = to_result(unsafe { sys::drmm_mode_config_init(drm.as_ptr()) });
+    if let Err(error) = configured {
+        // SAFETY: the reference of the allocation is the only one. Its release drops the driver.
+        unsafe { sys::drm_dev_put(drm.as_ptr()) };
+        return Err(error);
+    }
+    // SAFETY: the device is valid and not registered, and the driver lives as long as the device.
+    unsafe { (*drm.as_ptr()).mode_config.funcs = &raw const (*driver).mode_config };
+    Ok(drm)
+}
+
+#[repr(C)]
+struct Driver<F: Files> {
+    raw: sys::drm_driver,
+    ioctls: KVec<sys::drm_ioctl_desc>,
+    commands: &'static [Ioctl],
+    mode_config: sys::drm_mode_config_funcs,
+    files: F,
+    _name: CString,
+    _desc: CString,
+}
+
+macro_rules! calls {
+    ($files:ty; $($index:literal)*) => {
+        [$(Some(call::<$files, $index>)),*]
+    };
+}
+
+impl<F: Files> Driver<F> {
+    const CALLS: [sys::drm_ioctl_t; MAX_COMMANDS] = calls!(F;
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+        34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
+        65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+    );
+
+    fn new(version: &Version, files: F, commands: &'static [Ioctl]) -> Result<KBox<Self>> {
+        let name = CString::try_from(&*version.name)?;
+        let desc = CString::try_from(&*version.desc)?;
+        let ioctls = Self::ioctl_table(commands)?;
+        let raw = sys::drm_driver {
+            driver_features: FEATURES,
+            num_ioctls: c_int::try_from(ioctls.len())?,
+            ioctls: ioctls.as_ptr(),
+            open: Some(open::<F>),
+            postclose: Some(postclose::<F>),
+            // SAFETY: the shim has no precondition.
+            fops: unsafe { sys::ftlproxy_gem_fops() },
+            name: name.as_char_ptr().cast_mut(),
+            desc: desc.as_char_ptr().cast_mut(),
+            major: version.major,
+            minor: version.minor,
+            patchlevel: version.patchlevel,
+            ..Default::default()
+        };
+        Ok(KBox::new(
+            Self {
+                raw,
+                ioctls,
+                commands,
+                mode_config: sys::drm_mode_config_funcs {
+                    fb_create: Some(fb_create),
+                    ..Default::default()
+                },
+                files,
+                _name: name,
+                _desc: desc,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    fn ioctl_table(commands: &[Ioctl]) -> Result<KVec<sys::drm_ioctl_desc>> {
+        if commands.len() > MAX_COMMANDS || !is_dense(commands) {
+            return Err(EINVAL);
+        }
+        let mut ioctls = KVec::with_capacity(commands.len(), GFP_KERNEL)?;
+        for (command, call) in commands.iter().zip(Self::CALLS) {
+            ioctls.push(
+                sys::drm_ioctl_desc {
+                    cmd: command.cmd,
+                    flags: sys::drm_ioctl_flags_DRM_RENDER_ALLOW,
+                    func: call,
+                    name: command.name.as_ptr().cast(),
+                },
+                GFP_KERNEL,
+            )?;
+        }
+        Ok(ioctls)
+    }
+
+    /// # Safety
+    ///
+    /// `drm` is a valid device that `alloc` allocated with files `F`.
+    unsafe fn of<'a>(drm: *const sys::drm_device) -> &'a Self {
+        // SAFETY: the driver of the device is the `raw` part at the start of a `Driver<F>`, which
+        // lives as long as the device.
+        unsafe { &*(*drm).driver.cast::<Self>() }
+    }
+}
+
+unsafe extern "C" fn release_driver<F: Files>(_drm: *mut sys::drm_device, driver: *mut c_void) {
+    // SAFETY: `alloc` gave the device this driver, which the device releases once.
+    drop(unsafe { KBox::from_raw(driver.cast::<Driver<F>>()) });
+}
+
+unsafe extern "C" fn fb_create(
+    _drm: *mut sys::drm_device,
+    _file: *mut sys::drm_file,
+    _info: *const sys::drm_format_info,
+    _mode_cmd: *const sys::drm_mode_fb_cmd2,
+) -> *mut sys::drm_framebuffer {
+    EINVAL.to_ptr()
+}
+
+unsafe extern "C" fn open<F: Files>(drm: *mut sys::drm_device, file: *mut sys::drm_file) -> c_int {
+    // SAFETY: the DRM core opens files of a device of its driver.
+    let files = &unsafe { Driver::<F>::of(drm) }.files;
+    match KBox::pin_init(files.open(), GFP_KERNEL) {
+        Ok(state) => {
+            // SAFETY: the file is valid; `postclose` drops the state. The state does not move
+            // from its address, as its pin requires.
+            unsafe {
+                (*file).driver_priv = KBox::into_raw(Pin::into_inner_unchecked(state)).cast()
+            };
+            0
+        }
+        Err(error) => error.to_errno(),
+    }
+}
+
+unsafe extern "C" fn postclose<F: Files>(drm: *mut sys::drm_device, file: *mut sys::drm_file) {
+    // SAFETY: `open` stored the state in the file, and nothing else frees it.
+    let state = unsafe { KBox::from_raw((*file).driver_priv.cast::<F::File>()) };
+    // SAFETY: the file belongs to a device of the driver.
+    unsafe { Driver::<F>::of(drm) }.files.close(&state);
+}
+
+unsafe extern "C" fn call<F: Files, const INDEX: usize>(
+    drm: *mut sys::drm_device,
+    data: *mut c_void,
+    file: *mut sys::drm_file,
+) -> c_int {
+    // SAFETY: the file is open, so `open` stored its state, and its device has the driver.
+    let (driver, state) = unsafe {
+        (
+            Driver::<F>::of(drm),
+            &*(*file).driver_priv.cast::<F::File>(),
+        )
+    };
+    let ioctl = driver.commands[INDEX];
+    // SAFETY: the DRM core copied in at least as many bytes as the command of the table entry
+    // encodes, and owns them until the call returns.
+    let args = unsafe { core::slice::from_raw_parts_mut(data.cast::<u8>(), ioc_size(ioctl.cmd)) };
+    let drm_file = DrmFile {
+        drm,
+        file,
+        ioctl: PhantomData,
+    };
+    match driver.files.ioctl(state, drm_file, ioctl.nr, args) {
+        Ok(()) => 0,
+        Err(error) => error.to_errno(),
+    }
+}

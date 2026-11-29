@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-relay-launcher"
+description = "Serves the forwarded GPU to one VM for as long as it runs: keeps the socket of the VM listening and starts a hardened relay for each run of its QEMU, as transient systemd units"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+ftlproxy-exec.workspace = true
+ftlproxy-qemu.workspace = true
+ftlproxy-render-nodes.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-residency.workspace = true
+nix = { workspace = true, features = ["fs", "signal", "user"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,36 @@
+SPDX-License-Identifier: MIT OR Apache-2.0
+
+Gives the marker types that zerocopy-derive 0.8.63 declares for each field of a type deriving
+TryFromBytes, FromZeros or FromBytes the ASCII prefix `__z` in place of `ẕ`. The kernel builds
+every crate with `-Dnon_ascii_idents`, rustc reports the marker at the span of the field, and the
+lint can be allowed only at the crate root, so with `ẕ` every crate using these derives fails to
+build or has to allow non-ASCII identifiers for all of its own code.
+
+The same change as the one Linux carries for its copy of zerocopy-derive 0.8.54,
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=29b2a2b99a4dbb9849769162754ed53abbfd40c2,
+moved to src/derive/project.rs, where 0.8.63 declares the markers.
+
+zerocopy-derive 0.8.32 through 0.8.64 declare the markers with `ẕ`. Reported upstream as
+https://github.com/google/zerocopy/issues/2880, with the fix proposed in
+https://github.com/google/zerocopy/pull/3565, both open (checked on 2026-11-24).
+
+--- a/src/derive/project.rs
++++ b/src/derive/project.rs
+@@ -151,7 +151,7 @@
+     }
+ 
+     let field_tokens = fields.iter().map(|(vis, ident, _)| {
+-        let ident = ident!(("ẕ{}", ident), ident.span());
++        let ident = ident!(("__z{}", ident), ident.span());
+         quote! {
+             #vis enum #ident {}
+         }
+@@ -169,7 +169,7 @@
+         .build();
+ 
+     let has_fields = fields.iter().map(move |(_, ident, ty)| {
+-        let field_token = ident!(("ẕ{}", ident), ident.span());
++        let field_token = ident!(("__z{}", ident), ident.span());
+         let projection = FieldProjection {
+             variant_id: variant_id.clone(),
+             field: parse_quote!(#field_token),

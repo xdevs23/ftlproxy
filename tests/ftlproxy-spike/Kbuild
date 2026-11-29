@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+include $(src)/../../module/driver/driver.mk
+
+obj-m := ftlproxy_spike.o
+ftlproxy_spike-y := spike.o $(ftlproxy-driver-objs)
+
+RUSTFLAGS_spike.o := $(ftlproxy-driver-externs) $(call ftlproxy_extern,ftlproxy_uapi_xe) \
+	$(call ftlproxy_extern,ftlproxy_wire)
+$(obj)/spike.o: $(obj)/ftlproxy_driver.o

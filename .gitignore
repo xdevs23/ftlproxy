@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+/.cache/
+/.local/
+/TODO.md
+result
+result-*
+target/
+
+*.o
+*.ko
+*.mod
+*.mod.c
+*.rlib
+*.rmeta
+.*.cmd
+modules.order
+Module.symvers
+.ftlproxy-*.stderr

@@ -1,0 +1,7 @@
+[
+  {
+    "result": "collected",
+    "plan": "/nix/store/1wq0zpc938mi79xw1plys0ssxpzmcypq-ftlproxy-batch-sources/tests/plans/exec.toml",
+    "dir": "evidence/20261123T205933Z-exec-emulated-k7_2"
+  }
+]

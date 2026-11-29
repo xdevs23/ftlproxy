@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+include $(src)/driver/driver.mk
+
+obj-m := ftlproxy.o
+ftlproxy-y := main.o $(ftlproxy-driver-objs)
+
+RUSTFLAGS_main.o := $(ftlproxy-driver-externs)
+$(obj)/main.o: $(obj)/ftlproxy_driver.o

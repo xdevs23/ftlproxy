@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::sync::Arc;
+use std::{fmt, io};
+
+use ftlproxy_host_driver::wire_errno_from_raw;
+use ftlproxy_log::Cause;
+use ftlproxy_wire::session::{
+    ChangeList, Executed, QueueWatch, Range, RangeList, SessionEvent, SessionReply, SessionRequest,
+    Watch, WatchId,
+};
+use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
+
+mod denied;
+mod in_process;
+#[cfg(test)]
+mod tests;
+
+pub use denied::{Denied, DeniedUse};
+
+pub use in_process::{
+    BindCall, GpuAccess, InProcess, InProcessExecutor, InProcessSession, MemoryBind, MemoryChange,
+    MemoryError, MemoryRun, MemoryWatch, ObjectFile, ObjectFileError, RunFault, whole_pages,
+};
+
+pub const TRANSFER_LEN: usize = 16 << 20;
+
+pub trait Executor: Send + Sync {
+    /// # Errors
+    ///
+    /// Fails when the device cannot be queried.
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno>;
+
+    /// # Errors
+    ///
+    /// Fails when the executor cannot open a session, such as for a device that is gone.
+    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno>;
+
+    fn health(&self) -> Health;
+
+    fn replies(&self) -> bool;
+
+    fn runs_work(&self) -> bool {
+        false
+    }
+}
+
+impl<E: Executor + ?Sized> Executor for Box<E> {
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+        (**self).identity()
+    }
+
+    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+        (**self).open(events)
+    }
+
+    fn health(&self) -> Health {
+        (**self).health()
+    }
+
+    fn replies(&self) -> bool {
+        (**self).replies()
+    }
+
+    fn runs_work(&self) -> bool {
+        (**self).runs_work()
+    }
+}
+
+impl<E: InProcessExecutor + ?Sized> InProcessExecutor for Box<E> {
+    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+        (**self).open_in_process(events)
+    }
+}
+
+pub type Events = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+
+#[must_use]
+pub fn discard_events() -> Events {
+    Arc::new(|_| {})
+}
+
+pub trait Session: Send {
+    fn id(&self) -> SessionId;
+
+    /// # Errors
+    ///
+    /// Fails with the error of the request, or with [`CallError::Lost`] once the session is lost.
+    fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError>;
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn call(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+    ) -> Result<Executed<Vec<u8>>, CallError> {
+        match self.run(SessionRequest::Call { nr, args, segments })? {
+            SessionReply::Executed(executed) => Ok(executed),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn read(&mut self, range: Range) -> Result<Vec<u8>, CallError> {
+        match self.run(SessionRequest::Read(range))? {
+            SessionReply::Bytes(bytes) => Ok(bytes),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn write(&mut self, changes: ChangeList<&[u8]>) -> Result<(), CallError> {
+        done(&self.run(SessionRequest::Write(changes))?)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn read_changed(&mut self, ranges: RangeList<&[u8]>) -> Result<Vec<u8>, CallError> {
+        match self.run(SessionRequest::ReadChanged(ranges))? {
+            SessionReply::Changes(list) => Ok(list),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn watch(&mut self, watch: Watch) -> Result<(), CallError> {
+        done(&self.run(SessionRequest::Watch(watch))?)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn watch_queue(&mut self, watch: QueueWatch) -> Result<(), CallError> {
+        done(&self.run(SessionRequest::WatchQueue(watch))?)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn cancel_watch(&mut self, watch: WatchId) -> Result<(), CallError> {
+        done(&self.run(SessionRequest::CancelWatch { watch })?)
+    }
+}
+
+fn done(reply: &SessionReply<Vec<u8>>) -> Result<(), CallError> {
+    match reply {
+        SessionReply::Done => Ok(()),
+        _ => Err(unexpected()),
+    }
+}
+
+fn unexpected() -> CallError {
+    CallError::Refused(Errno::EIO)
+}
+
+#[derive(Clone, Debug)]
+pub enum CallError {
+    Lost,
+    Refused(Errno),
+    Denied(Arc<Denied>),
+}
+
+impl CallError {
+    #[must_use]
+    pub fn errno(&self) -> Errno {
+        match self {
+            CallError::Lost => Errno::ECANCELED,
+            CallError::Refused(errno) => *errno,
+            CallError::Denied(denied) => denied.errno(),
+        }
+    }
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CallError::Lost => f.write_str("the session is lost"),
+            CallError::Refused(errno) => write!(f, "refused: {}", io_error(*errno)),
+            CallError::Denied(_) => f.write_str("denied by the host policy"),
+        }
+    }
+}
+
+impl Error for CallError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            CallError::Denied(denied) => Some(&**denied),
+            CallError::Lost | CallError::Refused(_) => None,
+        }
+    }
+}
+
+impl From<Errno> for CallError {
+    fn from(errno: Errno) -> CallError {
+        CallError::Refused(errno)
+    }
+}
+
+impl From<Denied> for CallError {
+    fn from(denied: Denied) -> CallError {
+        CallError::Denied(Arc::new(denied))
+    }
+}
+
+impl From<DeniedUse> for CallError {
+    fn from(denied: DeniedUse) -> CallError {
+        Denied::Use(denied).into()
+    }
+}
+
+impl From<CallError> for Cause {
+    fn from(error: CallError) -> Cause {
+        match error {
+            CallError::Lost => Cause::Lost,
+            CallError::Refused(errno) => Cause::Refused { errno: errno.get() },
+            CallError::Denied(denied) => Cause::from(&*denied),
+        }
+    }
+}
+
+#[must_use]
+pub fn errno(error: &io::Error) -> Errno {
+    error.raw_os_error().map_or(Errno::EIO, wire_errno_from_raw)
+}
+
+#[must_use]
+pub fn io_error(errno: Errno) -> io::Error {
+    io::Error::from_raw_os_error(errno.raw_os_error())
+}

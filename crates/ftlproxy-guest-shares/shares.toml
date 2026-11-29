@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+store_disk = "/dev/vda"
+
+[input]
+tag = "in"
+mount_point = "/in"
+
+[output]
+tag = "out"
+mount_point = "/out"

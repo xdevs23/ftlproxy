@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use ftlproxy_exec_wrappers::Logged;
+use ftlproxy_executor::{Events, Executor, InProcessExecutor, InProcessSession, Session};
+use ftlproxy_vendors::Vendor;
+use ftlproxy_wire::{DeviceIdentity, Errno, Health};
+
+pub(crate) enum MaybeLogged<E> {
+    Bare(E),
+    Logged(Logged<E, Vendor>),
+}
+
+impl<E: Executor> MaybeLogged<E> {
+    fn executor(&self) -> &dyn Executor {
+        match self {
+            MaybeLogged::Bare(executor) => executor,
+            MaybeLogged::Logged(executor) => executor,
+        }
+    }
+}
+
+impl<E: Executor> Executor for MaybeLogged<E> {
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+        self.executor().identity()
+    }
+
+    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+        self.executor().open(events)
+    }
+
+    fn health(&self) -> Health {
+        self.executor().health()
+    }
+
+    fn replies(&self) -> bool {
+        self.executor().replies()
+    }
+
+    fn runs_work(&self) -> bool {
+        self.executor().runs_work()
+    }
+}
+
+impl<E: InProcessExecutor> InProcessExecutor for MaybeLogged<E> {
+    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+        match self {
+            MaybeLogged::Bare(executor) => executor.open_in_process(events),
+            MaybeLogged::Logged(executor) => executor.open_in_process(events),
+        }
+    }
+}

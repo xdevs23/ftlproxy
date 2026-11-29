@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-report"
+description = "The JSON report that a guest tool prints or writes, the step that failed in it with what to check first, and the exit status that follows from it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-causes.workspace = true
+serde.workspace = true
+serde_json.workspace = true

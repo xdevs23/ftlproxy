@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-exec-wrappers"
+description = "Executors that wrap another executor: under the host policy, and with a log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-walk.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }

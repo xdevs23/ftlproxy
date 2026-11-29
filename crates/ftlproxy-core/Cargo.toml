@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+[package]
+name = "ftlproxy-core"
+description = "The neutral interfaces of the forwarder: engine classes, the walk traits, the ioctls of the DRM core, the host policy and the guest driver trait"
+version.workspace = true
+edition.workspace = true
+license = "GPL-2.0-only OR GPL-3.0-only"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+ftlproxy-uapi.workspace = true
+ftlproxy-wire.workspace = true
+serde = { workspace = true, optional = true }
+zerocopy.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

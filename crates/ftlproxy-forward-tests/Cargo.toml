@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-forward-tests"
+description = "Tests of the guest logic of the forwarder together with the xe driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-guest.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-uapi-xe.workspace = true
+ftlproxy-vm = { workspace = true, features = ["alloc"] }
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+ftlproxy-xe = { workspace = true, features = ["testing"] }
+zerocopy.workspace = true

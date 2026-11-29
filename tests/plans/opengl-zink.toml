@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "render"
+requires = ["work"]
+exists = ["/out/opengl-zink/fbo.png", "/out/opengl-zink/result.json"]
+[step.action.run]
+command = ["ftlproxy-gltest", "--output", "/out/opengl-zink"]
+env = { MESA_LOADER_DRIVER_OVERRIDE = "zink" }
+json = { "/device/pci_address" = "{presented}" }
+[step.action.run.json_matches]
+"/device/gl/renderer" = '^zink Vulkan [0-9.]+\(.+ \(INTEL_OPEN_SOURCE_MESA\)\)$'
+"/device/gl/version" = '^4\.6 \(Core Profile\) Mesa '
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+[[step.relay_log]]
+event = "call"
+nr = 0x49

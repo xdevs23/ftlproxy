@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-hostd"
+description = "The host service of the forwarder, which runs forwarded calls on a render node of the host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+time.workspace = true
+ftlproxy-exec.workspace = true
+ftlproxy-exec-local.workspace = true
+ftlproxy-exec-snapshot.workspace = true
+ftlproxy-exec-transport.workspace = true
+ftlproxy-exec-wrappers.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-vendors = { workspace = true, features = ["host"] }
+
+[dev-dependencies]
+tempfile.workspace = true

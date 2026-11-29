@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+{ pkgs, ... }:
+{
+  packages.first-program = pkgs.writeText "first-program" "";
+
+  uapi = {
+    header = "drm/first_drm.h";
+    ioctlPrefix = "DRM_IOCTL_FIRST_";
+  };
+
+  guest = {
+    kernelModule = "first";
+    mesa = {
+      galliumDrivers = [ "first-gallium" ];
+      vulkanDrivers = [ "first-vulkan" ];
+    };
+    drivers = [ (pkgs.writeText "first-runtime" "") ];
+    programs = [ (pkgs.writeText "first-tool" "") ];
+    vulkanIcds = [ "first_icd.json" ];
+    blender = pkgs.writeText "blender" "";
+    levelZeroDrivers = [
+      {
+        package = pkgs.writeText "first-level-zero" "";
+        library = "lib/first-level-zero.so";
+      }
+    ];
+    media.packages = [ (pkgs.writeText "first-media" "") ];
+    copyingEnvironment = {
+      SHARED = "same";
+      FIRST = "first";
+    };
+  };
+}

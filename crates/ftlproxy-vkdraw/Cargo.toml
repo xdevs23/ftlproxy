@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-vkdraw"
+description = "Draws a scene with a Vulkan graphics pipeline, on an image and on a headless swapchain, checks the pixels, and reports as JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash.workspace = true
+clap.workspace = true
+png.workspace = true
+rustix = { workspace = true, features = ["fs", "std"] }
+serde.workspace = true
+ftlproxy-causes.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-vulkan.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[build-dependencies]
+ftlproxy-out-dir.workspace = true
+ftlproxy-spirv.workspace = true

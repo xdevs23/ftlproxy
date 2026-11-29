@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+vendors_listed_by = "ftlproxy-vendors"
+
+[layers]
+ftlproxy-clcompute = "tools"
+ftlproxy-compute = "tools"
+ftlproxy-desktop = "tools"
+ftlproxy-gltest = "tools"
+ftlproxy-init = "tools"
+ftlproxy-levelzero = "tools"
+ftlproxy-media = "tools"
+ftlproxy-plan = "tools"
+ftlproxy-plan-tests = "tools"
+ftlproxy-spirv = "tools"
+ftlproxy-vhost-test-frontend = "tools"
+ftlproxy-vkcompute = "tools"
+ftlproxy-vkdraw = "tools"
+ftlproxy-vklist = "tools"
+ftlproxy-vkray = "tools"
+ftlproxy-vkray-interface = "tools"
+ftlproxy-vulkan = "tools"
+ftlproxy-zecompute = "tools"
+
+ftlproxy-backend = "worker"
+ftlproxy-backend-hello-delay = "worker"
+ftlproxy-backend-objects = "worker"
+ftlproxy-backend-region = "worker"
+ftlproxy-backend-region-fake = "worker"
+ftlproxy-exec = "worker"
+ftlproxy-exec-emulated = "worker"
+ftlproxy-exec-held = "worker"
+ftlproxy-exec-local = "worker"
+ftlproxy-exec-objects = "worker"
+ftlproxy-exec-snapshot = "worker"
+ftlproxy-exec-transport = "worker"
+ftlproxy-exec-wrappers = "worker"
+ftlproxy-executor = "worker"
+ftlproxy-guest = "worker"
+ftlproxy-residency = "worker"
+ftlproxy-residency-direct = "worker"
+ftlproxy-residency-mirrored = "worker"
+
+ftlproxy-exec-tests = "wiring"
+
+ftlproxy-forward-tests = "wiring"
+ftlproxy-backend-tests = "wiring"
+
+ftlproxy-harness = "wiring"
+ftlproxy-hostd = "wiring"
+ftlproxy-probe = "wiring"
+ftlproxy-relay = "wiring"
+ftlproxy-relay-launcher = "wiring"
+ftlproxy-test-relay = "wiring"
+ftlproxy-xe-self-test = "wiring"
+
+ftlproxy-vendors = "wiring"
+
+ftlproxy-vendors-tests = "wiring"
+
+[vendors]
+xe = ["ftlproxy-uapi-xe", "ftlproxy-xe", "ftlproxy-xe-host", "ftlproxy-xe-memtest"]
+
+[serves]
+ftlproxy-backend-tests = "xe"
+ftlproxy-exec-tests = "xe"
+ftlproxy-forward-tests = "xe"
+ftlproxy-plan-tests = "xe"
+ftlproxy-xe-self-test = "xe"
+
+[sources_without_vendor]
+directories = ["module"]
+
+[rules.foundation]
+may_depend_on = ["foundation"]
+order = [
+  "ftlproxy-causes",
+  "ftlproxy-report",
+  "ftlproxy-out-dir",
+  "ftlproxy-mutex-lock",
+  "ftlproxy-thread-join",
+  "ftlproxy-uapi",
+  "ftlproxy-wire",
+  "ftlproxy-qemu",
+  "ftlproxy-guest-shares",
+  "ftlproxy-render-nodes",
+  "ftlproxy-core",
+  "ftlproxy-log",
+  "ftlproxy-host-driver",
+  "ftlproxy-walk",
+  "ftlproxy-vm",
+]
+
+[rules.tools]
+may_depend_on = ["foundation", "tools"]
+
+[rules.worker]
+may_depend_on = ["foundation", "tools", "worker"]
+
+[rules.vendor]
+may_depend_on = ["foundation", "vendor"]
+
+[rules.wiring]
+may_depend_on = ["foundation", "tools", "worker", "vendor", "wiring"]

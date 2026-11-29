@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[parameters]
+blend = "text"
+width = "integer"
+height = "integer"
+samples = "integer"
+seed = "integer"
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "cycles devices"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-cycles", "devices", "--device", "ONEAPI"]
+json = { "/devices/0/pci_address" = "{presented}" }
+
+[[step]]
+name = "render on the GPU"
+requires = ["work"]
+exists = ["/out/gpu.png"]
+[step.action.run]
+command = [
+  "ftlproxy-cycles", "render", "--device", "ONEAPI", "--output", "/out/gpu.png", "--blend", "{blend}",
+  "--width", "{width}", "--height", "{height}", "--samples", "{samples}", "--seed", "{seed}",
+]
+json = { "/selected/0/pci_address" = "{presented}" }
+[[step.relay_log]]
+event = "call"
+nr = 0x49
+
+[[step]]
+name = "render on the CPU"
+exists = ["/out/cpu.png"]
+action.run = { command = [
+  "ftlproxy-cycles", "render", "--device", "CPU", "--output", "/out/cpu.png", "--blend", "{blend}",
+  "--width", "{width}", "--height", "{height}", "--samples", "{samples}", "--seed", "{seed}",
+] }
+
+# Source of the thresholds: `fail_threshold` and `fail_percent` in
+# tests/python/modules/render_report.py of Blender 5.2.3 (checked on 2026-11-26).
+[[step]]
+name = "compare"
+requires = ["work"]
+action.run = { command = [
+  "oiiotool", "/out/cpu.png", "/out/gpu.png", "--fail", "0.016", "--failpercent", "1", "--diff",
+] }

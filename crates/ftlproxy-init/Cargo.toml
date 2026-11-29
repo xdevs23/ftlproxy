@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-init"
+description = "The init of a test guest: mounts, modules, udev, the plan, the kernel log and power off"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustix = { workspace = true, features = ["fs", "mount", "std", "stdio", "system"] }
+serde_json.workspace = true
+ftlproxy-guest-shares.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

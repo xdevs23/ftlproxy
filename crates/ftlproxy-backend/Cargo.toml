@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-backend"
+description = "The vhost-user device of the forwarder, which runs the guest protocol with an executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+vhost = { workspace = true, features = ["vhost-user-backend"] }
+vhost-user-backend.workspace = true
+virtio-bindings.workspace = true
+virtio-queue.workspace = true
+vm-memory = { workspace = true, features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util.workspace = true
+ftlproxy-backend-objects.workspace = true
+ftlproxy-backend-region.workspace = true
+ftlproxy-core.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-mutex-lock.workspace = true
+ftlproxy-residency.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+ftlproxy-residency-mirrored.workspace = true
+virtio-queue = { workspace = true, features = ["test-utils"] }

@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+use core::num::NonZeroU64;
+
+use ftlproxy_core::walk::{
+    Binding, BoundObject, CallerMemory, CallerSpan, Completion, Dir, Field, Link, MemoryObject,
+    Name, Queue, Residence, Rule, SubmittedWork, SyncUse, Syncs, Visitor, Walk,
+};
+use ftlproxy_walk::{Counterpart, walk_each};
+use ftlproxy_wire::segment::{self, Segments};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, VmId};
+use ftlproxy_wire::{Buffer, Errno};
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
+
+use crate::UserMemory;
+use crate::file::{File, VmMap};
+
+/// Walks a copy of the arguments that is sent: reads the bytes that are sent to the host out of the
+/// caller's memory into a segment list, replaces every pointer with 0, puts the ids of the backend
+/// in place of the handles of objects, and collects what else the call asks of the guest.
+///
+/// The guest runs the sync entries of a bind itself: it waits for what the bind waits for while
+/// it walks them, and prepares the signals that the bind sends after it, so the host gets none of
+/// them. An exec sends the host its user fences, which the GPU writes, and a wait for each fence
+/// of the work of a queue of the session that did not signal yet. The guest waits for every other
+/// fence, and prepares the signals of syncobjs, which take the fence of the point of the exec.
+///
+/// The call that is sent maps an object in guest RAM whose pages are the pages of memory of the
+/// caller that a bind maps in place of that memory.
+pub struct Marshal<'a, 'o, M, B, F> {
+    memory: &'a mut M,
+    segments: &'a mut B,
+    file: &'a mut F,
+    page_size: NonZeroU64,
+    returned: usize,
+    pass: Pass<'a, 'o, F>,
+    intents: Intents,
+}
+
+/// What a call is marshalled for.
+pub enum Pass<'a, 'o, F> {
+    /// The call that queries lengths, which leaves the sync entries and the memory of the caller
+    /// that a bind maps alone.
+    Lengths,
+    /// The call that is sent, which runs the sync entries, and maps the objects that the function
+    /// returns for the memory of the caller that a bind maps.
+    Sent(&'a mut MemoryObjects<'o, F>),
+}
+
+/// Returns the object that a bind maps for memory of the caller with the file `F`, of which the
+/// call has a reference from here on to its end.
+pub type MemoryObjects<'a, F> = dyn FnMut(&mut F, CallerMemory) -> Result<MemoryObject, Errno> + 'a;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecSync {
+    Run,
+    Send,
+    Wait(Fence),
+}
+
+/// What a call asks of the guest besides the bytes that it sends, which [`crate::forward`] does
+/// once the walk ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Intents {
+    /// What the call creates.
+    pub new: Option<New>,
+    /// The VM of a bind.
+    pub vm: Option<VmId>,
+    /// The number of the operations of a bind.
+    pub operations: usize,
+    /// Whether the call changes the binding records or the VMs of the file.
+    pub records: bool,
+    /// Whether the call changes what the host has for the file.
+    pub changes: bool,
+    /// The user fence that the call writes once it succeeded.
+    pub user_fence: Option<UserFence>,
+    /// Whether the call signals syncobjs with the fence of the point of the work that it
+    /// submits, which its reply must have.
+    pub signals_point: bool,
+    /// The queue that the call destroys.
+    pub closed_queue: Option<QueueId>,
+}
+
+/// What a call creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum New {
+    /// An object.
+    Object(NewObject),
+    /// A VM.
+    Vm,
+    /// A queue.
+    Queue,
+}
+
+/// An object that a call creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewObject {
+    /// Its size in bytes.
+    pub size: u64,
+    /// Where its pages are.
+    pub residence: Residence,
+}
+
+/// A user fence: the value that a call writes to the address once it succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserFence {
+    /// The address in the memory of the caller.
+    pub addr: u64,
+    /// The value.
+    pub value: u64,
+}
+
+impl<'a, 'o, M: UserMemory, B: Buffer + Default, F: File> Marshal<'a, 'o, M, B, F> {
+    /// A marshaller for `pass` that reads `memory` and appends to the segment list `segments`,
+    /// with the objects, syncobjs and VMs of `file`, on a machine with pages of `page_size`
+    /// bytes.
+    pub fn new(
+        memory: &'a mut M,
+        segments: &'a mut B,
+        file: &'a mut F,
+        page_size: NonZeroU64,
+        pass: Pass<'a, 'o, F>,
+    ) -> Marshal<'a, 'o, M, B, F> {
+        Marshal {
+            memory,
+            segments,
+            file,
+            page_size,
+            returned: 0,
+            pass,
+            intents: Intents::default(),
+        }
+    }
+
+    /// The length of the segment list that can return for the walked arguments.
+    #[must_use]
+    pub fn returned(&self) -> usize {
+        self.returned
+    }
+
+    /// What the walked call asks of the guest.
+    #[must_use]
+    pub fn intents(&self) -> Intents {
+        self.intents
+    }
+
+    fn structs<W: Walk>(&mut self, addr: u64, count: u32) -> Result<(), Errno> {
+        let size = size_of::<W::Struct>();
+        let len = (count as usize).checked_mul(size).ok_or(Errno::ENOMEM)?;
+        let len = u32::try_from(len).map_err(|_| Errno::ENOMEM)?;
+        let start = self.segments.len() + segment::encoded_len(0);
+        let _filled_below = segment::push(self.segments, len).map_err(|_| Errno::ENOMEM)?;
+        for index in 0..count as usize {
+            let at = addr
+                .checked_add((index * size) as u64)
+                .ok_or(Errno::EFAULT)?;
+            let mut s = W::Struct::new_zeroed();
+            self.memory
+                .read(at, s.as_mut_bytes())
+                .map_err(|_| Errno::EFAULT)?;
+            self.inline::<W>(&mut s)?;
+            let offset = start + index * size;
+            let target = self.segments.get_mut(offset..).ok_or(Errno::EIO)?;
+            s.write_to_prefix(target).map_err(|_| Errno::EIO)?;
+        }
+        Ok(())
+    }
+
+    fn exec_sync<S: Syncs>(&mut self, entry: &mut S::Struct) -> Result<ExecSync, Errno> {
+        let mut syncs = ExecSyncs {
+            file: &mut *self.file,
+            sync: ExecSync::Run,
+            signals: false,
+        };
+        S::walk(entry, &mut syncs)?;
+        self.intents.signals_point |= syncs.signals;
+        Ok(syncs.sync)
+    }
+}
+
+impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M, B, F> {
+    type Error = Errno;
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        zero(field)
+    }
+
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        zero(field)
+    }
+
+    fn blob(&mut self, ptr: &mut u64, len: u32, dir: Dir) -> Result<(), Errno> {
+        let addr = core::mem::take(ptr);
+        if len == 0 {
+            return Ok(());
+        }
+        if dir.sends() {
+            let bytes = segment::push(self.segments, len).map_err(|_| Errno::ENOMEM)?;
+            self.memory.read(addr, bytes).map_err(|_| Errno::EFAULT)?;
+        }
+        if dir.returns() {
+            self.returned += segment::encoded_len(len);
+        }
+        Ok(())
+    }
+
+    fn array<W: Walk>(&mut self, ptr: &mut u64, count: u32, dir: Dir) -> Result<(), Errno> {
+        let addr = core::mem::take(ptr);
+        if count == 0 {
+            return Ok(());
+        }
+        if dir.returns() {
+            let len = (count as usize).checked_mul(size_of::<W::Struct>());
+            let len = len.and_then(|len| u32::try_from(len).ok());
+            self.returned += segment::encoded_len(len.ok_or(Errno::ENOMEM)?);
+        }
+        if dir.sends() {
+            self.structs::<W>(addr, count)?;
+        }
+        Ok(())
+    }
+
+    fn chain<L: Link>(&mut self, ptr: &mut u64) -> Result<(), Errno> {
+        let mut next = core::mem::take(ptr);
+        let mut links = B::default();
+        let mut count = 0;
+        while next != 0 {
+            if count == L::MAX_LINKS {
+                return Err(Errno::E2BIG);
+            }
+            let mut link = L::Struct::new_zeroed();
+            self.memory
+                .read(next, link.as_mut_bytes())
+                .map_err(|_| Errno::EFAULT)?;
+            self.inline::<L>(&mut link)?;
+            next = core::mem::take(L::next(&mut link));
+            links.append(link.as_bytes()).map_err(|_| Errno::ENOMEM)?;
+            count += 1;
+        }
+        segment::append(self.segments, &links).map_err(|_| Errno::ENOMEM)
+    }
+
+    fn syncs<S: Syncs>(
+        &mut self,
+        ptr: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), Errno> {
+        let exec = matches!(work, SubmittedWork::Exec { .. });
+        if exec {
+            self.intents.changes = true;
+        }
+        let addr = core::mem::take(ptr);
+        let entries = core::mem::take(count);
+        if let Pass::Lengths = self.pass {
+            return Ok(());
+        }
+        let size = size_of::<S::Struct>() as u64;
+        let mut sent = B::default();
+        let mut sent_count = 0;
+        for index in 0..u64::from(entries) {
+            let mut entry = S::Struct::new_zeroed();
+            let at = addr.checked_add(index * size).ok_or(Errno::EFAULT)?;
+            self.memory
+                .read(at, entry.as_mut_bytes())
+                .map_err(|_| Errno::EFAULT)?;
+            if let Err(rule) = S::check(&entry, work) {
+                return self.deny(rule);
+            }
+            if !exec {
+                self.inline::<S>(&mut entry)?;
+                continue;
+            }
+            let host = match self.exec_sync::<S>(&mut entry)? {
+                ExecSync::Run => continue,
+                ExecSync::Send => entry,
+                ExecSync::Wait(fence) => S::wait_on_queue(fence.queue.get(), fence.point.get()),
+            };
+            sent.append(host.as_bytes()).map_err(|_| Errno::ENOMEM)?;
+            sent_count += 1;
+        }
+        *count = sent_count;
+        if sent_count != 0 {
+            segment::append(self.segments, &sent).map_err(|_| Errno::ENOMEM)?;
+        }
+        Ok(())
+    }
+
+    fn syncobj(
+        &mut self,
+        handle: &mut u32,
+        point: Option<&mut u64>,
+        sync_use: SyncUse,
+    ) -> Result<(), Errno> {
+        let point = point.map(|point| *point);
+        match sync_use {
+            SyncUse::Wait => self.file.wait(*handle, point),
+            SyncUse::Signal => self.file.signal(*handle, point),
+        }
+    }
+
+    fn user_fence(&mut self, addr: &mut u64, value: &mut u64) -> Result<(), Errno> {
+        if self.intents.user_fence.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        self.memory
+            .accessible(*addr, size_of::<u64>())
+            .map_err(|_| Errno::EFAULT)?;
+        self.intents.user_fence = Some(UserFence {
+            addr: *addr,
+            value: *value,
+        });
+        Ok(())
+    }
+
+    fn completion(&mut self, vm: u32, unknown: Errno) -> Result<Option<Completion>, Errno> {
+        let vm = VmId::new(vm).ok_or(unknown)?;
+        let completion = self.file.vms(|vms| vms.get(vm).map(|vm| vm.completion));
+        completion.map(Some).ok_or(unknown)
+    }
+
+    fn queue(&mut self, queue: u32) -> Result<Option<Queue>, Errno> {
+        let queue = QueueId::new(queue).ok_or(Errno::ENOENT)?;
+        self.file.queue(queue).map(Some)
+    }
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
+        let intents = &mut self.intents;
+        match name {
+            Name::NewObject {
+                size, residence, ..
+            } => {
+                if !size.is_multiple_of(self.page_size.get()) {
+                    return Err(Errno::EINVAL);
+                }
+                intents.changes = true;
+                intents.new = Some(New::Object(NewObject { size, residence }));
+            }
+            Name::Object => *field = self.file.object(*field)?.get(),
+            Name::ClosedObject => return Err(Errno::EINVAL),
+            Name::Vm { unknown } => intents.vm = Some(VmId::new(*field).ok_or(unknown)?),
+            Name::NewVm { .. } => {
+                intents.changes = true;
+                intents.records = true;
+                intents.new = Some(New::Vm);
+            }
+            Name::ClosedVm { .. } => {
+                intents.changes = true;
+                intents.records = true;
+            }
+            Name::NewQueue { .. } => {
+                intents.changes = true;
+                intents.new = Some(New::Queue);
+            }
+            Name::ClosedQueue => {
+                intents.changes = true;
+                intents.closed_queue = QueueId::new(*field);
+            }
+            Name::VmAttributes { .. } | Name::Queue => {}
+        }
+        Ok(())
+    }
+
+    fn binds(&mut self, object: BoundObject<'_>, _: Binding) -> Result<(), Errno> {
+        if self.intents.vm.is_none() {
+            return Err(Errno::EINVAL);
+        }
+        match object {
+            BoundObject::Handle(handle) if *handle != 0 => {
+                *handle = self.file.object(*handle)?.get();
+            }
+            BoundObject::Handle(_) | BoundObject::Memory(_) => {}
+        }
+        let intents = &mut self.intents;
+        intents.changes = true;
+        intents.records = true;
+        intents.operations += 1;
+        Ok(())
+    }
+
+    fn memory_object(&mut self, memory: CallerSpan) -> Result<Option<MemoryObject>, Errno> {
+        let memory = memory.in_pages_of(self.page_size).ok_or(Errno::EINVAL)?;
+        match &mut self.pass {
+            Pass::Lengths => Ok(None),
+            Pass::Sent(memory_objects) => memory_objects(self.file, memory).map(Some),
+        }
+    }
+
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Errno> {
+        Err(rule.errno())
+    }
+}
+
+struct ExecSyncs<'a, F> {
+    file: &'a mut F,
+    sync: ExecSync,
+    signals: bool,
+}
+
+impl<F: File> Visitor for ExecSyncs<'_, F> {
+    type Error = Errno;
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        zero(field)
+    }
+
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        zero(field)
+    }
+
+    fn blob(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn array<W: Walk>(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn binds(&mut self, _: BoundObject<'_>, _: Binding) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn syncobj(
+        &mut self,
+        handle: &mut u32,
+        point: Option<&mut u64>,
+        sync_use: SyncUse,
+    ) -> Result<(), Errno> {
+        let point = point.map(|point| *point);
+        match sync_use {
+            SyncUse::Wait => match self.file.host_fence(*handle, point)? {
+                Some(fence) => self.sync = ExecSync::Wait(fence),
+                None => self.file.wait(*handle, point)?,
+            },
+            SyncUse::Signal => {
+                self.signals = true;
+                self.file.signal(*handle, point)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn user_fence(&mut self, _: &mut u64, _: &mut u64) -> Result<(), Errno> {
+        self.sync = ExecSync::Send;
+        Ok(())
+    }
+
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Errno> {
+        Err(rule.errno())
+    }
+}
+
+fn zero<T: Field>(field: &T) -> Result<(), Errno> {
+    field.is_zero().then_some(()).ok_or(Errno::EINVAL)
+}
+
+/// Walks the caller's own arguments against the result of the call: writes the returned bytes
+/// into the caller's memory at the caller's pointers, and makes the returned struct the result,
+/// with the caller's values put back into the pointers, the handles of objects and the fields that
+/// must be 0. A call that succeeded also takes effect in the guest: its VMs and their binding
+/// records follow what it did on the host, and its new object gets a handle as the last step.
+///
+/// The walk reads the caller's struct, whose lengths and pointers are unchanged until the walk
+/// ends, so the lengths that the walk passes are the ones the call was marshalled with. The walk
+/// changes the fields of an operation that maps memory of the caller into a map of the object that
+/// the call mapped in its place, and [`Visitor::replaced`] puts the values of the caller of those
+/// fields into the returned struct. The structs of arrays are read from the segments that were
+/// sent, where their objects have the ids of the backend.
+pub struct Unmarshal<'a, M, F> {
+    memory: &'a mut M,
+    file: &'a mut F,
+    page_size: NonZeroU64,
+    returned_args: Counterpart<'a>,
+    segments: Option<Segments<'a>>,
+    sent: Segments<'a>,
+    vm: Option<VmId>,
+    new_handle: Option<usize>,
+}
+
+impl<'a, M: UserMemory, F: File> Unmarshal<'a, M, F> {
+    /// An unmarshaller that writes `memory`, with the objects and VMs of `file`, on a machine with
+    /// pages of `page_size` bytes, the returned argument struct `returned_args`, the returned
+    /// segments, which a failed call has none of, and the segment list `sent` that the call was
+    /// sent with.
+    pub fn new(
+        memory: &'a mut M,
+        file: &'a mut F,
+        page_size: NonZeroU64,
+        returned_args: &'a mut [u8],
+        segments: Option<Segments<'a>>,
+        sent: &'a mut [u8],
+    ) -> Unmarshal<'a, M, F> {
+        Unmarshal {
+            memory,
+            file,
+            page_size,
+            returned_args: Counterpart::new(returned_args),
+            segments,
+            sent: Segments::new(sent),
+            vm: None,
+            new_handle: None,
+        }
+    }
+
+    fn keep<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        self.returned_args.copy(field).ok_or(Errno::EIO)
+    }
+
+    fn returned<T: Field>(&self, field: &T) -> Result<T, Errno> {
+        self.returned_args.get(field).ok_or(Errno::EIO)
+    }
+
+    fn succeeded(&self) -> bool {
+        self.segments.is_some()
+    }
+
+    fn write_back(&mut self, addr: u64, len: u32, dir: Dir) -> Result<(), Errno> {
+        let Some(segments) = self.segments.as_mut() else {
+            return Ok(());
+        };
+        if len == 0 || !dir.returns() {
+            return Ok(());
+        }
+        let bytes = segments.next().ok_or(Errno::EIO)?.map_err(|_| Errno::EIO)?;
+        if bytes.len() != len as usize {
+            return Err(Errno::EIO);
+        }
+        self.memory.write(addr, bytes).map_err(|_| Errno::EFAULT)
+    }
+
+    fn next_sent(&mut self) -> Result<&'a mut [u8], Errno> {
+        self.sent.next().ok_or(Errno::EIO)?.map_err(|_| Errno::EIO)
+    }
+
+    fn skip_sent(&mut self) -> Result<(), Errno> {
+        match self.sent.next() {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(_)) | None => Err(Errno::EIO),
+        }
+    }
+
+    fn record(&mut self, object: u32, binding: Binding) -> Result<(), Errno> {
+        let object = ObjectId::new(object)
+            .map(|id| self.file.held(id).ok_or(Errno::EIO))
+            .transpose()?;
+        let vm = self.vm.ok_or(Errno::EIO)?;
+        self.file.vms(|vms| {
+            let vm = vms.get(vm).ok_or(Errno::EIO)?;
+            vm.bindings
+                .apply(object, binding)
+                .map_err(|_| Errno::ENOMEM)
+        })
+    }
+}
+
+impl<M: UserMemory, F: File> Visitor for Unmarshal<'_, M, F> {
+    type Error = Errno;
+
+    fn args<W: Walk>(&mut self, s: &mut W::Struct) -> Result<(), Errno> {
+        self.returned_args.place(s);
+        W::walk(s, self)?;
+        if self.segments.as_mut().and_then(Iterator::next).is_some() {
+            return Err(Errno::EIO);
+        }
+        if let Some(at) = self.new_handle {
+            let handle = self.file.handle()?;
+            self.returned_args.set(at, &handle).ok_or(Errno::EIO)?;
+        }
+        *s = W::Struct::read_from_bytes(self.returned_args.bytes()).map_err(|_| Errno::EIO)?;
+        Ok(())
+    }
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        self.keep(field)
+    }
+
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        self.keep(field)
+    }
+
+    fn blob(&mut self, ptr: &mut u64, len: u32, dir: Dir) -> Result<(), Errno> {
+        self.keep(ptr)?;
+        if len != 0 && dir.sends() {
+            self.skip_sent()?;
+        }
+        self.write_back(*ptr, len, dir)
+    }
+
+    fn array<W: Walk>(&mut self, ptr: &mut u64, count: u32, dir: Dir) -> Result<(), Errno> {
+        self.keep(ptr)?;
+        let len = (count as usize).checked_mul(size_of::<W::Struct>());
+        let len = len
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or(Errno::EIO)?;
+        if len != 0 && dir.sends() {
+            let sent = self.next_sent()?;
+            if self.succeeded() {
+                let mut records = Records(self);
+                walk_each::<W, _>(sent, &mut records).map_err(|error| error.or_size(Errno::EIO))?;
+            }
+        }
+        self.write_back(*ptr, len, dir)
+    }
+
+    fn chain<L: Link>(&mut self, ptr: &mut u64) -> Result<(), Errno> {
+        self.keep(ptr)?;
+        self.skip_sent()
+    }
+
+    fn syncs<S: Syncs>(
+        &mut self,
+        ptr: &mut u64,
+        count: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), Errno> {
+        if self.returned(count)? != 0 {
+            self.skip_sent()?;
+        }
+        self.keep(ptr)?;
+        self.keep(count)
+    }
+
+    fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
+        let succeeded = self.succeeded();
+        match name {
+            Name::NewObject { .. } if succeeded => {
+                let id = ObjectId::new(self.returned(field)?).ok_or(Errno::EIO)?;
+                self.file.created(id);
+                self.new_handle = Some(self.returned_args.offset(field).ok_or(Errno::EIO)?);
+                self.keep(field)
+            }
+            Name::Object => self.keep(field),
+            Name::Vm { .. } => {
+                self.vm = VmId::new(*field);
+                Ok(())
+            }
+            Name::NewVm { completion } if succeeded => {
+                let vm = VmId::new(self.returned(field)?).ok_or(Errno::EIO)?;
+                let inserted = self.file.vms(|vms| vms.insert(vm, completion));
+                inserted.map_err(|_| Errno::ENOMEM)
+            }
+            Name::ClosedVm { .. } if succeeded => {
+                if let Some(vm) = VmId::new(*field) {
+                    self.file.vms(|vms| vms.remove(vm));
+                }
+                Ok(())
+            }
+            Name::NewQueue { vm, state, .. } if succeeded => {
+                let id = QueueId::new(self.returned(field)?).ok_or(Errno::EIO)?;
+                let vm = VmId::new(vm).ok_or(Errno::EIO)?;
+                let completion = self.file.vms(|vms| vms.get(vm).map(|vm| vm.completion));
+                let completion = completion.ok_or(Errno::EIO)?;
+                let queue = Queue { state, completion };
+                self.file.add_queue(id, queue)
+            }
+            Name::ClosedQueue if succeeded => {
+                if let Some(queue) = QueueId::new(*field) {
+                    self.file.remove_queue(queue);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn binds(&mut self, object: BoundObject<'_>, binding: Binding) -> Result<(), Errno> {
+        match object {
+            BoundObject::Handle(handle) => {
+                if self.succeeded() {
+                    let id = self.returned(handle)?;
+                    self.record(id, binding)?;
+                }
+                self.keep(handle)
+            }
+            BoundObject::Memory(id) if self.succeeded() => self.record(id.get(), binding),
+            BoundObject::Memory(_) => Ok(()),
+        }
+    }
+
+    fn memory_object(&mut self, memory: CallerSpan) -> Result<Option<MemoryObject>, Errno> {
+        let memory = memory.in_pages_of(self.page_size).ok_or(Errno::EIO)?;
+        self.file.caller_object(memory).map(Some).ok_or(Errno::EIO)
+    }
+
+    fn replaced<T: Field>(&mut self, field: &T) -> Result<(), Errno> {
+        self.keep(field)
+    }
+
+    fn deny(&mut self, _: &'static dyn Rule) -> Result<(), Errno> {
+        Err(Errno::EIO)
+    }
+}
+
+struct Records<'r, 'a, M, F>(&'r mut Unmarshal<'a, M, F>);
+
+impl<M: UserMemory, F: File> Visitor for Records<'_, '_, M, F> {
+    type Error = Errno;
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, _: &T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn reserved<T: Field>(&mut self, _: &T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn blob(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Errno> {
+        Err(Errno::EIO)
+    }
+
+    fn array<W: Walk>(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Errno> {
+        Err(Errno::EIO)
+    }
+
+    fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Errno> {
+        Err(Errno::EIO)
+    }
+
+    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Errno> {
+        Err(Errno::EIO)
+    }
+
+    fn binds(&mut self, object: BoundObject<'_>, binding: Binding) -> Result<(), Errno> {
+        match object {
+            BoundObject::Handle(id) => self.0.record(*id, binding),
+            BoundObject::Memory(id) => self.0.record(id.get(), binding),
+        }
+    }
+
+    fn deny(&mut self, _: &'static dyn Rule) -> Result<(), Errno> {
+        Err(Errno::EIO)
+    }
+}

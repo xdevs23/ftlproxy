@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-harness"
+description = "Boots test guests that run a plan, and collects the evidence of their runs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+maud.workspace = true
+nix = { workspace = true, features = ["signal"] }
+rustix = { workspace = true, features = ["event", "process", "std", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+time = { workspace = true, features = ["formatting", "macros", "serde-well-known"] }
+toml.workspace = true
+ftlproxy-causes.workspace = true
+ftlproxy-core = { workspace = true, features = ["serde"] }
+ftlproxy-exec = { workspace = true, features = ["emulated"] }
+ftlproxy-exec-held.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-guest-shares.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-plan.workspace = true
+ftlproxy-qemu.workspace = true
+ftlproxy-render-nodes.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-residency.workspace = true
+ftlproxy-vendors = { workspace = true, features = ["host"] }
+ftlproxy-wire.workspace = true
+
+[dev-dependencies]
+ftlproxy-exec-snapshot.workspace = true
+
+# Boots the guests of the manifest host-guests-nixos-failures, which needs KVM and that manifest, so
+# the test runs only when named, as the check nixos-failures names it.
+[[test]]
+name = "nixos_failures"
+test = false

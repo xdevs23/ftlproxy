@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+disallowed-names = ["..", "util", "utils", "misc", "helper", "helpers"]
+
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "wait on the event or the state that signals readiness" },
+]
+
+doc-valid-idents = ["..", "FFmpeg"]

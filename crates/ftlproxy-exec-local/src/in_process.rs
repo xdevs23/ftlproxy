@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU64;
+use std::ops::Range as Span;
+use std::sync::Arc;
+use std::{mem, slice};
+
+use ftlproxy_executor::{
+    BindCall, CallError, GpuAccess, InProcess, MemoryBind, MemoryChange, MemoryError, MemoryRun,
+    MemoryWatch, ObjectFile, ObjectFileError, RunFault, whole_pages,
+};
+use ftlproxy_host_driver::bind::{BindError, MemoryBindError, MemoryBinder, MemoryMap};
+use ftlproxy_host_driver::{HostVendorDriver, Mapped, Node};
+use ftlproxy_wire::Errno;
+use ftlproxy_wire::session::{Executed, ObjectId, VmId, Watch};
+use vm_memory::{Bytes, MmapRegion, VolatileMemory};
+
+use super::LocalSession;
+use super::call::{MemoryRequest, execute_with_memory};
+
+impl<V: HostVendorDriver> InProcess for LocalSession<V> {
+    fn bind_memory(&mut self, request: MemoryBind) -> Result<(), MemoryError> {
+        let MemoryBind { vm, runs, access } = request;
+        let id = self.vm(vm)?;
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let page = self.state.page;
+        let maps = runs
+            .iter()
+            .enumerate()
+            .map(|(index, run)| {
+                let fault = |fault| MemoryError::Run { run: index, fault };
+                // SAFETY: the session retains the region of each run for as long as the VM maps a
+                // part of the range of the run, which `BoundMemory` records.
+                unsafe { memory_map(run, access, page) }.map_err(fault)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let state = &mut self.state;
+        let binder: &dyn MemoryBinder = match &mut state.binder {
+            Some(binder) => &**binder,
+            unopened @ None => {
+                let opened = self.vendor.memory_binder(&state.node);
+                &**unopened.insert(opened.map_err(MemoryError::Bind)?)
+            }
+        };
+        match binder.bind(id, &maps) {
+            Ok(()) => state.memory.record(id, runs),
+            Err(MemoryBindError::Bind(BindError::Unfinished(_))) => {
+                state.memory.retain_unknown(id, runs);
+                self.lost = true;
+                return Err(MemoryError::Lost);
+            }
+            Err(error) => return Err(MemoryError::Bind(error)),
+        }
+        Ok(())
+    }
+
+    fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let runs = call
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                MemoryChange::Map(run) => Some(run.clone()),
+                MemoryChange::Unmap(_) => None,
+            })
+            .collect();
+        let request = MemoryRequest {
+            vm: call.vm,
+            runs,
+            changes: call.changes,
+        };
+        execute_with_memory(
+            &self.vendor,
+            call.nr,
+            call.args,
+            call.segments,
+            &mut self.state,
+            Some(request),
+        )
+        .map_err(Into::into)
+    }
+
+    fn watch_memory(&mut self, watch: Watch, memory: MemoryWatch) -> Result<(), CallError> {
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let state = &self.state;
+        let queue = (watch.queue.map(|queue| state.queue_handle(queue))).transpose()?;
+        let mapping = Arc::new(ProcessMapping {
+            memory: memory.memory,
+            offset: memory.offset,
+        });
+        self.watches
+            .start(Watch { offset: 0, ..watch }, queue, mapping, 8)
+            .map_err(Into::into)
+    }
+
+    fn unbind(&mut self, vm: VmId, addr: u64, len: u64) -> Result<(), MemoryError> {
+        let id = self.vm(vm)?;
+        let span = whole_pages(addr, len, self.state.page).ok_or(MemoryError::UnbindRange)?;
+        let state = &mut self.state;
+        let unbound = self.vendor.unbind(&*state.node, id, slice::from_ref(&span));
+        if unbound.is_ok() {
+            state.memory.release(id, &span);
+        }
+        unbound.map_err(MemoryError::Unbind)
+    }
+
+    fn object_file(&mut self, object: ObjectId) -> Result<ObjectFile, ObjectFileError> {
+        if self.lost() {
+            return Err(ObjectFileError::Lost);
+        }
+        let objects = &self.state.objects;
+        let unknown = |_| ObjectFileError::UnknownObject(object);
+        let handle = objects.handle(object).map_err(unknown)?;
+        let offset = (self.vendor.mmap_offset(&*self.state.node, handle))
+            .map_err(ObjectFileError::Offset)?;
+        Ok(ObjectFile {
+            file: self.file.clone(),
+            offset,
+            len: objects.size(object).map_err(unknown)?,
+        })
+    }
+}
+
+impl<V: HostVendorDriver> LocalSession<V> {
+    fn vm(&mut self, vm: VmId) -> Result<u32, MemoryError> {
+        if self.lost() {
+            return Err(MemoryError::Lost);
+        }
+        let id = vm.0.get();
+        if !self.state.has_vm(id) {
+            return Err(MemoryError::UnknownVm(vm));
+        }
+        Ok(id)
+    }
+}
+
+/// # Safety
+///
+/// The region of the run must remain for as long as a VM maps a part of the range of the run.
+unsafe fn memory_map(
+    run: &MemoryRun,
+    access: GpuAccess,
+    page: NonZeroU64,
+) -> Result<MemoryMap, RunFault> {
+    run.check(access, page)?;
+    let start = run.memory.as_ptr().addr() + run.offset;
+    let read_only = access == GpuAccess::Read;
+    // SAFETY: a bind of the driver is the only way to map memory of this process into a VM. The
+    // run lies within its mapping, which its region owns and which is readable and, for a bind
+    // that the GPU may write, writable, and the caller vouches for the region.
+    Ok(unsafe { MemoryMap::new(start, run.addr, run.len as u64, read_only) })
+}
+
+struct ProcessMapping {
+    memory: Arc<MmapRegion>,
+    offset: usize,
+}
+
+impl Mapped for ProcessMapping {
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Errno> {
+        self.memory
+            .as_volatile_slice()
+            .read_slice(out, self.offset + offset)
+            .map_err(|_| Errno::EFAULT)
+    }
+
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), Errno> {
+        self.memory
+            .as_volatile_slice()
+            .write_slice(bytes, self.offset + offset)
+            .map_err(|_| Errno::EFAULT)
+    }
+
+    fn address(&self, offset: usize) -> u64 {
+        (self.memory.as_ptr().addr() + self.offset + offset) as u64
+    }
+}
+
+pub(super) struct BoundMemory {
+    unbind: Box<UnbindSpans>,
+    vms: HashMap<u32, BTreeMap<u64, BoundRun>>,
+    unknown: HashMap<u32, Vec<MemoryRun>>,
+}
+
+type UnbindSpans = dyn Fn(u32, &[Span<u64>]) -> Result<(), BindError> + Send;
+
+struct BoundRun {
+    end: u64,
+    memory: Arc<MmapRegion>,
+}
+
+impl BoundMemory {
+    pub(super) fn new<V: HostVendorDriver>(vendor: V, node: Arc<dyn Node>) -> BoundMemory {
+        BoundMemory {
+            unbind: Box::new(move |vm, spans| vendor.unbind(&*node, vm, spans)),
+            vms: HashMap::new(),
+            unknown: HashMap::new(),
+        }
+    }
+
+    pub(super) fn record(&mut self, vm: u32, runs: Vec<MemoryRun>) {
+        let ranges = self.vms.entry(vm).or_default();
+        for run in runs {
+            let end = run.addr + run.len as u64;
+            release(ranges, &(run.addr..end));
+            let _new = ranges.insert(
+                run.addr,
+                BoundRun {
+                    end,
+                    memory: run.memory,
+                },
+            );
+        }
+    }
+
+    pub(super) fn retain_unknown(&mut self, vm: u32, runs: Vec<MemoryRun>) {
+        self.unknown.entry(vm).or_default().extend(runs);
+    }
+
+    pub(super) fn apply(&mut self, vm: u32, changes: Vec<MemoryChange>) {
+        for change in changes {
+            match change {
+                MemoryChange::Map(run) => self.record(vm, vec![run]),
+                MemoryChange::Unmap(range) => self.release(vm, &range),
+            }
+        }
+    }
+
+    pub(super) fn release(&mut self, vm: u32, unmapped: &Span<u64>) {
+        if let Some(ranges) = self.vms.get_mut(&vm) {
+            release(ranges, unmapped);
+        }
+    }
+
+    pub(super) fn release_vm(&mut self, vm: u32) {
+        let _gone = self.vms.remove(&vm);
+        let _unknown = self.unknown.remove(&vm);
+    }
+}
+
+fn release(ranges: &mut BTreeMap<u64, BoundRun>, unmapped: &Span<u64>) {
+    if let Some((_, before)) = ranges.range_mut(..unmapped.start).next_back()
+        && before.end > unmapped.start
+    {
+        let end = mem::replace(&mut before.end, unmapped.start);
+        if end > unmapped.end {
+            let memory = before.memory.clone();
+            let _new = ranges.insert(unmapped.end, BoundRun { end, memory });
+        }
+    }
+    let last = ranges.extract_if(unmapped.clone(), |_, _| true).last();
+    if let Some((_, run)) = last
+        && run.end > unmapped.end
+    {
+        let _new = ranges.insert(unmapped.end, run);
+    }
+}
+
+impl Drop for BoundMemory {
+    fn drop(&mut self) {
+        let mut unknown = mem::take(&mut self.unknown);
+        let vms = mem::take(&mut self.vms).into_iter();
+        for (vm, ranges) in vms {
+            let runs = unknown.remove(&vm).unwrap_or_default();
+            unbind_at_drop(&self.unbind, vm, ranges, runs);
+        }
+        for (vm, runs) in unknown {
+            unbind_at_drop(&self.unbind, vm, BTreeMap::new(), runs);
+        }
+    }
+}
+
+fn unbind_at_drop(
+    unbind: &UnbindSpans,
+    vm: u32,
+    ranges: BTreeMap<u64, BoundRun>,
+    runs: Vec<MemoryRun>,
+) {
+    let mut spans: Vec<_> = (ranges.iter())
+        .map(|(&start, run)| start..run.end)
+        .collect();
+    spans.extend(runs.iter().map(|run| run.addr..run.addr + run.len as u64));
+    if spans.is_empty() {
+        return;
+    }
+    if unbind(vm, &spans).is_err() {
+        for run in ranges.into_values() {
+            mem::forget(run.memory);
+        }
+        for run in runs {
+            mem::forget(run.memory);
+        }
+    }
+}

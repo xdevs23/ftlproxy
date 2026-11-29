@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-residency-direct"
+description = "The direct residency of the backend, which binds the guest RAM of objects in place for an in-process session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+ftlproxy-backend-objects.workspace = true
+ftlproxy-core.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-residency.workspace = true
+ftlproxy-vm = { workspace = true, features = ["alloc"] }
+ftlproxy-wire = { workspace = true, features = ["alloc"] }

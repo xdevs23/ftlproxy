@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::fs::File;
+use std::io;
+
+use ftlproxy_executor::{CallError, Session, errno};
+use ftlproxy_residency::written::{GuestBytes, Written};
+use ftlproxy_residency::{Changed, ExecutorForm, Mappable, Resident, Source, Synced, WriteBack};
+use ftlproxy_wire::Errno;
+use ftlproxy_wire::session::ObjectId;
+use rustix::fs::{MemfdFlags, memfd_create};
+use vm_memory::{FileOffset, GuestMemoryMmap, MmapRegion, VolatileMemory};
+
+pub(crate) struct Copied {
+    size: u64,
+    copy: Option<MemfdCopy>,
+}
+
+struct MemfdCopy {
+    file: File,
+    memory: MmapRegion,
+    written: Written,
+}
+
+impl Copied {
+    pub(crate) fn new(size: u64) -> Copied {
+        Copied { size, copy: None }
+    }
+}
+
+impl Resident for Copied {
+    fn executor_form(&mut self) -> ExecutorForm<'_> {
+        ExecutorForm::Synced(self)
+    }
+
+    fn mappable(&mut self) -> Option<&mut dyn Mappable> {
+        Some(self)
+    }
+}
+
+impl Synced for Copied {
+    fn write_back(
+        &mut self,
+        _: &GuestMemoryMmap,
+        id: ObjectId,
+        write: &mut WriteBack,
+    ) -> Result<(), CallError> {
+        match &mut self.copy {
+            Some(copy) => copy
+                .written
+                .write_changed(id, &mut Memfd(&copy.memory), write),
+            None => Ok(()),
+        }
+    }
+
+    fn written(&mut self, at: usize, bytes: &[u8]) {
+        if let Some(copy) = &mut self.copy {
+            copy.written.written(at, bytes);
+        }
+    }
+
+    fn compared_len(&self) -> u64 {
+        self.copy
+            .as_ref()
+            .map_or(0, |copy| copy.written.bytes().len() as u64)
+    }
+
+    fn apply(&mut self, _: &GuestMemoryMmap, changed: Changed) -> Result<(), Errno> {
+        match &mut self.copy {
+            Some(copy) => copy.written.apply(changed, &mut Memfd(&copy.memory)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Mappable for Copied {
+    fn source(&mut self, session: &mut dyn Session, id: ObjectId) -> Result<Source<'_>, CallError> {
+        let len = self.size;
+        let copy = match self.copy.take() {
+            Some(copy) => copy,
+            None => MemfdCopy::from_object(session, id, len)?,
+        };
+        let copy = self.copy.insert(copy);
+        Ok(Source {
+            file: &copy.file,
+            offset: 0,
+            len,
+        })
+    }
+}
+
+struct Memfd<'a>(&'a MmapRegion);
+
+impl GuestBytes for Memfd<'_> {
+    fn read(&mut self, at: usize, bytes: &mut [u8]) -> Result<(), Errno> {
+        let slice = self
+            .0
+            .get_slice(at, bytes.len())
+            .map_err(|_| Errno::EFAULT)?;
+        let _all_bytes_of_the_slice = slice.copy_to(bytes);
+        Ok(())
+    }
+
+    fn write(&mut self, at: usize, bytes: &[u8]) -> Result<(), Errno> {
+        let slice = self
+            .0
+            .get_slice(at, bytes.len())
+            .map_err(|_| Errno::EFAULT)?;
+        slice.copy_from(bytes);
+        Ok(())
+    }
+}
+
+impl MemfdCopy {
+    fn from_object(
+        session: &mut dyn Session,
+        object: ObjectId,
+        size: u64,
+    ) -> Result<MemfdCopy, CallError> {
+        let failed = |error: io::Error| errno(&error);
+        let file = memfd_create("ftlproxy-object", MemfdFlags::CLOEXEC);
+        let file = File::from(file.map_err(|error| failed(error.into()))?);
+        file.set_len(size).map_err(failed)?;
+        let len = usize::try_from(size).map_err(|_| Errno::ENOMEM)?;
+        let offset = FileOffset::new(file.try_clone().map_err(failed)?, 0);
+        let memory = MmapRegion::from_file(offset, len).map_err(|_| Errno::ENOMEM)?;
+        let written = Written::read(session, object, size)?;
+        let bytes = memory.get_slice(0, len).map_err(|_| Errno::EFAULT)?;
+        bytes.copy_from(written.bytes());
+        Ok(MemfdCopy {
+            file,
+            memory,
+            written,
+        })
+    }
+}

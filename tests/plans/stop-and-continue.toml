@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[around_call]]
+call = 0x45
+vm = "stop_and_continue"
+
+[[relay_log]]
+event = "request"
+request = "write"
+bytes = [{ object = 1, offset = 4096, len = 4096 }]
+
+[[relay_log]]
+event = "call"
+nr = 0x45
+
+[[relay_log]]
+event = "request"
+request = "write"
+bytes = [{ object = 2, offset = 4096, len = 4096 }]
+
+[[relay_log]]
+event = "call"
+nr = 0x45
+
+[[relay_log]]
+event = "call"
+nr = 0x45
+
+[[relay_log]]
+event = "call"
+nr = 0x45
+
+[[relay_log]]
+event = "call"
+nr = 0x09
+
+[[relay_log]]
+event = "call"
+nr = 0x09
+
+[[relay_log]]
+event = "call"
+nr = 0x44
+
+[[relay_log]]
+event = "session_closed"
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x45
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x45
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x45
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x45
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x09
+
+[[direct_relay_log]]
+event = "call"
+nr = 0x44
+
+[[direct_relay_log]]
+event = "session_closed"
+
+[[step]]
+name = "transport function"
+action = "transport_device"
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "stop and continue during binds, then reset"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--objects", "both", "--rebind", "{transport}",
+  "/dev/dri/by-path/pci-{presented}-render",
+]
+[step.action.run.json]
+"/steps/6/size" = 65536
+"/steps/10/step" = "bind"
+"/steps/11/step" = "read_back"
+"/steps/12/step" = "bind"
+"/steps/13/step" = "unbind"
+"/steps/14/step" = "unbind"
+"/steps/16/step" = "gem_close"
+"/steps/18/step" = "gem_close"
+"/steps/19/step" = "vm_destroy"
+"/steps/20/step" = "rebind"
+
+[[step]]
+name = "device presented after the reset"
+action = "presented_device"
+
+[[step]]
+name = "device nodes after the reset"
+action.run = { command = ["udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render"] }
+
+[[step]]
+name = "queries after the reset"
+[step.action.run]
+command = ["ftlproxy-probe", "queries", "--executor", "node:/dev/dri/by-path/pci-{presented}-render"]
+[step.action.run.identity]
+"/identity/pci/vendor" = "vendor"
+"/identity/pci/device" = "device"
+"/identity/drm/name" = "driver"

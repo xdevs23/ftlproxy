@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x_id = GROUP_WIDTH_ID, local_size_y_id = GROUP_HEIGHT_ID) in;
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= view.width || pixel.y >= view.height) {
+        return;
+    }
+    vec3 direction = primary_direction(pixel);
+
+    rayQueryEXT primary;
+    rayQueryInitializeEXT(primary, scene, gl_RayFlagsOpaqueEXT, CULL_MASK, view.origin, 0.0,
+        direction, view.max_distance);
+    while (rayQueryProceedEXT(primary)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(primary, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        write_pixel(pixel, sky());
+        return;
+    }
+    uint instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(primary, true));
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(primary, true));
+    mat3 world_to_object = mat3(rayQueryGetIntersectionWorldToObjectEXT(primary, true));
+    vec3 normal = world_normal(instance, primitive, world_to_object);
+    vec3 point = view.origin + rayQueryGetIntersectionTEXT(primary, true) * direction;
+
+    rayQueryEXT shadow;
+    rayQueryInitializeEXT(shadow, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        CULL_MASK, shadow_origin(point, normal), 0.0, view.light, view.max_distance);
+    while (rayQueryProceedEXT(shadow)) {
+    }
+    bool shadowed =
+        rayQueryGetIntersectionTypeEXT(shadow, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    write_pixel(pixel, shade(instance, primitive, normal, shadowed));
+}

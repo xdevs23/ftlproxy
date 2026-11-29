@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-exec-transport"
+description = "The executor protocol over vsock and TCP: the executor on the host service, and the server of the host service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+vsock.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-mutex-lock.workspace = true
+ftlproxy-thread-join.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
+tempfile.workspace = true

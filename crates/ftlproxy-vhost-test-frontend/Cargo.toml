@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-vhost-test-frontend"
+description = "The guest side of the vhost-user device for tests: guest memory, the start-up messages that QEMU sends, and split queues laid out as the virtio specification lays them out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tempfile.workspace = true
+vhost = { workspace = true, features = ["vhost-user-frontend"] }
+virtio-bindings.workspace = true
+virtio-queue.workspace = true
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+vmm-sys-util.workspace = true
+ftlproxy-wire.workspace = true

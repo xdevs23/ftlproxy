@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
+
+use ftlproxy_core::driver::DriverState;
+use ftlproxy_core::walk::{CallerMemory, MemoryObject, Queue, Residence};
+use ftlproxy_guest::{CallerObject, File, Submitted, shared};
+use ftlproxy_wire::pages::{self, PageRun};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId};
+use ftlproxy_wire::{Buffer, Errno, SessionId};
+
+use crate::tests::Vms;
+
+#[derive(Debug, PartialEq)]
+pub(super) struct TestObject {
+    pub(super) id: ObjectId,
+    pages: Option<Rc<CallerMemory>>,
+}
+
+pub(super) type Ref = Rc<TestObject>;
+
+#[derive(Default)]
+pub(super) struct GuestFile {
+    pub(super) vms: Vms<Ref>,
+    pub(super) handles: BTreeMap<u32, (Ref, u64)>,
+    pub(super) held: Vec<Ref>,
+    allocated: Option<(u64, Option<ObjectId>)>,
+    pub(super) pins: Vec<Weak<CallerMemory>>,
+    pub(super) pin_failure: Option<Errno>,
+    of_memory: Vec<Weak<TestObject>>,
+    pub(super) mapped: Vec<(CallerMemory, MemoryObject)>,
+    pub(super) state: DriverState,
+    pub(super) serialized: usize,
+    prepared: Vec<(u32, Option<u64>)>,
+    pub(super) proxy: bool,
+    pub(super) signalled: Vec<(u32, Option<u64>)>,
+    pub(super) signalled_with: Option<Submitted>,
+    pub(super) waited: Vec<(u32, Option<u64>)>,
+    pub(super) pending: BTreeMap<u32, Fence>,
+    pub(super) queues: BTreeMap<QueueId, Queue>,
+    room: bool,
+    pub(super) idled: Vec<QueueId>,
+    pub(super) removed: Vec<QueueId>,
+}
+
+pub(super) const PAGES: u64 = 0x4000_0000;
+
+pub(super) fn user_pages(count: u64) -> Vec<PageRun> {
+    (0..count)
+        .map(|page| PageRun {
+            addr: 0x8000_0000 + page * 0x2000,
+            len: 0x1000,
+        })
+        .collect()
+}
+
+impl GuestFile {
+    pub(super) fn pinned(&self) -> Vec<CallerMemory> {
+        self.pins
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|pins| *pins)
+            .collect()
+    }
+}
+
+impl File for GuestFile {
+    type Vms = Vms<Ref>;
+    type Pinned = Rc<CallerMemory>;
+
+    fn vms<R>(&mut self, f: impl FnOnce(&mut Vms<Ref>) -> R) -> R {
+        f(&mut self.vms)
+    }
+
+    fn serialize(&mut self) -> Result<(), Errno> {
+        self.serialized += 1;
+        Ok(())
+    }
+
+    fn object(&mut self, handle: u32) -> Result<ObjectId, Errno> {
+        let (object, _) = self.handles.get(&handle).ok_or(Errno::ENOENT)?;
+        self.held.push(object.clone());
+        Ok(object.id)
+    }
+
+    fn held(&mut self, id: ObjectId) -> Option<Ref> {
+        self.held.iter().find(|object| object.id == id).cloned()
+    }
+
+    fn allocate<B: Buffer>(
+        &mut self,
+        size: u64,
+        residence: Residence,
+        list: &mut B,
+    ) -> Result<(), Errno> {
+        assert!(self.allocated.replace((size, None)).is_none());
+        let run = PageRun {
+            addr: PAGES,
+            len: size,
+        };
+        match residence {
+            Residence::GuestRam => pages::push(list, &[run]).map_err(|_| Errno::ENOMEM),
+            Residence::Host => Ok(()),
+        }
+    }
+
+    fn created(&mut self, id: ObjectId) {
+        let (_, created) = self.allocated.as_mut().unwrap();
+        *created = Some(id);
+    }
+
+    fn caller_memory<B: Buffer>(
+        &mut self,
+        memory: CallerMemory,
+        list: &mut B,
+    ) -> Result<CallerObject<Rc<CallerMemory>>, Errno> {
+        let objects = self.of_memory.iter().filter_map(Weak::upgrade);
+        for object in objects {
+            let pinned = object.pages.as_ref().unwrap();
+            if let Some(shared) = shared(pinned.addr(), pinned.size(), memory).filter(|s| s.whole) {
+                let mapped = MemoryObject {
+                    object: object.id.0,
+                    offset: shared.offset,
+                };
+                self.mapped.push((memory, mapped));
+                self.held.push(object);
+                return Ok(CallerObject::Mapped(mapped));
+            }
+        }
+        if let Some(errno) = self.pin_failure {
+            return Err(errno);
+        }
+        let runs = user_pages(memory.pages().get());
+        pages::push(list, &runs).map_err(|_| Errno::ENOMEM)?;
+        let pins = Rc::new(memory);
+        self.pins.push(Rc::downgrade(&pins));
+        Ok(CallerObject::Pinned(pins))
+    }
+
+    fn memory_created(
+        &mut self,
+        pinned: Rc<CallerMemory>,
+        _: SessionId,
+        id: ObjectId,
+    ) -> Result<(), Errno> {
+        let memory = *pinned;
+        let object = Rc::new(TestObject {
+            id,
+            pages: Some(pinned),
+        });
+        self.of_memory.push(Rc::downgrade(&object));
+        self.held.push(object);
+        let mapped = MemoryObject {
+            object: id.0,
+            offset: 0,
+        };
+        self.mapped.push((memory, mapped));
+        Ok(())
+    }
+
+    fn caller_object(&mut self, memory: CallerMemory) -> Option<MemoryObject> {
+        let mut mapped = self.mapped.iter().rev();
+        mapped
+            .find(|(of, _)| *of == memory)
+            .map(|(_, object)| *object)
+    }
+
+    fn driver_state(&mut self) -> DriverState {
+        self.state
+    }
+
+    fn set_driver_state(&mut self, state: DriverState) {
+        self.state = state;
+    }
+
+    fn handle(&mut self) -> Result<u32, Errno> {
+        let (size, id) = self.allocated.take().unwrap();
+        let handle = u32::try_from(self.handles.len()).unwrap() + 1;
+        let object = Rc::new(TestObject {
+            id: id.unwrap(),
+            pages: None,
+        });
+        let replaced = self.handles.insert(handle, (object, size));
+        assert!(replaced.is_none(), "handle {handle} is new");
+        Ok(handle)
+    }
+
+    fn mmap_offset(&mut self, handle: u32) -> Result<u64, Errno> {
+        self.handles
+            .contains_key(&handle)
+            .then_some(u64::from(handle) << 20)
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn queue(&mut self, queue: QueueId) -> Result<Queue, Errno> {
+        self.queues.get(&queue).copied().ok_or(Errno::ENOENT)
+    }
+
+    fn reserve_queue(&mut self) -> Result<(), Errno> {
+        self.room = true;
+        Ok(())
+    }
+
+    fn add_queue(&mut self, id: QueueId, queue: Queue) -> Result<(), Errno> {
+        assert!(
+            std::mem::take(&mut self.room),
+            "the call made room for its queue"
+        );
+        assert!(self.queues.insert(id, queue).is_none(), "{id:?} is new");
+        Ok(())
+    }
+
+    fn idle(&mut self, queue: QueueId) -> Result<(), Errno> {
+        self.idled.push(queue);
+        Ok(())
+    }
+
+    fn remove_queue(&mut self, queue: QueueId) {
+        let _absent_queue_is_a_no_op_as_in_the_guest_module = self.queues.remove(&queue);
+        self.removed.push(queue);
+    }
+
+    fn host_fence(&mut self, handle: u32, _: Option<u64>) -> Result<Option<Fence>, Errno> {
+        Ok(self.pending.get(&handle).copied())
+    }
+
+    fn wait(&mut self, handle: u32, point: Option<u64>) -> Result<(), Errno> {
+        self.waited.push((handle, point));
+        Ok(())
+    }
+
+    fn signal(&mut self, handle: u32, point: Option<u64>) -> Result<(), Errno> {
+        if handle == 0 {
+            return Err(Errno::ENOENT);
+        }
+        self.prepared.push((handle, point));
+        Ok(())
+    }
+
+    fn reserve_proxy(&mut self) -> Result<(), Errno> {
+        self.proxy = true;
+        Ok(())
+    }
+
+    fn signal_all(&mut self, submitted: Submitted) -> Result<(), Errno> {
+        let running = matches!(submitted, Submitted::Running { .. });
+        if running && !self.prepared.is_empty() && !std::mem::take(&mut self.proxy) {
+            return Err(Errno::EIO);
+        }
+        self.signalled.append(&mut self.prepared);
+        self.signalled_with = Some(submitted);
+        Ok(())
+    }
+}

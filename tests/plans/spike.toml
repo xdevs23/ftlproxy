@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "probe line"
+action.run = { command = ["dmesg"], stdout = [
+  'ftlproxy 0001:00:00\.0: presents 8086:e20b rev [0-9a-f]{2}, subsystem [0-9a-f]{4}:[0-9a-f]{4}$',
+] }
+
+[[step]]
+name = "lspci"
+action.run = { command = ["lspci", "-nnvv", "-s", "0001:00:00.0"], stdout = [
+  '^0001:00:00\.0 .*\[0300\]: .*\[8086:e20b\]',
+  '^\s+Kernel driver in use: ftlproxy$',
+] }
+
+[[step]]
+name = "driver override"
+action.run = { command = ["cat", "/sys/bus/pci/devices/0001:00:00.0/driver_override"], stdout = [
+  '^ftlproxy$',
+] }
+
+[[step]]
+name = "drm_info"
+[step.action.run]
+command = ["drm_info", "-j", "/dev/dri/by-path/pci-0001:00:00.0-card"]
+[step.action.run.json]
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/driver/name" = "xe"
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/driver/desc" = "Intel Xe2 Graphics"
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/driver/version/major" = 1
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/driver/version/minor" = 1
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/driver/version/patch" = 0
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/driver/caps/SYNCOBJ" = 1
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/driver/caps/SYNCOBJ_TIMELINE" = 1
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/device/bus_type" = 0
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/device/bus_data/domain" = 1
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/device/bus_data/bus" = 0
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/device/bus_data/slot" = 0
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/device/bus_data/function" = 0
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/device/device_data/vendor" = 0x8086
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/device/device_data/device" = 0xe20b
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/connectors" = []
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/encoders" = []
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/crtcs" = []
+"/~1dev~1dri~1by-path~1pci-0001:00:00.0-card/planes" = []
+
+[[step]]
+name = "by-path links"
+action.run = { command = ["ls", "-l", "/dev/dri/by-path"] }
+exists = ["/dev/dri/by-path/pci-0001:00:00.0-card", "/dev/dri/by-path/pci-0001:00:00.0-render"]
+
+[[step]]
+name = "udev path"
+action.run = { command = [
+  "udevadm", "info", "--query=property", "--name=/dev/dri/by-path/pci-0001:00:00.0-render",
+], stdout = ['^ID_PATH=pci-0001:00:00\.0$'] }
+
+[[step]]
+name = "boot_vga"
+action.run = { command = ["cat", "/sys/bus/pci/devices/0001:00:00.0/boot_vga"] }
+
+[[step]]
+name = "syncobj"
+action.syncobj = "/dev/dri/by-path/pci-0001:00:00.0-render"
+
+[[step]]
+name = "xe ioctls"
+action.drm_ioctls = { node = "/dev/dri/by-path/pci-0001:00:00.0-render", errno = 22, driver = "xe" }
+
+[[step]]
+name = "xe present and unbound"
+action.run = { command = ["ls", "/sys/bus/pci/drivers/xe"] }
+exists = ["/sys/module/xe", "/sys/bus/pci/drivers/ftlproxy/0001:00:00.0"]
+absent = ["/sys/bus/pci/drivers/xe/0001:00:00.0"]
+
+[[step]]
+name = "rmmod while open"
+hold_open = ["/dev/dri/by-path/pci-0001:00:00.0-render"]
+action.run = { command = ["rmmod", "ftlproxy_spike"], status = 1 }
+exists = ["/sys/module/ftlproxy_spike"]
+
+[[step]]
+name = "rmmod after close"
+action.run = { command = ["rmmod", "ftlproxy_spike"] }
+absent = ["/sys/module/ftlproxy_spike", "/sys/bus/pci/devices/0001:00:00.0"]

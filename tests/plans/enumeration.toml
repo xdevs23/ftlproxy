@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle",
+  "/dev/dri/by-path/pci-{presented}-card", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "probe line"
+action.run = { command = ["dmesg"], stdout = [
+  'ftlproxy {presented}: presents (?<vendor>[0-9a-f]{4}):(?<device>[0-9a-f]{4}) rev (?<revision>[0-9a-f]{2}), subsystem (?<subsystem_vendor>[0-9a-f]{4}):(?<subsystem_device>[0-9a-f]{4})$',
+  'ftlproxy: virtio\d+ #\d+: the backend uses guest protocol \d+ and presents (?<driver>\S+) (?<driver_major>\d+)\.(?<driver_minor>\d+)\.(?<driver_patch>\d+)$',
+] }
+
+[[step]]
+name = "lspci"
+action.run = { command = ["lspci", "-nnv", "-s", "{presented}"], stdout = [
+  '^{presented} .*\[(?<vendor>[0-9a-f]{4}):(?<device>[0-9a-f]{4})\]',
+  '^\s+Subsystem: .*\[(?<subsystem_vendor>[0-9a-f]{4}):(?<subsystem_device>[0-9a-f]{4})\]$',
+  '^\s+Kernel driver in use: ftlproxy$',
+] }
+
+[[step]]
+name = "sysfs identity"
+action.run = { command = [
+  "cat",
+  "/sys/bus/pci/devices/{presented}/vendor",
+  "/sys/bus/pci/devices/{presented}/device",
+  "/sys/bus/pci/devices/{presented}/revision",
+  "/sys/bus/pci/devices/{presented}/class",
+  "/sys/bus/pci/devices/{presented}/subsystem_vendor",
+  "/sys/bus/pci/devices/{presented}/subsystem_device",
+], stdout = [
+  '\A(?<vendor>\S+)\n(?<device>\S+)\n(?<revision>\S+)\n(?<class>\S+)\n(?<subsystem_vendor>\S+)\n(?<subsystem_device>\S+)\n\z',
+] }
+
+[[step]]
+name = "drm_info"
+[step.action.run]
+command = ["drm_info", "-j", "/dev/dri/by-path/pci-{presented}-card"]
+[step.action.run.json]
+"/~1dev~1dri~1by-path~1pci-{presented}-card/driver/caps/SYNCOBJ" = 1
+"/~1dev~1dri~1by-path~1pci-{presented}-card/driver/caps/SYNCOBJ_TIMELINE" = 1
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/bus_type" = 0
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/bus_data/bus" = 0
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/bus_data/slot" = 0
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/bus_data/function" = 0
+[step.action.run.identity]
+"/~1dev~1dri~1by-path~1pci-{presented}-card/driver/name" = "driver"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/driver/desc" = "driver_desc"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/driver/version/major" = "driver_major"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/driver/version/minor" = "driver_minor"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/driver/version/patch" = "driver_patch"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/device_data/vendor" = "vendor"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/device_data/device" = "device"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/device_data/subsystem_vendor" = "subsystem_vendor"
+"/~1dev~1dri~1by-path~1pci-{presented}-card/device/device_data/subsystem_device" = "subsystem_device"
+
+[[step]]
+name = "by-path links"
+action.run = { command = ["ls", "-l", "/dev/dri/by-path"] }
+exists = ["/dev/dri/by-path/pci-{presented}-card", "/dev/dri/by-path/pci-{presented}-render"]
+
+[[step]]
+name = "queries"
+[step.action.run]
+command = [
+  "sh", "-c",
+  "set -o pipefail; ftlproxy-probe queries --executor node:/dev/dri/by-path/pci-{presented}-render | tee /out/queries.json",
+]
+[step.action.run.identity]
+"/identity/pci/vendor" = "vendor"
+"/identity/pci/device" = "device"
+"/identity/pci/revision" = "revision"
+"/identity/pci/class" = "class"
+"/identity/pci/subsystem_vendor" = "subsystem_vendor"
+"/identity/pci/subsystem_device" = "subsystem_device"
+"/identity/drm/name" = "driver"
+"/identity/drm/desc" = "driver_desc"
+
+[[step]]
+name = "queries match the executor"
+action.run = { command = [
+  "ftlproxy-probe", "compare", "/in/queries.json", "/out/queries.json", "--allow-guest-rewrites",
+  "--allow", '/queries/ENGINE_CYCLES/calls/\d+/data/engine_cycles',
+  "--allow", '/queries/MEM_REGIONS/data/\d+/(cpu_visible_)?used',
+] }
+
+[[step]]
+name = "vulkaninfo device select"
+requires = ["replies"]
+action.run = { command = ["env", "MESA_VK_DEVICE_SELECT=list", "vulkaninfo"], stderr = [
+  '^\s*GPU \d+: (?<vendor>[0-9a-f]+):(?<device>[0-9a-f]+) ".+" .+ {presented}$',
+] }
+
+# Source of the driver id 6, VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA: VkDriverId in
+# https://registry.khronos.org/vulkan/specs/latest/man/html/VkDriverId.html, as vulkan_core.h of
+# the Vulkan headers, version 363, defines it (checked 2026-10-21).
+[[step]]
+name = "vklist"
+requires = ["replies"]
+[step.action.run]
+command = ["ftlproxy-vklist"]
+[step.action.run.json]
+"/devices/0/driver/id" = 6
+[step.action.run.identity]
+"/devices/0/vendor_id" = "vendor"
+"/devices/0/device_id" = "device"

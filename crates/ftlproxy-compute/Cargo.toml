@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-compute"
+description = "The values that the compute samples write into a buffer, the comparison of what a GPU computed with the values expected, the report of a run, and the address and the IDs of a PCI function"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+ftlproxy-report.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

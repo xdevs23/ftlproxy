@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-causes"
+description = "The text of an error followed by each error that caused it, and the line that reports a failure with what to do next"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

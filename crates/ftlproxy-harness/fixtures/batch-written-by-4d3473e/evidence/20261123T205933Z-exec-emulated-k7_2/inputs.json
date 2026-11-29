@@ -1,0 +1,27 @@
+{
+  "module_sha256": "27c9fc58ba57f5d8861d346177db3afd9a8efc53c35a98b16393c0b7f1eff22a",
+  "plan_sha256": "63a3eab65113fd0f97fc9c3bf6937c590e2772881f6e65833404115e817203f5",
+  "arguments": [],
+  "guest_plan_sha256": "7d4d526345866f8d74be942b448211b757ee62edd474c1f48235e44c3748fa8a",
+  "kernel_name": "k7_2",
+  "kernel": {
+    "image": "/nix/store/ii8p3y5cgj1qqqf1psf32l4wrqkbjgcw-linux-7.2.11/bzImage",
+    "initramfs": "/nix/store/qmfcdz16pfwzvj7fcybjsndqdpyqkrp1-ftlproxy-guest-initramfs-7.2.11/initrd"
+  },
+  "closure_name": "base",
+  "closure": {
+    "image": "/nix/store/dscpsx3q1s1gkv07avpssib5jqyi5x9b-ftlproxy-guest-closure-base/closure.erofs",
+    "profile": "/nix/store/f1ry88p66v9x186a6vcswm0mcl88l2dm-ftlproxy-guest-base"
+  },
+  "qemu": "/nix/store/p2d17jdygf6a395df7q753g0k7v51s87-qemu-host-cpu-only-11.1.2/bin/qemu-system-x86_64",
+  "memory_mib": 2048,
+  "cpus": 4,
+  "residency": "mirrored",
+  "executor": "emulated:/nix/store/1wq0zpc938mi79xw1plys0ssxpzmcypq-ftlproxy-batch-sources/tests/snapshots/small-vram.json",
+  "snapshot_sha256": "7ead5f46193d032a4a389bff13f52f969f1492eccfdf59cdface179a8c0c7a36",
+  "backend": {
+    "program": "/nix/store/60xrs0xiafjk4jmqc5m7cyb4izjbpa53-ftlproxy-test-relay-0.1.0/bin/ftlproxy-test-relay",
+    "args": []
+  },
+  "probe": "/nix/store/cfq1dgslv6ydzaz8y2p4zwdd817lmx67-ftlproxy-probe-0.1.0/bin/ftlproxy-probe"
+}

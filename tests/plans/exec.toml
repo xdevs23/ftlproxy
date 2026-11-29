@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "work on the GPU"
+requires = ["work"]
+[step.action.run]
+command = ["ftlproxy-xe-memtest", "--objects", "exec", "/dev/dri/by-path/pci-{presented}-render"]

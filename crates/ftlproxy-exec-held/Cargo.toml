@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-exec-held"
+description = "The executor that delays chosen calls of another executor until a test peer sends `Run`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ftlproxy-executor.workspace = true
+ftlproxy-mutex-lock.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }

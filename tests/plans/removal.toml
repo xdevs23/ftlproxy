@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+hello = "delayed"
+
+[[step]]
+name = "transport function"
+action = "transport_device"
+
+[[step]]
+name = "unbind while Hello is delayed"
+action.run = { command = [
+  "sh", "-c",
+  "for d in /sys/bus/pci/devices/{transport}/virtio*; do echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/unbind; done",
+] }
+kernel_log = ['^ftlproxy: virtio\d+ #\d+: Hello is cancelled by the removal of the transport device$']
+
+[[step]]
+name = "bind while Hello is delayed"
+action.run = { command = [
+  "sh", "-c",
+  "for d in /sys/bus/pci/devices/{transport}/virtio*; do echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/bind; done",
+] }
+kernel_log = ['^ftlproxy: virtio\d+ #\d+: bound, Hello follows$']
+
+[[step]]
+name = "remove the transport function while Hello is delayed"
+action.run = { command = [
+  "sh", "-c",
+  "set -e; echo 1 > /sys/bus/pci/devices/{transport}/remove; test ! -e /sys/bus/pci/devices/{transport}",
+] }
+kernel_log = ['^ftlproxy: virtio\d+ #\d+: Hello is cancelled by the removal of the transport device$']
+
+[[step]]
+name = "rescan while Hello is delayed"
+action.run = { command = ["sh", "-c", "echo 1 > /sys/bus/pci/rescan"] }
+kernel_log = ['^ftlproxy: virtio\d+ #\d+: bound, Hello follows$']
+
+[[step]]
+name = "transport function after the rescan"
+action = "transport_device"
+
+[[step]]
+name = "rmmod while Hello is delayed"
+action.run = { command = ["rmmod", "ftlproxy"] }
+kernel_log = ['^ftlproxy: virtio\d+ #\d+: Hello is cancelled by the removal of the transport device$']
+absent = ["/sys/module/ftlproxy"]
+
+[[step]]
+name = "no function left after Hello was delayed"
+action.run = { command = ["sh", "-c", "! ls /sys/bus/pci/devices | grep -v '^0000:'"] }
+
+[[step]]
+name = "load the module again"
+action.run = { command = ["insmod", "/in/module.ko"] }
+kernel_log = ['^ftlproxy: virtio\d+ #\d+: bound, Hello follows$']
+
+[[step]]
+name = "release Hello"
+action = "release_hello"
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle",
+  "/dev/dri/by-path/pci-{presented}-card", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "queries"
+[step.action.run]
+command = ["ftlproxy-probe", "queries", "--executor", "node:/dev/dri/by-path/pci-{presented}-render"]
+[step.action.run.identity]
+"/identity/pci/vendor" = "vendor"
+"/identity/pci/device" = "device"
+"/identity/drm/name" = "driver"
+
+[[step]]
+name = "unbind with an open file"
+hold_open = ["/dev/dri/by-path/pci-{presented}-render"]
+action.run = { command = [
+  "sh", "-c",
+  "set -e; for d in /sys/bus/pci/devices/{transport}/virtio*; do echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/unbind; done; udevadm wait --removed /sys/bus/pci/devices/{presented}",
+] }
+absent = ["/sys/bus/pci/devices/{presented}"]
+
+[[step]]
+name = "bind again"
+action.run = { command = [
+  "sh", "-c",
+  "for d in /sys/bus/pci/devices/{transport}/virtio*; do echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/bind; done",
+] }
+
+[[step]]
+name = "release Hello after binding again"
+action = "release_hello"
+
+[[step]]
+name = "device presented after binding again"
+action = "presented_device"
+
+[[step]]
+name = "device nodes after binding again"
+action.run = { command = ["udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render"] }
+
+[[step]]
+name = "queries after binding again"
+[step.action.run]
+command = ["ftlproxy-probe", "queries", "--executor", "node:/dev/dri/by-path/pci-{presented}-render"]
+[step.action.run.identity]
+"/identity/pci/vendor" = "vendor"
+"/identity/pci/device" = "device"
+"/identity/drm/name" = "driver"
+
+[[step]]
+name = "remove the transport function with an open file"
+hold_open = ["/dev/dri/by-path/pci-{presented}-render"]
+action.run = { command = [
+  "sh", "-c",
+  "set -e; echo 1 > /sys/bus/pci/devices/{transport}/remove; test ! -e /sys/bus/pci/devices/{transport}; udevadm wait --removed /sys/bus/pci/devices/{presented}",
+] }
+absent = ["/sys/bus/pci/devices/{presented}"]
+
+[[step]]
+name = "rescan"
+action.run = { command = ["sh", "-c", "echo 1 > /sys/bus/pci/rescan"] }
+
+[[step]]
+name = "transport function after the second rescan"
+action = "transport_device"
+
+[[step]]
+name = "release Hello after the rescan"
+action = "release_hello"
+
+[[step]]
+name = "device presented after the rescan"
+action = "presented_device"
+
+[[step]]
+name = "device nodes after the rescan"
+action.run = { command = ["udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render"] }
+
+[[step]]
+name = "queries after the rescan"
+[step.action.run]
+command = ["ftlproxy-probe", "queries", "--executor", "node:/dev/dri/by-path/pci-{presented}-render"]
+[step.action.run.identity]
+"/identity/pci/vendor" = "vendor"
+"/identity/pci/device" = "device"
+"/identity/drm/name" = "driver"
+
+[[step]]
+name = "rmmod with an open file"
+hold_open = ["/dev/dri/by-path/pci-{presented}-render"]
+action.run = { command = ["rmmod", "ftlproxy"], status = 1 }
+exists = ["/sys/module/ftlproxy"]
+
+[[step]]
+name = "unbind and bind at once"
+action.run = { command = [
+  "sh", "-c",
+  "set -e; for d in /sys/bus/pci/devices/{transport}/virtio*; do echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/unbind; echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/bind; done; udevadm wait --removed /sys/bus/pci/devices/{presented}",
+] }
+
+[[step]]
+name = "release Hello after binding at once"
+action = "release_hello"
+
+[[step]]
+name = "device presented after binding at once"
+action = "presented_device"
+
+[[step]]
+name = "device nodes after binding at once"
+action.run = { command = ["udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render"] }
+
+[[step]]
+name = "rmmod after a bind while Hello is delayed"
+action.run = { command = [
+  "sh", "-c",
+  "set -e; for d in /sys/bus/pci/devices/{transport}/virtio*; do echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/unbind; echo ${d##*/} > /sys/bus/virtio/drivers/ftlproxy/bind; done; rmmod ftlproxy",
+] }
+kernel_log = ['^ftlproxy: virtio\d+ #\d+: Hello is cancelled by the removal of the transport device$']
+absent = ["/sys/module/ftlproxy"]
+
+[[step]]
+name = "no function left after the unload"
+action.run = { command = ["sh", "-c", "! ls /sys/bus/pci/devices | grep -v '^0000:'"] }

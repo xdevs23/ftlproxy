@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-qemu"
+description = "The QEMU interface of the project: the device that attaches a VM to the forwarder, and the typed command line options of a guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-wire.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

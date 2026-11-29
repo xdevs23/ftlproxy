@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(location = PRIMARY_PAYLOAD) rayPayloadEXT Hit hit;
+layout(location = SHADOW_PAYLOAD) rayPayloadEXT uint occluded;
+
+void main() {
+    uvec2 pixel = gl_LaunchIDEXT.xy;
+    vec3 direction = primary_direction(pixel);
+
+    traceRayEXT(scene, gl_RayFlagsOpaqueEXT, CULL_MASK, 0, 0, PRIMARY_MISS, view.origin, 0.0,
+        direction, view.max_distance, PRIMARY_PAYLOAD);
+    if (hit.instance == NO_HIT) {
+        write_pixel(pixel, sky());
+        return;
+    }
+    vec3 point = view.origin + hit.t * direction;
+
+    occluded = 1u;
+    uint flags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT
+        | gl_RayFlagsSkipClosestHitShaderEXT;
+    traceRayEXT(scene, flags, CULL_MASK, 0, 0, SHADOW_MISS, shadow_origin(point, hit.normal), 0.0,
+        view.light, view.max_distance, SHADOW_PAYLOAD);
+    write_pixel(pixel, shade(hit.instance, hit.primitive, hit.normal, occluded != 0u));
+}

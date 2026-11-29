@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::HashSet;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::PoisonError;
+use std::sync::mpsc::Receiver;
+
+use ftlproxy_backend_objects::{Failure, Forwarded, Guest, HoldTimes, Objects, SessionOps};
+use ftlproxy_core::host::HostVendor;
+use ftlproxy_executor::CallError;
+use ftlproxy_log::{Cause, Event as LogEvent, RegionMapOutcome, RegionStep};
+use ftlproxy_mutex_lock::lock;
+use ftlproxy_wire::session::{ObjectId, QueueWatch, SessionEvent, Watch, WatchId};
+use ftlproxy_wire::{Errno, Event, Loss, Reply, RequestId, SessionId};
+use vm_memory::GuestMemoryMmap;
+
+use crate::delivery::Rings;
+use crate::shared::Chain;
+
+pub(crate) enum Message {
+    Work(Work),
+    Event(SessionEvent),
+}
+
+pub(crate) struct Work {
+    pub(crate) generation: u64,
+    pub(crate) id: RequestId,
+    pub(crate) chain: Chain,
+    pub(crate) job: Job,
+}
+
+pub(crate) enum Job {
+    Call {
+        nr: u32,
+        args: Vec<u8>,
+        segments: Vec<u8>,
+        pages: Vec<u8>,
+    },
+    Close,
+    Map(ObjectId),
+    Watch(Watch),
+    WatchQueue(QueueWatch),
+    CancelWatch(WatchId),
+}
+
+pub(crate) struct SessionGuest {
+    pub(crate) rings: Rings,
+    pub(crate) generation: u64,
+    pub(crate) session: SessionId,
+    pub(crate) executor: SessionId,
+}
+
+enum Ran {
+    Reply(Reply<Vec<u8>>),
+    Called(Forwarded),
+    Closed,
+}
+
+pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
+    id: SessionId,
+    generation: u64,
+    session: Box<S>,
+    objects: Objects<R, S>,
+    messages: &Receiver<Message>,
+    rings: &Rings,
+) {
+    let mut thread: SessionThread<'_, R, S> = SessionThread {
+        id,
+        generation,
+        executor: session.id(),
+        open: Some((session, objects)),
+        lost: false,
+        rings,
+    };
+    let mut deferred = None;
+    while let Some(message) = deferred.take().or_else(|| messages.recv().ok()) {
+        match message {
+            Message::Work(work) => thread.run(work),
+            Message::Event(event) => {
+                let mut events = vec![event];
+                while let Ok(message) = messages.try_recv() {
+                    match message {
+                        Message::Event(event) => events.push(event),
+                        work @ Message::Work(_) => {
+                            deferred = Some(work);
+                            break;
+                        }
+                    }
+                }
+                thread.report(events);
+            }
+        }
+    }
+}
+
+struct SessionThread<'a, R, S: SessionOps + ?Sized> {
+    id: SessionId,
+    generation: u64,
+    executor: SessionId,
+    open: Option<(Box<S>, Objects<R, S>)>,
+    lost: bool,
+    rings: &'a Rings,
+}
+
+impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
+    fn run(&mut self, work: Work) {
+        let Work {
+            generation,
+            id: request,
+            chain,
+            job,
+        } = work;
+        let rings = self.rings;
+        if generation != rings.shared.generation() {
+            return;
+        }
+        let Some((session, objects)) = self.open.as_mut() else {
+            rings.complete::<&[u8]>(generation, chain, request, Err(Errno::EINVAL));
+            return;
+        };
+        let memory = rings.shared.ram();
+        let run = || run_job(session.as_mut(), objects, &memory, job);
+        let ran = panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+            self.log(Cause::Panicked);
+            Err(CallError::Lost.into())
+        });
+        let closed = matches!(ran, Ok(Ran::Closed));
+        let (reply, ended) = match ran {
+            Ok(Ran::Reply(reply)) => (Ok(reply), Vec::new()),
+            Ok(Ran::Called(Forwarded { executed, ended })) => (Ok(Reply::Called(executed)), ended),
+            Ok(Ran::Closed) => {
+                self.open = None;
+                (Ok(Reply::SessionClosed), Vec::new())
+            }
+            Err(failure) => {
+                let errno = failure.errno();
+                self.fail(failure);
+                (Err(errno), Vec::new())
+            }
+        };
+        self.post(ended);
+        rings.complete(generation, chain, request, reply);
+        if closed {
+            let _ended_thread = lock(&rings.shared.sessions).open.remove(&self.id);
+        }
+    }
+
+    fn report(&mut self, events: Vec<SessionEvent>) {
+        let rings = self.rings;
+        if self.generation != rings.shared.generation() {
+            return;
+        }
+        let Some((session, objects)) = self.open.as_mut() else {
+            return;
+        };
+        let memory = rings.shared.ram();
+        let read_back = || objects.reported(session.as_mut(), &memory, events);
+        let reported = match panic::catch_unwind(AssertUnwindSafe(read_back)) {
+            Ok(reported) => reported.map_err(Cause::from),
+            Err(_) => Err(Cause::Panicked),
+        };
+        match reported {
+            Ok(reported) => self.post(reported),
+            Err(cause) => {
+                self.log(cause);
+                self.lose();
+            }
+        }
+    }
+
+    fn post(&self, events: Vec<SessionEvent>) {
+        let rings = self.rings;
+        for event in events {
+            let event = guest_event(self.id, event);
+            rings
+                .shared
+                .post(Some(&event), self.generation, &rings.events);
+        }
+    }
+
+    fn fail(&mut self, failure: Failure) {
+        match failure {
+            Failure::Call(CallError::Lost) => self.lose(),
+            Failure::Call(_) => {}
+            Failure::Denied {
+                nr,
+                selector,
+                denied,
+            } => {
+                let call = denied.log_event(self.executor.0, nr, selector);
+                self.rings.shared.log.write(call);
+            }
+            Failure::Refused {
+                nr,
+                selector,
+                errno,
+            } => self.rings.shared.log.write(LogEvent::CallRefused {
+                session: self.executor.0,
+                nr,
+                selector,
+                errno: errno.get(),
+            }),
+            Failure::MapRefused { object, refusal } => {
+                let failed = RegionMapOutcome::Failed {
+                    errno: refusal.errno().get(),
+                    cause: refusal.into(),
+                };
+                self.rings.shared.log.write(LogEvent::Region {
+                    session: self.executor.0,
+                    object: object.get(),
+                    step: RegionStep::Map(failed),
+                });
+            }
+            Failure::Completion { .. } | Failure::RecordsDiverged { .. } => {
+                self.log(failure.into());
+                self.lose();
+            }
+        }
+    }
+
+    fn log(&self, cause: Cause) {
+        let session = self.executor.0;
+        let failed = LogEvent::SessionFailed { session, cause };
+        self.rings.shared.log.write(failed);
+    }
+
+    fn lose(&mut self) {
+        if !self.lost {
+            self.lost = true;
+            self.rings.lose(self.generation, self.id);
+        }
+    }
+}
+
+fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
+    session: &mut S,
+    objects: &mut Objects<R, S>,
+    memory: &GuestMemoryMmap,
+    job: Job,
+) -> Result<Ran, Failure> {
+    match job {
+        Job::Call {
+            nr,
+            args,
+            segments,
+            mut pages,
+        } => {
+            let forwarded = objects.call(session, memory, nr, &args, &segments, &mut pages)?;
+            Ok(Ran::Called(forwarded))
+        }
+        Job::Map(object) => {
+            let offset = objects.map(session, object)?;
+            Ok(Ran::Reply(Reply::Mapped { offset }))
+        }
+        Job::Watch(watch) => {
+            objects.watch(session, memory, watch)?;
+            Ok(Ran::Reply(Reply::Done))
+        }
+        Job::WatchQueue(watch) => {
+            objects.watch_queue(session, memory, watch)?;
+            Ok(Ran::Reply(Reply::Done))
+        }
+        Job::CancelWatch(watch) => {
+            objects.cancel_watch(session, watch)?;
+            Ok(Ran::Reply(Reply::Done))
+        }
+        Job::Close => Ok(Ran::Closed),
+    }
+}
+
+fn guest_event(id: SessionId, event: SessionEvent) -> Event {
+    match event {
+        SessionEvent::FenceSignalled(fence) => Event::FenceSignalled { session: id, fence },
+        SessionEvent::WatchFired { watch, result } => Event::WatchFired {
+            session: id,
+            watch,
+            result,
+        },
+        SessionEvent::Lost(reason) => Event::Lost(Loss::Session {
+            session: id,
+            reason,
+        }),
+    }
+}
+
+impl Guest for SessionGuest {
+    fn hold(&self) -> Result<(), Errno> {
+        let shared = &self.rings.shared;
+        let event = Event::Hold(self.session);
+        shared.post(Some(&event), self.generation, &self.rings.events);
+        let current = || self.generation == shared.generation();
+        let held = lock(&shared.held);
+        let waiting = |held: &mut HashSet<SessionId>| current() && !held.contains(&self.session);
+        let mut held = shared
+            .confirmed
+            .wait_while(held, waiting)
+            .unwrap_or_else(PoisonError::into_inner);
+        if !current() {
+            return Err(Errno::ECANCELED);
+        }
+        let _held_until_now = held.remove(&self.session);
+        Ok(())
+    }
+
+    fn resume(&self, times: HoldTimes) {
+        let event = Event::Resume(self.session);
+        let shared = &self.rings.shared;
+        shared.post(Some(&event), self.generation, &self.rings.events);
+        shared.log.write(LogEvent::SessionHeld {
+            session: self.executor.0,
+            confirm_micros: times.confirmed.as_micros(),
+            micros: times.total.as_micros(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

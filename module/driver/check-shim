@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -eu
+
+without_padding_and_cfi_symbols() {
+	grep -v -e '^__pfx_' -e '^__cfi_'
+}
+
+expected=$(jq -r 'keys[]' "$(dirname "$0")/shim.json" | LC_ALL=C sort)
+actual=$(${NM:-nm} --defined-only --extern-only --format=just-symbols "$1" |
+	without_padding_and_cfi_symbols | LC_ALL=C sort)
+
+if [ "$expected" != "$actual" ]; then
+	echo "check-shim: the symbols of $1 differ from shim.json" >&2
+	echo "expected: $expected" >&2
+	echo "actual: $actual" >&2
+	exit 1
+fi

@@ -1,0 +1,7 @@
+{"time":"2026-11-23T20:59:33.272470609Z","event":"relay","executor":"emulated:/nix/store/1wq0zpc938mi79xw1plys0ssxpzmcypq-ftlproxy-batch-sources/tests/snapshots/small-vram.json","vendor":32902,"device":57867,"driver":"xe"}
+{"time":"2026-11-23T20:59:33.273430006Z","event":"session_opened","session":1}
+{"time":"2026-11-23T20:59:33.273771556Z","event":"call","session":1,"nr":64,"selector":1,"errno":null,"micros":16}
+{"time":"2026-11-23T20:59:33.274806485Z","event":"call","session":1,"nr":64,"selector":1,"errno":null,"micros":3}
+{"time":"2026-11-23T20:59:33.275528076Z","event":"session_closed","session":1}
+{"time":"2026-11-23T20:59:33.85803051Z","event":"frontend_connected"}
+{"time":"2026-11-23T20:59:42.170551918Z","event":"frontend_gone"}

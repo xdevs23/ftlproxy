@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::sync::Arc;
+
+use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
+use ftlproxy_host_driver::copy::CopyFailure;
+use ftlproxy_host_driver::{HostDriver, Node};
+use ftlproxy_uapi_xe::{
+    DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_GEM_MMAP_OFFSET, DRM_IOCTL_XE_VM_BIND,
+    DRM_XE_DEVICE_QUERY_GT_LIST, DrmXeDeviceQuery, DrmXeGemMmapOffset, DrmXeVmBind,
+};
+use ftlproxy_vendors::Vendor;
+use ftlproxy_wire::Errno;
+use ftlproxy_xe::Xe;
+use zerocopy::{FromBytes, IntoBytes};
+
+use crate::node::{FailingNode, Issued};
+
+const FAILURE: Errno = Errno::EIO;
+
+fn gt_list_query() -> Issued {
+    let query = DrmXeDeviceQuery {
+        query: DRM_XE_DEVICE_QUERY_GT_LIST,
+        ..Default::default()
+    };
+    Issued {
+        cmd: DRM_IOCTL_XE_DEVICE_QUERY,
+        arg: query.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn the_host_driver_passes_the_handle_of_an_object_to_its_vendor_for_its_mmap_offset() {
+    let node = FailingNode::new(FAILURE);
+    let offset = Vendor::Xe(Xe).mmap_offset(&node, 7);
+    assert_eq!(offset, Err(FAILURE));
+    let asked = DrmXeGemMmapOffset {
+        handle: 7,
+        ..Default::default()
+    };
+    let expected = Issued {
+        cmd: DRM_IOCTL_XE_GEM_MMAP_OFFSET,
+        arg: asked.as_bytes().to_vec(),
+    };
+    assert_eq!(node.issued(), [expected]);
+}
+
+#[test]
+fn the_host_driver_passes_the_node_to_its_vendor_for_a_binder_of_memory() {
+    let node = Arc::new(FailingNode::new(FAILURE));
+    let shared: Arc<dyn Node> = node.clone();
+    let binder = Vendor::Xe(Xe).memory_binder(&shared);
+    assert_eq!(binder.err(), Some(MemoryBindError::DeviceQuery(FAILURE)));
+    assert_eq!(node.issued(), [gt_list_query()]);
+}
+
+#[test]
+fn the_host_driver_passes_an_unbind_to_its_vendor() {
+    let node = FailingNode::new(FAILURE);
+    let unbound = Vendor::Xe(Xe).unbind(&node, 5, &[0x1000..0x3000, 0x8000..0x9000]);
+    assert_eq!(unbound, Err(BindError::Refused(FAILURE)));
+    let [issued]: [Issued; 1] = node.issued().try_into().unwrap();
+    assert_eq!(issued.cmd, DRM_IOCTL_XE_VM_BIND);
+    let bind = DrmXeVmBind::read_from_bytes(&issued.arg).unwrap();
+    assert_eq!((bind.vm_id, bind.num_binds), (5, 2));
+}
+
+#[test]
+fn the_host_driver_passes_the_node_to_its_vendor_for_a_copy_engine() {
+    let node = Arc::new(FailingNode::new(FAILURE));
+    let shared: Arc<dyn Node> = node.clone();
+    let engine = Vendor::Xe(Xe).copy_engine(&shared);
+    let failed = CopyFailure {
+        step: "query",
+        errno: Some(FAILURE),
+    };
+    assert_eq!(engine.err(), Some(failed));
+    assert_eq!(node.issued(), [gt_list_query()]);
+}

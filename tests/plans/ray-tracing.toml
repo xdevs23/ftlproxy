@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "ray tracing"
+requires = ["work"]
+exists = ["/out/reference.png", "/out/ray-query.png", "/out/pipeline.png", "/out/hits.json"]
+[step.action.run]
+command = ["ftlproxy-vkray", "--pci-address", "{presented}", "--output", "/out"]
+[step.action.run.json]
+"/device/pci_address" = "{presented}"
+"/device/driver/id" = "INTEL_OPEN_SOURCE_MESA"
+[step.action.run.identity]
+"/device/vendor_id" = "vendor"
+"/device/device_id" = "device"
+[[step.relay_log]]
+event = "call"
+nr = 0x49

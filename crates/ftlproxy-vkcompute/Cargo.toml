@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-vkcompute"
+description = "Runs a compute shader on a Vulkan device, checks what it wrote, and reports as JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash.workspace = true
+serde.workspace = true
+ftlproxy-compute.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-vulkan.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[build-dependencies]
+ftlproxy-out-dir.workspace = true
+ftlproxy-spirv.workspace = true

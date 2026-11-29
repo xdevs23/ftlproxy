@@ -1,0 +1,44 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Refuses VHOST_USER_BACKEND_SHMEM_MAP and VHOST_USER_BACKEND_SHMEM_UNMAP from the backend while
+the vhost-user device is stopped, in QEMU 11.1.2.
+
+QEMU reads the messages of the backend channel in its main loop, also while the device is stopped.
+A stop of the device sets dev->vdev to NULL in vhost_dev_stop, and both handlers dereference it to
+find the VIRTIO shared memory region, so a map or unmap that the backend sent just before the stop
+and that QEMU reads after it crashes QEMU. The handlers reply with a failure instead, as
+vhost_handle_iotlb_msg does for an IOTLB message and the host notifier handler does while the
+device is stopped. The mappings of the region do not change.
+
+Not in QEMU master or stable-11.1 (checked on 2026-11-21).
+
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -1943,6 +1943,13 @@
+         goto send_reply;
+     }
+ 
++    if (!dev->vdev) {
++        error_report("Unexpected VIRTIO Shared Memory map when virtio device "
++                     "is stopped");
++        ret = -EINVAL;
++        goto send_reply;
++    }
++
+     if (QSIMPLEQ_EMPTY(&dev->vdev->shmem_list)) {
+         error_report("Device has no VIRTIO Shared Memory Regions. "
+                      "Requested ID: %d", vu_mmap->shmid);
+@@ -2048,6 +2055,13 @@
+     Error *local_err = NULL;
+     int ret = 0;
+ 
++    if (!dev->vdev) {
++        error_report("Unexpected VIRTIO Shared Memory unmap when virtio device "
++                     "is stopped");
++        ret = -EINVAL;
++        goto send_reply;
++    }
++
+     if (QSIMPLEQ_EMPTY(&dev->vdev->shmem_list)) {
+         error_report("Device has no VIRTIO Shared Memory Regions. "
+                      "Requested ID: %d", vu_mmap->shmid);
