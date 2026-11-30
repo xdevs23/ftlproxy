@@ -309,7 +309,7 @@ fn the_render_node_subcommand_prints_the_path_of_the_render_node_that_it_opened(
     };
     let mut printed = Vec::new();
 
-    print_usable_render_node(&kernel, &choice, &mut printed).unwrap();
+    print_usable_render_node(&kernel, &choice, |_| Ok(b"xe".to_vec()), &mut printed).unwrap();
 
     let expected = format!("{}\n", render_node.path().display());
     assert_eq!(printed, expected.into_bytes());

@@ -4,7 +4,9 @@
 
 use std::convert::Infallible;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -12,9 +14,12 @@ use std::process::{self, Command, ExitCode, ExitStatus};
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser};
+use ftlproxy_host_driver::device_file::drm_version;
+use ftlproxy_host_driver::pick_vendor;
 use ftlproxy_qemu::{SocketPath, SocketPathError, TransportDevice};
 use ftlproxy_render_nodes::KernelDevices;
 use ftlproxy_report::print_failure;
+use ftlproxy_vendors::Vendor;
 use launch_error::{LaunchError, SocketJournal};
 use nix::sys::signal::{SigSet, Signal};
 use relay::RelayProgram;
@@ -97,9 +102,12 @@ fn main() -> ExitCode {
         Cli::SocketConfig { socket } => {
             print_config_file(&TransportDevice { socket }, io::stdout().lock())
         }
-        Cli::RenderNode(choice) => {
-            print_usable_render_node(&KernelDevices::running(), &choice, io::stdout().lock())
-        }
+        Cli::RenderNode(choice) => print_usable_render_node(
+            &KernelDevices::running(),
+            &choice,
+            read_drm_driver_name,
+            io::stdout().lock(),
+        ),
         Cli::Relay(choice) => run_relay(&choice).map(|never| match never {}),
     };
     match printed {
@@ -158,15 +166,32 @@ fn print_config_file(device: &TransportDevice, mut out: impl Write) -> Result<()
         .map_err(LaunchError::WriteConfigFile)
 }
 
+fn read_drm_driver_name(file: &File) -> io::Result<Vec<u8>> {
+    drm_version(file.as_fd())
+        .map(|version| version.name)
+        .map_err(ftlproxy_executor::io_error)
+}
+
 fn print_usable_render_node(
     kernel: &KernelDevices,
     choice: &RenderNodeChoice,
+    driver_name: impl FnOnce(&File) -> io::Result<Vec<u8>>,
     mut out: impl Write,
 ) -> Result<(), LaunchError> {
     let render_node = choice.choose(kernel)?;
-    render_node
+    let file = render_node
         .open_as_relay()
         .map_err(LaunchError::RenderNodeUnopenable)?;
+    let driver = driver_name(&file).map_err(|error| LaunchError::RenderNodeVersionUnread {
+        path: render_node.path().to_owned(),
+        error,
+    })?;
+    let _vendor = pick_vendor(&driver, Vendor::from_drm_name).map_err(|error| {
+        LaunchError::RenderNodeDriverUnserved {
+            path: render_node.path().to_owned(),
+            error,
+        }
+    })?;
     (out.write_all(render_node.path().as_os_str().as_bytes()))
         .and_then(|()| out.write_all(b"\n"))
         .and_then(|()| out.flush())

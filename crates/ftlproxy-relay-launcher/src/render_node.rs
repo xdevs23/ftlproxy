@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -36,9 +36,9 @@ impl RenderNode {
         &self.path
     }
 
-    pub(crate) fn open_as_relay(&self) -> Result<(), RenderNodeUnopenable> {
+    pub(crate) fn open_as_relay(&self) -> Result<File, RenderNodeUnopenable> {
         let opened = OpenOptions::new().read(true).write(true).open(&self.path);
-        opened.map(drop).map_err(|error| RenderNodeUnopenable {
+        opened.map_err(|error| RenderNodeUnopenable {
             path: self.path.clone(),
             group: self.group,
             group_name: Group::from_gid(Gid::from_raw(self.group))

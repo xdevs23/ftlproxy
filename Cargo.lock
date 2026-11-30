@@ -921,10 +921,13 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ftlproxy-exec",
+ "ftlproxy-executor",
+ "ftlproxy-host-driver",
  "ftlproxy-qemu",
  "ftlproxy-render-nodes",
  "ftlproxy-report",
  "ftlproxy-residency",
+ "ftlproxy-vendors",
  "nix",
  "tempfile",
 ]

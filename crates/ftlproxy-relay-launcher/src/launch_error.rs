@@ -6,6 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
+use ftlproxy_host_driver::UnservedDriver;
 use ftlproxy_render_nodes::{RenderNodeRefused, RenderNodeUnchosen};
 use ftlproxy_report::NextStep;
 use nix::errno::Errno;
@@ -23,6 +24,14 @@ pub(crate) enum LaunchError {
     RenderNodeUnchosen(RenderNodeUnchosen),
     RenderNodeRefused(RenderNodeRefused),
     RenderNodeUnopenable(RenderNodeUnopenable),
+    RenderNodeVersionUnread {
+        path: PathBuf,
+        error: io::Error,
+    },
+    RenderNodeDriverUnserved {
+        path: PathBuf,
+        error: UnservedDriver,
+    },
     RelayUnset,
     OpenRelay {
         relay: PathBuf,
@@ -84,6 +93,12 @@ impl fmt::Display for LaunchError {
             LaunchError::RenderNodeUnopenable(_) => {
                 f.write_str("the relay cannot open its render node as this user")
             }
+            LaunchError::RenderNodeVersionUnread { path, .. } => {
+                write!(f, "cannot read the DRM driver name of {}", path.display())
+            }
+            LaunchError::RenderNodeDriverUnserved { path, .. } => {
+                write!(f, "ftlproxy does not support the GPU at {}", path.display())
+            }
             LaunchError::RelayUnset => {
                 write!(f, "{RELAY_VARIABLE} must be the path of ftlproxy-relay")
             }
@@ -141,6 +156,12 @@ impl NextStep for LaunchError {
             LaunchError::RenderNodeRefused(refused) => next_step_to_give(refused),
             LaunchError::RenderNodeUnopenable(_) => {
                 "add this user to the group that owns the render node, and log in again"
+            }
+            LaunchError::RenderNodeVersionUnread { .. } => {
+                "check that the render node belongs to a working DRM driver"
+            }
+            LaunchError::RenderNodeDriverUnserved { .. } => {
+                "run the launcher with --render-node set to a GPU whose driver ftlproxy supports"
             }
             LaunchError::RelayUnset => "run the launcher from its Nix package, which sets it",
             LaunchError::OpenRelay { .. } | LaunchError::RunRelay { .. } => {
@@ -227,6 +248,8 @@ impl Error for LaunchError {
             LaunchError::RenderNodeUnchosen(error) => Some(error),
             LaunchError::RenderNodeRefused(error) => Some(error),
             LaunchError::RenderNodeUnopenable(error) => Some(error),
+            LaunchError::RenderNodeVersionUnread { error, .. } => Some(error),
+            LaunchError::RenderNodeDriverUnserved { error, .. } => Some(error),
         }
     }
 }
