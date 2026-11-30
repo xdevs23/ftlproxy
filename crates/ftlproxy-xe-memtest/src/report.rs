@@ -32,6 +32,13 @@ pub(crate) enum StepKind {
     WaitUserFence,
     SyncobjDestroy,
     QueueDestroy,
+    Export,
+    ExportRefused,
+    Import,
+    Importer,
+    MapBuffer,
+    FileClose,
+    KernelLog,
 }
 
 const KERNEL_LOG: &str = "check the kernel log for an error of xe or of the module, and the relay \
@@ -55,6 +62,16 @@ impl NextStep for StepKind {
             StepKind::MapPrivate => {
                 "check that the module refuses a private writable mapping of an object with EINVAL"
             }
+            StepKind::ExportRefused => {
+                "check that the module refuses to export an object private to a VM with EPERM"
+            }
+            StepKind::Importer => {
+                "read the report of the importing process, which it wrote to standard error"
+            }
+            StepKind::KernelLog => {
+                "read the warnings of the kernel in the error, and the relay log for the call \
+                 that caused them"
+            }
             StepKind::Rebind => {
                 "check that --rebind names the PCI address of the transport device of the module, \
                  and that the program may write the unbind and bind files of its driver"
@@ -70,7 +87,11 @@ impl NextStep for StepKind {
             | StepKind::SyncobjCreate
             | StepKind::Exec
             | StepKind::SyncobjDestroy
-            | StepKind::QueueDestroy => KERNEL_LOG,
+            | StepKind::QueueDestroy
+            | StepKind::Export
+            | StepKind::Import
+            | StepKind::MapBuffer
+            | StepKind::FileClose => KERNEL_LOG,
             StepKind::WritePattern
             | StepKind::ReadBack
             | StepKind::WriteBatch

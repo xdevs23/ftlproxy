@@ -24,14 +24,17 @@ use handle::Handle;
 use mapping::Mapping;
 use object::{Object, pattern, write_pattern};
 use report::{Failed, Got, Report, Step, StepKind, failed};
+use share::Scenario;
 
 mod error;
 mod exec;
 mod handle;
+mod kernel_log;
 mod mapping;
 mod object;
 mod pat;
 mod report;
+mod share;
 
 const ADDRESS: u64 = 0x1a_0000;
 const SECOND_ADDRESS: u64 = 0x2a_0000;
@@ -56,6 +59,9 @@ struct Cli {
     /// mapping fails with `EINVAL`.
     #[arg(long)]
     map_private: bool,
+    /// Shares objects between DRM files as dma-bufs, in place of the objects of `--objects`.
+    #[arg(long, value_enum, conflicts_with_all = ["objects", "rebind", "map_private"])]
+    share: Option<Scenario>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -89,14 +95,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli, steps: &mut Vec<Step>) -> Result<(), Failed> {
-    let file = open(&cli.node).map_err(failed(StepKind::Open))?;
-    steps.push(Step::new(StepKind::Open, Got::Nothing));
-
-    let mut vm_create = DrmXeVmCreate::default();
-    ioctl(&file, DRM_IOCTL_XE_VM_CREATE, &mut vm_create).map_err(failed(StepKind::VmCreate))?;
-    let vm = vm_create.vm_id;
-    let vm_handle = Handle::<DrmXeVmDestroy>::new(&file, vm);
-    steps.push(Step::new(StepKind::VmCreate, Got::Vm { vm }));
+    if let Some(scenario) = cli.share {
+        return share::run(cli, scenario, steps);
+    }
+    let file = open_node(&cli.node, steps)?;
+    let vm_handle = create_vm(&file, steps)?;
+    let vm = vm_handle.id();
 
     let vram = || vram(&file).map_err(failed(StepKind::GemCreate));
     let pat_index = || pat::pat_index(&file, cli.pat_index).map_err(failed(StepKind::Bind));
@@ -118,6 +122,23 @@ fn run(cli: &Cli, steps: &mut Vec<Step>) -> Result<(), Failed> {
         Some(transport) => rebind(transport, steps),
         None => Ok(()),
     }
+}
+
+fn open_node(node: &Path, steps: &mut Vec<Step>) -> Result<File, Failed> {
+    let file = open(node).map_err(failed(StepKind::Open))?;
+    steps.push(Step::new(StepKind::Open, Got::Nothing));
+    Ok(file)
+}
+
+fn create_vm<'file>(
+    file: &'file File,
+    steps: &mut Vec<Step>,
+) -> Result<Handle<'file, DrmXeVmDestroy>, Failed> {
+    let mut vm_create = DrmXeVmCreate::default();
+    ioctl(file, DRM_IOCTL_XE_VM_CREATE, &mut vm_create).map_err(failed(StepKind::VmCreate))?;
+    let vm = vm_create.vm_id;
+    steps.push(Step::new(StepKind::VmCreate, Got::Vm { vm }));
+    Ok(Handle::new(file, vm))
 }
 
 fn bind_one(

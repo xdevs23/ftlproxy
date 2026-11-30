@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::process::ExitStatus;
 
 use ftlproxy_host_driver::UnservedDriver;
 use ftlproxy_host_driver::unknown_device::UnknownDevice;
@@ -13,26 +14,71 @@ pub(crate) enum MemtestError {
     NodeUnopened(io::Error),
     VersionUnread(Errno),
     OtherDriver(UnservedDriver),
-    Ioctl { cmd: u32, errno: Errno },
+    Ioctl {
+        cmd: u32,
+        errno: Errno,
+    },
     EnginesMalformed,
     NoRenderOrComputeEngine,
     MemRegionsMalformed,
     NoVram,
-    VramInstanceBeyondPlacements { instance: u16 },
+    VramInstanceBeyondPlacements {
+        instance: u16,
+    },
     PatIndexUnknown(UnknownDevice),
-    OffsetBeyondMmap { offset: u64 },
+    OffsetBeyondMmap {
+        offset: u64,
+    },
     Mmap(io::Error),
     Munmap(io::Error),
     PatternMissing,
     FirstPatternLost,
-    PatternLostAfterBind { object: usize },
-    StoredDwordsMissing { system: u32, vram: u32 },
+    PatternLostAfterBind {
+        object: usize,
+    },
+    StoredDwordsMissing {
+        system: u32,
+        vram: u32,
+    },
     PrivateMappingAccepted,
-    QueueBanned { queue: u32 },
+    QueueBanned {
+        queue: u32,
+    },
     PciFunctionUnread(io::Error),
     NoVirtioDevice,
-    SeveralVirtioDevices { devices: Vec<String> },
+    SeveralVirtioDevices {
+        devices: Vec<String>,
+    },
     VirtioDriverUnwritten(io::Error),
+    BufferUnread(io::Error),
+    SharedPatternMissing {
+        through: SharedMapping,
+        offset: usize,
+    },
+    PrivateExportAccepted,
+    ImporterUnstarted(io::Error),
+    ImporterFailed(ExitStatus),
+    KernelLogUnread(io::Error),
+    KernelWarned {
+        warnings: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SharedMapping {
+    Exporter,
+    Import,
+    Buffer,
+}
+
+impl fmt::Display for SharedMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SharedMapping::Exporter => "the mapping of the exporting file",
+            SharedMapping::Import => "the mapping of the imported object",
+            SharedMapping::Buffer => "the mapping of the dma-buf",
+        })
+    }
 }
 
 impl MemtestError {
@@ -42,7 +88,10 @@ impl MemtestError {
             | MemtestError::Mmap(source)
             | MemtestError::Munmap(source)
             | MemtestError::PciFunctionUnread(source)
-            | MemtestError::VirtioDriverUnwritten(source) => source.raw_os_error(),
+            | MemtestError::VirtioDriverUnwritten(source)
+            | MemtestError::BufferUnread(source)
+            | MemtestError::ImporterUnstarted(source)
+            | MemtestError::KernelLogUnread(source) => source.raw_os_error(),
             MemtestError::VersionUnread(errno) | MemtestError::Ioctl { errno, .. } => {
                 Some(errno.raw_os_error())
             }
@@ -61,7 +110,11 @@ impl MemtestError {
             | MemtestError::PrivateMappingAccepted
             | MemtestError::QueueBanned { .. }
             | MemtestError::NoVirtioDevice
-            | MemtestError::SeveralVirtioDevices { .. } => None,
+            | MemtestError::SeveralVirtioDevices { .. }
+            | MemtestError::SharedPatternMissing { .. }
+            | MemtestError::PrivateExportAccepted
+            | MemtestError::ImporterFailed(_)
+            | MemtestError::KernelWarned { .. } => None,
         }
     }
 }
@@ -131,6 +184,26 @@ impl fmt::Display for MemtestError {
             MemtestError::VirtioDriverUnwritten(_) => {
                 f.write_str("the virtio driver of the module does not take the device")
             }
+            MemtestError::BufferUnread(_) => f.write_str("the dma-buf does not read"),
+            MemtestError::SharedPatternMissing { through, offset } => write!(
+                f,
+                "{through} does not show the pattern of the shared object at {offset:#x}"
+            ),
+            MemtestError::PrivateExportAccepted => {
+                f.write_str("the export of an object private to a VM did not fail")
+            }
+            MemtestError::ImporterUnstarted(_) => {
+                f.write_str("the importing process does not start")
+            }
+            MemtestError::ImporterFailed(status) => {
+                write!(f, "the importing process ended with {status}")
+            }
+            MemtestError::KernelLogUnread(_) => f.write_str("the kernel log does not read"),
+            MemtestError::KernelWarned { warnings } => write!(
+                f,
+                "the kernel logged warnings during the run: {}",
+                warnings.join("; ")
+            ),
         }
     }
 }
@@ -142,7 +215,10 @@ impl Error for MemtestError {
             | MemtestError::Mmap(source)
             | MemtestError::Munmap(source)
             | MemtestError::PciFunctionUnread(source)
-            | MemtestError::VirtioDriverUnwritten(source) => Some(source),
+            | MemtestError::VirtioDriverUnwritten(source)
+            | MemtestError::BufferUnread(source)
+            | MemtestError::ImporterUnstarted(source)
+            | MemtestError::KernelLogUnread(source) => Some(source),
             MemtestError::PatIndexUnknown(source) => Some(source),
             MemtestError::OtherDriver(source) => Some(source),
             MemtestError::VersionUnread(_)
@@ -160,7 +236,11 @@ impl Error for MemtestError {
             | MemtestError::PrivateMappingAccepted
             | MemtestError::QueueBanned { .. }
             | MemtestError::NoVirtioDevice
-            | MemtestError::SeveralVirtioDevices { .. } => None,
+            | MemtestError::SeveralVirtioDevices { .. }
+            | MemtestError::SharedPatternMissing { .. }
+            | MemtestError::PrivateExportAccepted
+            | MemtestError::ImporterFailed(_)
+            | MemtestError::KernelWarned { .. } => None,
         }
     }
 }

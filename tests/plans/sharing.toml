@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["xe"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "device nodes"
+action.run = { command = [
+  "udevadm", "wait", "--settle", "/dev/dri/by-path/pci-{presented}-render",
+] }
+
+[[step]]
+name = "object of another process"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--share", "cross-process", "/dev/dri/by-path/pci-{presented}-render",
+]
+
+[[step]]
+name = "object of a closed file"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--share", "exporter-closed", "/dev/dri/by-path/pci-{presented}-render",
+]
+
+[[step]]
+name = "object in guest RAM of a closed file"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--share", "exporter-closed-system",
+  "/dev/dri/by-path/pci-{presented}-render",
+]
+
+[[step]]
+name = "object mapped as its exporting file closes"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--share", "exporter-closed-while-mapped",
+  "/dev/dri/by-path/pci-{presented}-render",
+]
+
+[[step]]
+name = "dma-buf mapped before a fake offset"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--share", "buffer-mapped-first", "/dev/dri/by-path/pci-{presented}-render",
+]
+
+[[step]]
+name = "object private to a VM"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--share", "vm-private", "/dev/dri/by-path/pci-{presented}-render",
+]
+
+[[step]]
+name = "object exported again by its importer"
+[step.action.run]
+command = [
+  "ftlproxy-xe-memtest", "--share", "reexported", "/dev/dri/by-path/pci-{presented}-render",
+]

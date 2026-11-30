@@ -31,46 +31,25 @@ impl<'file> Object<'file> {
         index: usize,
         steps: &mut Vec<Step>,
     ) -> Result<Object<'file>, Failed> {
-        let mut create = match vram {
-            Some(placement) => DrmXeGemCreate {
-                size: 16 * PAGE as u64,
-                placement,
-                flags: DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM,
-                cpu_caching: caching(DRM_XE_GEM_CPU_CACHING_WC),
-                ..Default::default()
-            },
-            None => DrmXeGemCreate {
-                size: 2 * PAGE as u64,
-                placement: SYSTEM_MEMORY,
-                cpu_caching: caching(DRM_XE_GEM_CPU_CACHING_WB),
-                ..Default::default()
-            },
-        };
-        ioctl(file, DRM_IOCTL_XE_GEM_CREATE, &mut create).map_err(failed(StepKind::GemCreate))?;
-        let (handle, size) = (create.handle, create.size);
-        let gem = Handle::new(file, handle);
-        steps.push(Step::new(StepKind::GemCreate, Got::Object { handle, size }));
-        let len = usize::try_from(size).expect("the object fits in the address space");
-
-        let mut mmap_offset = DrmXeGemMmapOffset {
-            handle,
-            ..Default::default()
-        };
-        ioctl(file, DRM_IOCTL_XE_GEM_MMAP_OFFSET, &mut mmap_offset)
-            .map_err(failed(StepKind::MmapOffset))?;
-        let offset = mmap_offset.offset;
-        steps.push(Step::new(StepKind::MmapOffset, Got::MmapOffset { offset }));
-
+        let (gem, size) = create_gem(file, vram, 0, steps)?;
+        let offset = mmap_offset(file, &gem, steps)?;
         if cli.map_private {
-            refuse_private(file, offset, len)?;
+            refuse_private(file, offset, length(size))?;
             steps.push(Step::new(StepKind::MapPrivate, Got::Nothing));
         }
-
-        let mapping =
-            Mapping::new(file, offset, len, libc::MAP_SHARED).map_err(failed(StepKind::Map))?;
-        steps.push(Step::new(StepKind::Map, Got::Nothing));
-
+        let mapping = map_shared(file, offset, length(size), steps)?;
         write_pattern(&mapping, index, steps)?;
+        Ok(Object { mapping, gem, size })
+    }
+
+    pub(crate) fn map(
+        file: &'file File,
+        gem: Handle<'file, DrmGemClose>,
+        size: u64,
+        steps: &mut Vec<Step>,
+    ) -> Result<Object<'file>, Failed> {
+        let offset = mmap_offset(file, &gem, steps)?;
+        let mapping = map_shared(file, offset, length(size), steps)?;
         Ok(Object { mapping, gem, size })
     }
 
@@ -79,6 +58,67 @@ impl<'file> Object<'file> {
         steps.push(Step::new(StepKind::Unmap, Got::Nothing));
         self.gem.destroy(steps)
     }
+}
+
+pub(crate) fn create_gem<'file>(
+    file: &'file File,
+    vram: Option<u32>,
+    vm: u32,
+    steps: &mut Vec<Step>,
+) -> Result<(Handle<'file, DrmGemClose>, u64), Failed> {
+    let mut create = match vram {
+        Some(placement) => DrmXeGemCreate {
+            size: 16 * PAGE as u64,
+            placement,
+            flags: DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM,
+            cpu_caching: caching(DRM_XE_GEM_CPU_CACHING_WC),
+            vm_id: vm,
+            ..Default::default()
+        },
+        None => DrmXeGemCreate {
+            size: 2 * PAGE as u64,
+            placement: SYSTEM_MEMORY,
+            cpu_caching: caching(DRM_XE_GEM_CPU_CACHING_WB),
+            vm_id: vm,
+            ..Default::default()
+        },
+    };
+    ioctl(file, DRM_IOCTL_XE_GEM_CREATE, &mut create).map_err(failed(StepKind::GemCreate))?;
+    let (handle, size) = (create.handle, create.size);
+    steps.push(Step::new(StepKind::GemCreate, Got::Object { handle, size }));
+    Ok((Handle::new(file, handle), size))
+}
+
+fn mmap_offset(
+    file: &File,
+    gem: &Handle<'_, DrmGemClose>,
+    steps: &mut Vec<Step>,
+) -> Result<u64, Failed> {
+    let mut mmap_offset = DrmXeGemMmapOffset {
+        handle: gem.id(),
+        ..Default::default()
+    };
+    ioctl(file, DRM_IOCTL_XE_GEM_MMAP_OFFSET, &mut mmap_offset)
+        .map_err(failed(StepKind::MmapOffset))?;
+    let offset = mmap_offset.offset;
+    steps.push(Step::new(StepKind::MmapOffset, Got::MmapOffset { offset }));
+    Ok(offset)
+}
+
+fn map_shared(
+    file: &File,
+    offset: u64,
+    len: usize,
+    steps: &mut Vec<Step>,
+) -> Result<Mapping, Failed> {
+    let mapping =
+        Mapping::new(file, offset, len, libc::MAP_SHARED).map_err(failed(StepKind::Map))?;
+    steps.push(Step::new(StepKind::Map, Got::Nothing));
+    Ok(mapping)
+}
+
+pub(crate) fn length(size: u64) -> usize {
+    usize::try_from(size).expect("the object fits in the address space")
 }
 
 pub(crate) fn write_pattern(
