@@ -90,21 +90,30 @@ let
           ;
       };
   projectChecks = clippyChecks // clippyAndTestChecks;
-  reboundNodeTest =
+  realNodeTests = [
+    "rebound_node"
+    "shared_node"
+  ];
+  realNodeTestsBuilt =
     (cargoCheck {
-      name = "rebound-node-test";
+      name = "real-node-tests";
       project = workspace;
       env = workspaceEnv;
       nativeBuildInputs = [ pkgs.jq ];
       script = ''
-        cargo test -p ftlproxy-exec-tests --test rebound_node --no-run --message-format=json \
-          | jq -r 'select(.target.name == "rebound_node" and .executable != null) | .executable' \
-          > executable
+        cargo test -p ftlproxy-exec-tests ${
+          lib.concatMapStringsSep " " (test: "--test ${test}") realNodeTests
+        } --no-run --message-format=json \
+          | jq -r 'select(.target.kind == ["test"] and .executable != null)
+            | "\(.target.name) \(.executable)"' \
+          > executables
       '';
     }).overrideAttrs
       {
         installPhase = ''
-          install -D "$(cat executable)" "$out/bin/rebound_node"
+          while read -r name executable; do
+            install -D "$executable" "$out/bin/$name"
+          done < executables
         '';
       };
   kernelRust = [
@@ -136,7 +145,7 @@ in
       script = ''
         cargo clippy --workspace --all-targets -- -D warnings
         cargo clippy -p ftlproxy-harness --test nixos_failures -- -D warnings
-        cargo clippy -p ftlproxy-exec-tests --test rebound_node -- -D warnings
+        cargo clippy -p ftlproxy-exec-tests --test rebound_node --test shared_node -- -D warnings
       '';
     };
 
@@ -148,8 +157,10 @@ in
       ];
       testScript = ''
         machine.wait_for_unit("multi-user.target")
-        print(machine.succeed("${reboundNodeTest}/bin/rebound_node"))
-      '';
+      ''
+      + lib.concatMapStrings (test: ''
+        print(machine.succeed("${realNodeTestsBuilt}/bin/${test}"))
+      '') realNodeTests;
     };
 
     nixos-failures =

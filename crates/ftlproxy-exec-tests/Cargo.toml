@@ -13,7 +13,7 @@ workspace = true
 
 [dev-dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs", "mm", "net"] }
 tempfile.workspace = true
 vm-memory = { workspace = true, features = ["backend-mmap"] }
 zerocopy.workspace = true
@@ -40,4 +40,8 @@ ftlproxy-xe-host.workspace = true
 
 [[test]]
 name = "rebound_node"
+test = false
+
+[[test]]
+name = "shared_node"
 test = false
