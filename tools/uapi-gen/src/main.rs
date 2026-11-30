@@ -64,7 +64,9 @@ fn generate_uapi(include: &str, out: &Path, vendors: &[Vendor]) -> Result<(), Ge
     create_directory(&scratch)?;
     create_directory(out)?;
 
-    let drm = layouts(include, "drm/drm.h", &scratch)?.allowlist_var("_IOC_.*");
+    let drm = layouts(include, "drm/drm.h", &scratch)?
+        .allowlist_var("_IOC_.*")
+        .allowlist_type("drm_mode_(create|map)_dumb");
     write_bindings(drm, "drm/drm.h", out, DRM_FILE, |_| Ok(()))?;
 
     for vendor in vendors {

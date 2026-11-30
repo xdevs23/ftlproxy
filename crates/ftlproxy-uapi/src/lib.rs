@@ -25,7 +25,8 @@ macro_rules! generated {
     };
 }
 
-/// The layouts and constants of `drm/drm.h`, and the `_IOC_*` constants of the ioctl encoding.
+/// The layouts and constants of `drm/drm.h`, the layouts of the dumb buffer ioctls of
+/// `drm/drm_mode.h`, and the `_IOC_*` constants of the ioctl encoding.
 pub mod drm {
     generated!("drm.rs");
 
