@@ -133,3 +133,60 @@ stdout = [
   '^  Not supported:\s+0/164 ',
   '^  Warnings:\s+0/164 ',
 ]
+
+# Which handle types a driver exports and imports for a format and usage differs per device, so the
+# external steps assert that no case fails and that some pass, without a count of cases that the
+# device does not support.
+[[step]]
+name = "external memory"
+requires = ["work"]
+exists = ["/out/vulkan/cts-external-memory.qpa"]
+[step.action.run]
+command = [
+  "deqp-vk",
+  "--deqp-case=dEQP-VK.api.external.memory.dma_buf.*,dEQP-VK.api.external.memory.opaque_fd.*",
+  "--deqp-log-filename=/out/vulkan/cts-external-memory.qpa",
+  "--deqp-vk-device-id=1",
+  "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-shadercache=disable",
+]
+stdout = [
+  '^  Passed:\s+[1-9][0-9]*/[0-9]+ ',
+  '^  Failed:\s+0/[0-9]+ ',
+  '^  Warnings:\s+0/[0-9]+ ',
+]
+
+[[step]]
+name = "external semaphores"
+requires = ["work"]
+exists = ["/out/vulkan/cts-external-semaphore.qpa"]
+[step.action.run]
+command = [
+  "deqp-vk",
+  "--deqp-case=dEQP-VK.api.external.semaphore.sync_fd.*,dEQP-VK.api.external.semaphore.opaque_fd.*",
+  "--deqp-log-filename=/out/vulkan/cts-external-semaphore.qpa",
+  "--deqp-vk-device-id=1",
+  "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-shadercache=disable",
+]
+stdout = [
+  '^  Passed:\s+[1-9][0-9]*/[0-9]+ ',
+  '^  Failed:\s+0/[0-9]+ ',
+  '^  Warnings:\s+0/[0-9]+ ',
+]
+
+[[step]]
+name = "external fences"
+requires = ["work"]
+exists = ["/out/vulkan/cts-external-fence.qpa"]
+[step.action.run]
+command = [
+  "deqp-vk",
+  "--deqp-case=dEQP-VK.api.external.fence.sync_fd.*,dEQP-VK.api.external.fence.opaque_fd.*",
+  "--deqp-log-filename=/out/vulkan/cts-external-fence.qpa",
+  "--deqp-vk-device-id=1",
+  "--deqp-log-images=disable", "--deqp-log-shader-sources=disable", "--deqp-shadercache=disable",
+]
+stdout = [
+  '^  Passed:\s+[1-9][0-9]*/[0-9]+ ',
+  '^  Failed:\s+0/[0-9]+ ',
+  '^  Warnings:\s+0/[0-9]+ ',
+]
