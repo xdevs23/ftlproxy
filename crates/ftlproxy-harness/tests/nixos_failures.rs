@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod guest_run;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
-use std::process::Command;
 
-use ftlproxy_plan::BootRecord;
 use serde::Deserialize;
+
+use guest_run::{Finding, GuestRun, Outcome};
 
 const PASSING: Plan = Plan {
     name: "passing",
@@ -29,34 +30,6 @@ struct Manifest {
     kernels: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
-struct Verdict {
-    outcome: Outcome,
-    findings: Vec<Finding>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Passed,
-    Failed,
-    Incomplete,
-}
-
-#[derive(Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "finding")]
-enum Finding {
-    PlanNotStarted(BootRecord),
-    StepFailed {
-        step: String,
-    },
-    FatalLine {
-        line: String,
-    },
-    #[serde(other)]
-    Other,
-}
-
 fn check(
     kernel: &str,
     closure: &str,
@@ -64,39 +37,24 @@ fn check(
     outcome: Outcome,
     expected: impl Fn(&[Finding]) -> bool,
 ) {
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("nixos-failures-{kernel}-{closure}-"))
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap()
-        .keep();
-    let plan_file = dir.join(format!("{}.toml", plan.name));
+    let plans = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let plan_file = plans.path().join(format!("{}.toml", plan.name));
     fs::write(&plan_file, plan.toml).unwrap();
-    let evidence = dir.join("evidence");
-    let status = Command::new(env!("CARGO_BIN_EXE_ftlproxy-harness"))
-        .args(["run", "--kernel", kernel, "--closure", closure, "--plan"])
-        .arg(&plan_file)
-        .args(["--residency", "direct", "--evidence"])
-        .arg(&evidence)
-        .args(["--memory", "2048", "--cpus", "4"])
-        .status()
-        .unwrap();
+    let run = GuestRun {
+        kernel,
+        closure,
+        module: None,
+        residency: "direct",
+        executor: None,
+    };
+    let (verdict, evidence) = run.run(&plan_file);
     let case = format!("{closure} on {kernel}, evidence in {}", evidence.display());
-    assert_ne!(status.code(), Some(2), "{case}: the harness could not run");
-    let verdict = read_verdict(&evidence);
     assert_eq!(verdict.outcome, outcome, "{case}: {:?}", verdict.findings);
     assert!(
         expected(&verdict.findings),
         "{case}: {:?}",
         verdict.findings
     );
-}
-
-fn read_verdict(evidence: &Path) -> Verdict {
-    let runs: Vec<_> = fs::read_dir(evidence).unwrap().collect();
-    let [Ok(run)] = runs.as_slice() else {
-        panic!("{} holds one run directory: {runs:?}", evidence.display());
-    };
-    serde_json::from_slice(&fs::read(run.path().join("verdict.json")).unwrap()).unwrap()
 }
 
 #[test]

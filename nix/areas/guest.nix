@@ -325,6 +325,11 @@ let
     }
   );
 
+  sharingManifests = manifests "-sharing" {
+    inherit (manifestGuests."") base;
+    inherit (manifestGuests."-nixos") nixos;
+  };
+
   manifestGuests = {
     "" = {
       base = testGuest guest-closure-base;
@@ -554,6 +559,7 @@ in
     inherit gpu-check;
     inherit (guestSetOutputs) host-harness host-guests-nixos;
     inherit (nixosFailureManifests) host-guests-nixos-failures;
+    inherit (sharingManifests) host-guests-sharing;
   }
   // lib.mapAttrs' (
     name: refused: lib.nameValuePair "gpu-check-refuses-${name}" (checkGpuCheckRefuses name refused)
@@ -561,3 +567,4 @@ in
 }
 // guestSetOutputs
 // nixosFailureManifests
+// sharingManifests

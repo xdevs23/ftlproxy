@@ -145,6 +145,7 @@ in
       script = ''
         cargo clippy --workspace --all-targets -- -D warnings
         cargo clippy -p ftlproxy-harness --test nixos_failures -- -D warnings
+        cargo clippy -p ftlproxy-harness --test emulated_sharing -- -D warnings
         cargo clippy -p ftlproxy-exec-tests --test rebound_node --test shared_node -- -D warnings
       '';
     };
@@ -171,6 +172,23 @@ in
           FTLPROXY_GUESTS = "${ftlproxy.host-guests-nixos-failures}";
         };
         script = "cargo test -p ftlproxy-harness --test nixos_failures";
+      }).overrideAttrs
+        { requiredSystemFeatures = [ "kvm" ]; };
+
+    emulated-sharing =
+      (cargoCheck {
+        name = "emulated-sharing";
+        project = workspace;
+        extraPaths = [
+          "tests/plans/sharing.toml"
+          "tests/snapshots/small-vram.json"
+        ];
+        env = workspaceEnv // {
+          FTLPROXY_GUESTS = "${ftlproxy.host-guests-sharing}";
+          FTLPROXY_TEST_RELAY = lib.getExe' ftlproxy.ftlproxy-test-relay "ftlproxy-test-relay";
+          FTLPROXY_PROBE = lib.getExe' ftlproxy.ftlproxy-probe "ftlproxy-probe";
+        };
+        script = "cargo test -p ftlproxy-harness --test emulated_sharing";
       }).overrideAttrs
         { requiredSystemFeatures = [ "kvm" ]; };
 

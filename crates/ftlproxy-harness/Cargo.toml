@@ -46,3 +46,9 @@ ftlproxy-exec-snapshot.workspace = true
 [[test]]
 name = "nixos_failures"
 test = false
+
+# Boots the guests of the manifest host-guests-sharing with the emulated executor, which needs KVM and
+# that manifest, so the test runs only when named, as the check emulated-sharing names it.
+[[test]]
+name = "emulated_sharing"
+test = false
