@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_executor::Executor;
-use ftlproxy_log::{Event, Log};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{ClientToken, Errno};
@@ -19,7 +18,6 @@ pub(crate) struct Clients(Mutex<HashMap<ClientToken, Arc<Client>>>);
 /// release, and which the host service releases once its control stream ends.
 pub(crate) struct Client {
     executor: Arc<dyn Executor>,
-    log: Arc<Log>,
     exports: Mutex<Exports>,
 }
 
@@ -38,14 +36,9 @@ pub(crate) struct Registered<'a> {
 impl Clients {
     /// Registers a client under a token that no one can guess, since any process that reaches the
     /// host service may present one.
-    pub(crate) fn register(
-        &self,
-        executor: Arc<dyn Executor>,
-        log: Arc<Log>,
-    ) -> Result<Registered<'_>, Errno> {
+    pub(crate) fn register(&self, executor: Arc<dyn Executor>) -> Result<Registered<'_>, Errno> {
         let client = Arc::new(Client {
             executor,
-            log,
             exports: Mutex::new(Exports::Held(HashSet::new())),
         });
         loop {
@@ -140,11 +133,6 @@ impl Client {
     }
 
     fn release_on_executor(&self, export: ExportId) {
-        if let Err(errno) = self.executor.release_export(export) {
-            self.log.write(Event::ExportReleased {
-                export: export.0,
-                errno: Some(errno.get()),
-            });
-        }
+        let _outcome_logged_by_the_executor = self.executor.release_export(export);
     }
 }

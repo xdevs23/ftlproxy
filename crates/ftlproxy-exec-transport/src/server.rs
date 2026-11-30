@@ -202,10 +202,7 @@ impl Server {
         };
         let client = match registered {
             Some(registered) => registered,
-            None => match self
-                .clients
-                .register(self.executor.clone(), self.log.clone())
-            {
+            None => match self.clients.register(self.executor.clone()) {
                 Ok(new) => registered.insert(new),
                 Err(errno) => return ControlReply::Failed(errno),
             },

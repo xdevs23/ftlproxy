@@ -10,7 +10,7 @@ use ftlproxy_backend_objects::{Bind, Objects, ObjectsConfig, ReleaseExport, Shar
 use ftlproxy_backend_region::{Region, SessionIds};
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::{Events, Executor, Session as _};
-use ftlproxy_log::{Event as LogEvent, Log};
+use ftlproxy_log::Log;
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::Residency;
 use ftlproxy_wire::{Errno, Identity, Reply, Request, RequestId, SessionId};
@@ -62,14 +62,9 @@ where
         log: Arc<Log>,
     ) -> Device<R, E> {
         let release: ReleaseExport = {
-            let (executor, log) = (executor.clone(), log.clone());
+            let executor = executor.clone();
             Arc::new(move |export| {
-                if let Err(errno) = executor.release_export(export) {
-                    log.write(LogEvent::ExportReleased {
-                        export: export.0,
-                        errno: Some(errno.get()),
-                    });
-                }
+                let _outcome_logged_by_the_executor = executor.release_export(export);
             })
         };
         Device {
