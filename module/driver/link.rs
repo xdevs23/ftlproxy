@@ -731,11 +731,8 @@ impl Link {
         if let Some((session, watch)) = cancels {
             state.watches.forget(session, watch);
         }
-        if let Some(holds) = closes.and_then(|session| state.holds.remove(&session)) {
-            if holds.ack.is_some() {
-                state.prepared = state.prepared.saturating_sub(1);
-            }
-            self.resume_all();
+        if let Some(session) = closes {
+            self.end_holds(state, session);
         }
         let reply = written.and_then(|written| {
             let written = usize::try_from(written).map_err(|_| Errno::EIO)?;
@@ -851,22 +848,37 @@ impl Link {
     }
 
     fn send_close_session(&self, state: &mut State, session: SessionId) {
-        let close = Request::<&[u8]>::CloseSession { session };
-        let prepared = Pending::new(&self.state, Slot::Abandoned)
-            .and_then(|pending| self.prepare(&close, REPLY_LEN, pending));
-        let request = match prepared {
-            Ok(request) => request,
-            Err(_) => return self.warn(format_args!("no memory to close session {}", session.0)),
+        let Err(refused) = self.queue_close_session(state, session) else {
+            return;
         };
-        if let Err((sent, unsent)) = state.submit(request) {
-            if sent != ENOSPC {
-                return;
+        if refused == ENOMEM {
+            self.warn(format_args!("no memory to close session {}", session.0));
+        }
+        self.end_holds(state, session);
+    }
+
+    fn queue_close_session(&self, state: &mut State, session: SessionId) -> Result {
+        let close = Request::<&[u8]>::CloseSession { session };
+        let pending = Pending::new(&self.state, Slot::Abandoned)?;
+        let request = self.prepare(&close, REPLY_LEN, pending)?;
+        let Err((sent, unsent)) = state.submit(request) else {
+            return Ok(());
+        };
+        if sent != ENOSPC {
+            return Err(sent);
+        }
+        let room = state.prepared.saturating_add(1);
+        state.closing.reserve(room, GFP_KERNEL)?;
+        let _room_reserved_above = state.closing.push_within_capacity(unsent);
+        Ok(())
+    }
+
+    fn end_holds(&self, state: &mut State, session: SessionId) {
+        if let Some(holds) = state.holds.remove(&session) {
+            if holds.ack.is_some() {
+                state.prepared = state.prepared.saturating_sub(1);
             }
-            let room = state.prepared.saturating_add(1);
-            if state.closing.reserve(room, GFP_KERNEL).is_err() {
-                return self.warn(format_args!("no memory to close session {}", session.0));
-            }
-            let _room_reserved_above = state.closing.push_within_capacity(unsent);
+            self.resume_all();
         }
     }
 
