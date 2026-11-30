@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::message::tests::reply_frame;
 use crate::session;
-use crate::tests::{assert_same, device, fence};
+use crate::tests::{assert_same, device, fence, object};
 use crate::{
     Called, Errno, HELLO_REPLY_LEN, Identity, REPLY_LEN, Reply, RequestId, SessionId, WireError,
     called_len,
@@ -12,7 +12,7 @@ use crate::{
 
 #[test]
 fn replies_survive_encoding() {
-    let replies: [Reply<&[u8]>; 11] = [
+    let replies: [Reply<&[u8]>; 12] = [
         Reply::Identity(Identity {
             version: 1,
             device: device(),
@@ -39,6 +39,7 @@ fn replies_survive_encoding() {
         Reply::Released,
         Reply::Done,
         Reply::Held,
+        Reply::Imported { object: object(12) },
         Reply::Failed(Errno::ECANCELED),
         Reply::TooShort { needed: 300 },
     ];
@@ -60,7 +61,7 @@ fn an_identity_without_strings_fills_the_hello_reply_length() {
 
 #[test]
 fn every_session_reply_fits_the_reply_length() {
-    let replies: [Reply<&[u8]>; 8] = [
+    let replies: [Reply<&[u8]>; 9] = [
         Reply::SessionOpened {
             session: SessionId(1),
         },
@@ -69,6 +70,7 @@ fn every_session_reply_fits_the_reply_length() {
         Reply::Released,
         Reply::Done,
         Reply::Held,
+        Reply::Imported { object: object(1) },
         Reply::Failed(Errno::EIO),
         Reply::TooShort { needed: 1 },
     ];
@@ -118,4 +120,11 @@ fn called_len_is_the_length_of_the_frame() {
         fence: Some(fence(1, 1)),
     });
     assert_eq!(reply_frame(&reply, 0).len(), called_len(40, segments.len()));
+}
+
+#[test]
+fn an_import_of_object_0_does_not_decode() {
+    let mut frame = reply_frame(&Reply::Imported { object: object(1) }, 0);
+    frame[crate::HEADER_LEN] = 0;
+    assert_eq!(Reply::decode(&mut frame), Err(WireError::Malformed));
 }

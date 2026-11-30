@@ -16,7 +16,7 @@ use ftlproxy_walk::Counterpart;
 use ftlproxy_walk::sent::{self, SentSegments};
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
-    Executed, ObjectId, Range, SessionReply, SessionRequest, VmId, Watch,
+    Executed, ExportId, ObjectId, Range, SessionReply, SessionRequest, VmId, Watch,
 };
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId, WireError};
 
@@ -72,6 +72,15 @@ impl<E: Executor, R: Registry + Copy + Send + Sync + 'static> Executor for Logge
 
     fn runs_work(&self) -> bool {
         self.inner.runs_work()
+    }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        let released = self.inner.release_export(export);
+        self.log.write(Event::ExportReleased {
+            export: export.0,
+            errno: released.err().map(Errno::get),
+        });
+        released
     }
 }
 
@@ -227,6 +236,10 @@ impl<S: Session + ?Sized, R: Registry> LoggedSession<S, R> {
             SessionRequest::Watch(_) => Requested::Watch,
             SessionRequest::WatchQueue(_) => Requested::WatchQueue,
             SessionRequest::CancelWatch { .. } => Requested::CancelWatch,
+            SessionRequest::Export(object) => Requested::Export {
+                object: object.get(),
+            },
+            SessionRequest::Import(export) => Requested::Import { export: export.0 },
         };
         let replied = match reply {
             Ok(SessionReply::Bytes(bytes) | SessionReply::Changes(bytes)) => {

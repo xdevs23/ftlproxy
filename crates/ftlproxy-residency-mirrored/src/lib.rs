@@ -4,5 +4,7 @@
 
 mod copied;
 mod mirrored;
+#[cfg(test)]
+mod tests;
 
 pub use mirrored::Mirrored;

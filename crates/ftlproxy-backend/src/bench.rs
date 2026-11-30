@@ -6,6 +6,7 @@ use ftlproxy_backend_objects::ObjectsConfig;
 use ftlproxy_executor::{Events, Executor, Session};
 use ftlproxy_log::LogFile;
 use ftlproxy_residency_mirrored::Mirrored;
+use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, Identity, PROTOCOL_VERSION, QUEUE_SIZE, Queue};
 use vhost_user_backend::{VhostUserBackend, VringT};
 use virtio_queue::mock::MockSplitQueue;
@@ -36,6 +37,10 @@ impl Executor for Idle {
 
     fn replies(&self) -> bool {
         true
+    }
+
+    fn release_export(&self, _: ExportId) -> Result<(), Errno> {
+        unreachable!("no request reaches the device")
     }
 }
 

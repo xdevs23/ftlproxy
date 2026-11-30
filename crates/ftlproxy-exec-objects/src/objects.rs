@@ -31,6 +31,7 @@ struct Object {
     handle: u32,
     size: u64,
     vm: Option<NonZeroU32>,
+    export_refused: Option<Errno>,
     mapping: Option<Arc<dyn Mapped>>,
     shadow: Shadow,
 }
@@ -56,6 +57,9 @@ impl Objects {
         }
     }
 
+    /// Adds an object that the session created, private to the VM `vm` if any, which the driver
+    /// refuses to export with `export_refused` if it refuses.
+    ///
     /// # Errors
     ///
     /// Fails with `ENOMEM` once every id is given.
@@ -64,15 +68,60 @@ impl Objects {
         handle: u32,
         size: u64,
         vm: Option<NonZeroU32>,
+        export_refused: Option<Errno>,
     ) -> Result<ObjectId, Errno> {
         let id = self.table.insert(Object {
             handle,
             size,
             vm,
+            export_refused,
             mapping: None,
             shadow: Shadow::default(),
         })?;
         Ok(ObjectId(id))
+    }
+
+    /// Adds an object that the session imported from an export, with the mapping of its bytes if
+    /// the export has one.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOMEM` once every id is given.
+    pub fn insert_imported(
+        &mut self,
+        handle: u32,
+        size: u64,
+        mapping: Option<Arc<dyn Mapped>>,
+    ) -> Result<ObjectId, Errno> {
+        let id = self.table.insert(Object {
+            handle,
+            size,
+            vm: None,
+            export_refused: None,
+            mapping,
+            shadow: Shadow::default(),
+        })?;
+        Ok(ObjectId(id))
+    }
+
+    /// Whether an object of the session has the handle `handle`.
+    #[must_use]
+    pub fn has_handle(&self, handle: u32) -> bool {
+        self.table.values().any(|object| object.handle == handle)
+    }
+
+    /// The handle of an object that the driver may export.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` for an object that the session lacks, and with the error number of the
+    /// driver for an object that it refuses to export.
+    pub fn exportable_handle(&self, id: ObjectId) -> Result<u32, Errno> {
+        let object = self.table.get(id.get())?;
+        match object.export_refused {
+            Some(refused) => Err(refused),
+            None => Ok(object.handle),
+        }
     }
 
     /// # Errors

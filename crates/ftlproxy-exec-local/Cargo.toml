@@ -20,6 +20,7 @@ ftlproxy-exec-objects.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-log.workspace = true
+ftlproxy-mutex-lock.workspace = true
 ftlproxy-thread-join.workspace = true
 ftlproxy-uapi.workspace = true
 ftlproxy-walk.workspace = true

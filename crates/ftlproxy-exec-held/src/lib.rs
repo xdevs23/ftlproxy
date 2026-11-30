@@ -12,7 +12,9 @@ use ftlproxy_executor::{
     MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_wire::session::{Executed, ObjectId, SessionReply, SessionRequest, VmId, Watch};
+use ftlproxy_wire::session::{
+    Executed, ExportId, ObjectId, SessionReply, SessionRequest, VmId, Watch,
+};
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::StreamDeserializer;
@@ -104,6 +106,10 @@ impl<E: Executor> Executor for Held<E> {
 
     fn runs_work(&self) -> bool {
         self.inner.runs_work()
+    }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        self.inner.release_export(export)
     }
 }
 

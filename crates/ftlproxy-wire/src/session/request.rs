@@ -2,9 +2,9 @@
 
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use super::{ChangeList, QueueWatch, Range, RangeList, Watch, WatchId};
+use super::{ChangeList, ExportId, ObjectId, QueueWatch, Range, RangeList, Watch, WatchId};
 use crate::frame::{encode, len32, split};
-use crate::message::Kind;
+use crate::message::{Kind, object_reply, read_object};
 use crate::{Buffer, OutOfMemory, RequestId, WireError};
 
 /// A request on a session stream.
@@ -50,6 +50,15 @@ pub enum SessionRequest<B> {
         /// The watch.
         watch: WatchId,
     },
+    /// Exports the object for the sessions of the executor. The reply is
+    /// [`SessionReply::Exported`] with the id of the export, which holds the host object until the
+    /// executor releases it, also after this session ends. A driver that cannot export the object
+    /// fails the request with its error number.
+    Export(ObjectId),
+    /// Gives the session an object of its own for the host object of an export. The reply is
+    /// [`SessionReply::Imported`] with the new object. An export that does not exist fails the
+    /// request with `ENOENT`, and one whose host object the session has already with `EEXIST`.
+    Import(ExportId),
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -63,6 +72,12 @@ struct CallBody {
 #[repr(C)]
 struct WatchIdBody {
     watch: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub(crate) struct ExportIdBody {
+    pub(crate) export: u32,
 }
 
 impl<B: AsRef<[u8]>> SessionRequest<B> {
@@ -80,6 +95,8 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
             SessionRequest::Watch(watch) => SessionRequest::Watch(*watch),
             SessionRequest::WatchQueue(watch) => SessionRequest::WatchQueue(*watch),
             SessionRequest::CancelWatch { watch } => SessionRequest::CancelWatch { watch: *watch },
+            SessionRequest::Export(object) => SessionRequest::Export(*object),
+            SessionRequest::Import(export) => SessionRequest::Import(*export),
         }
     }
 
@@ -118,6 +135,11 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
                 let body = WatchIdBody { watch: watch.0 };
                 encode(out, Kind::CancelWatch, request, &[body.as_bytes()])
             }
+            SessionRequest::Export(object) => object_reply(*object, Kind::Export, request, out),
+            SessionRequest::Import(export) => {
+                let body = ExportIdBody { export: export.0 };
+                encode(out, Kind::Import, request, &[body.as_bytes()])
+            }
         }
     }
 }
@@ -145,6 +167,10 @@ impl<'a> SessionRequest<&'a mut [u8]> {
             Kind::CancelWatch => SessionRequest::CancelWatch {
                 watch: WatchId(payload.head::<WatchIdBody>()?.watch),
             },
+            Kind::Export => SessionRequest::Export(read_object(&mut payload)?),
+            Kind::Import => {
+                SessionRequest::Import(ExportId(payload.head::<ExportIdBody>()?.export))
+            }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };
         payload.end()?;

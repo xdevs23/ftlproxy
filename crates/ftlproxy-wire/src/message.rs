@@ -13,11 +13,13 @@ mod reply;
 mod request;
 
 pub use event::{EVENT_LEN, Event, Loss};
-pub(crate) use reply::failed;
 pub use reply::{
     Called, DeviceIdentity, DrmVersion, HELLO_REPLY_LEN, Identity, REPLY_LEN, Reply, called_len,
 };
-pub use request::{CANCEL_WATCH_LEN, Call, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, Request, call_len};
+pub(crate) use reply::{failed, object_reply, read_object};
+pub use request::{
+    CANCEL_WATCH_LEN, Call, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, Request, SHARE_REQUEST_LEN, call_len,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable)]
 #[repr(u16)]
@@ -68,6 +70,15 @@ pub(crate) enum Kind {
     WatchQueue = 44,
     WatchSessionQueue = 45,
     ReleaseRegion = 46,
+    ExportShare = 47,
+    ImportShare = 48,
+    ReleaseShare = 49,
+    Imported = 50,
+    Export = 51,
+    Exported = 52,
+    Import = 53,
+    ReleaseExport = 54,
+    OpenSessionStream = 55,
 }
 
 impl Kind {
@@ -120,6 +131,12 @@ pub(crate) struct ErrnoBody {
 struct ObjectBody {
     session: u32,
     object: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub(crate) struct ObjectIdBody {
+    pub(crate) object: u32,
 }
 
 pub(crate) fn userspace_errno(value: u32) -> Result<Errno, WireError> {

@@ -381,6 +381,7 @@ dependencies = [
  "ftlproxy-core",
  "ftlproxy-executor",
  "ftlproxy-log",
+ "ftlproxy-mutex-lock",
  "ftlproxy-residency",
  "ftlproxy-uapi",
  "ftlproxy-vm",
@@ -555,6 +556,7 @@ dependencies = [
  "ftlproxy-executor",
  "ftlproxy-host-driver",
  "ftlproxy-log",
+ "ftlproxy-mutex-lock",
  "ftlproxy-thread-join",
  "ftlproxy-uapi",
  "ftlproxy-walk",
@@ -978,6 +980,7 @@ name = "ftlproxy-residency-mirrored"
 version = "0.1.0"
 dependencies = [
  "ftlproxy-executor",
+ "ftlproxy-mutex-lock",
  "ftlproxy-residency",
  "ftlproxy-wire",
  "rustix",

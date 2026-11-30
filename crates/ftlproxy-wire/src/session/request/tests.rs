@@ -24,7 +24,7 @@ fn session_requests_survive_encoding() {
             ..range
         })
         .unwrap();
-    let requests: [session::SessionRequest<&[u8]>; 7] = [
+    let requests: [session::SessionRequest<&[u8]>; 9] = [
         session::SessionRequest::Call {
             nr: 0x41,
             args: &[1, 2, 3, 4],
@@ -38,6 +38,8 @@ fn session_requests_survive_encoding() {
         session::SessionRequest::CancelWatch {
             watch: session::WatchId(5),
         },
+        session::SessionRequest::Export(object(7)),
+        session::SessionRequest::Import(session::ExportId(u32::MAX)),
     ];
     for request in requests {
         let mut frame = Vec::new();
@@ -57,6 +59,19 @@ fn a_session_request_for_object_0_does_not_decode() {
     });
     let mut frame = Vec::new();
     read.encode(RequestId(6), &mut frame).unwrap();
+    frame[HEADER_LEN] = 0;
+    assert_eq!(
+        session::SessionRequest::decode(&mut frame),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn an_export_of_object_0_does_not_decode() {
+    let mut frame = Vec::new();
+    session::SessionRequest::<&[u8]>::Export(object(1))
+        .encode(RequestId(1), &mut frame)
+        .unwrap();
     frame[HEADER_LEN] = 0;
     assert_eq!(
         session::SessionRequest::decode(&mut frame),

@@ -42,7 +42,7 @@ impl SessionRegion {
     /// # Errors
     ///
     /// Fails with the `Errno` that the guest gets.
-    pub fn map(&self, object: ObjectId, source: &Source<'_>) -> Result<u64, Errno> {
+    pub fn map(&self, object: ObjectId, source: &Source) -> Result<u64, Errno> {
         let object = self.of(object);
         self.region.map(
             self.generation,

@@ -278,3 +278,40 @@ fn a_call_that_names_nothing_gets_the_reply_of_the_snapshot() {
         "not recorded"
     );
 }
+
+#[test]
+fn an_emulated_object_moves_to_another_session_through_an_export() {
+    let emulated = Emulated::new(Xe, synthetic_snapshot_without_calls(), page());
+    let mut exporter = emulated.open_in_process(discard_events()).unwrap();
+    let mut importer = emulated.open_in_process(discard_events()).unwrap();
+    let object = create(&mut *exporter, PAGE).unwrap();
+    let mut changes = ChangeList::<Vec<u8>>::new();
+    changes
+        .push(ObjectId::new(object).unwrap(), PAGE - 2, &[1, 2])
+        .unwrap();
+    exporter.write(changes.shared()).unwrap();
+    let export = exporter.export(ObjectId::new(object).unwrap()).unwrap();
+    assert!(matches!(
+        exporter.import(export),
+        Err(CallError::Refused(Errno::EEXIST))
+    ));
+    close(&mut *exporter, object).unwrap();
+    drop(exporter);
+    let moved = importer.import(export).unwrap();
+    let end = |len| Range {
+        object: moved,
+        offset: PAGE - 2,
+        len,
+    };
+    assert_eq!(importer.read(end(2)).unwrap(), [1, 2]);
+    assert!(matches!(
+        importer.read(end(3)),
+        Err(CallError::Refused(Errno::EINVAL))
+    ));
+    assert_eq!(emulated.release_export(export), Ok(()));
+    assert!(matches!(
+        importer.import(export),
+        Err(CallError::Refused(Errno::ENOENT))
+    ));
+    assert_eq!(emulated.release_export(export), Err(Errno::ENOENT));
+}

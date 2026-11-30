@@ -2,8 +2,10 @@
 
 use std::fs::File;
 use std::io;
+use std::sync::{Arc, Mutex};
 
 use ftlproxy_executor::{CallError, Session, errno};
+use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::written::{GuestBytes, Written};
 use ftlproxy_residency::{Changed, ExecutorForm, Mappable, Resident, Source, Synced, WriteBack};
 use ftlproxy_wire::Errno;
@@ -11,20 +13,27 @@ use ftlproxy_wire::session::ObjectId;
 use rustix::fs::{MemfdFlags, memfd_create};
 use vm_memory::{FileOffset, GuestMemoryMmap, MmapRegion, VolatileMemory};
 
+/// An object on the host whose bytes the CPU of the guest reaches through a copy in a memfd, made
+/// once the guest maps the object. The residents of the object in every session that shares it
+/// share the copy, so that the guest maps the same bytes in each, also after the session that made
+/// the copy ended.
 pub(crate) struct Copied {
     size: u64,
-    copy: Option<MemfdCopy>,
+    copy: Arc<Mutex<Option<MemfdCopy>>>,
 }
 
 struct MemfdCopy {
-    file: File,
+    file: Arc<File>,
     memory: MmapRegion,
     written: Written,
 }
 
 impl Copied {
     pub(crate) fn new(size: u64) -> Copied {
-        Copied { size, copy: None }
+        Copied {
+            size,
+            copy: Arc::default(),
+        }
     }
 }
 
@@ -36,6 +45,13 @@ impl Resident for Copied {
     fn mappable(&mut self) -> Option<&mut dyn Mappable> {
         Some(self)
     }
+
+    fn share(&self) -> Result<Box<dyn Resident>, Errno> {
+        Ok(Box::new(Copied {
+            size: self.size,
+            copy: self.copy.clone(),
+        }))
+    }
 }
 
 impl Synced for Copied {
@@ -45,7 +61,7 @@ impl Synced for Copied {
         id: ObjectId,
         write: &mut WriteBack,
     ) -> Result<(), CallError> {
-        match &mut self.copy {
+        match &mut *lock(&self.copy) {
             Some(copy) => copy
                 .written
                 .write_changed(id, &mut Memfd(&copy.memory), write),
@@ -54,19 +70,19 @@ impl Synced for Copied {
     }
 
     fn written(&mut self, at: usize, bytes: &[u8]) {
-        if let Some(copy) = &mut self.copy {
+        if let Some(copy) = &mut *lock(&self.copy) {
             copy.written.written(at, bytes);
         }
     }
 
     fn compared_len(&self) -> u64 {
-        self.copy
+        lock(&self.copy)
             .as_ref()
             .map_or(0, |copy| copy.written.bytes().len() as u64)
     }
 
     fn apply(&mut self, _: &GuestMemoryMmap, changed: Changed) -> Result<(), Errno> {
-        match &mut self.copy {
+        match &mut *lock(&self.copy) {
             Some(copy) => copy.written.apply(changed, &mut Memfd(&copy.memory)),
             None => Ok(()),
         }
@@ -74,15 +90,17 @@ impl Synced for Copied {
 }
 
 impl Mappable for Copied {
-    fn source(&mut self, session: &mut dyn Session, id: ObjectId) -> Result<Source<'_>, CallError> {
+    fn source(&mut self, session: &mut dyn Session, id: ObjectId) -> Result<Source, CallError> {
         let len = self.size;
-        let copy = match self.copy.take() {
-            Some(copy) => copy,
-            None => MemfdCopy::from_object(session, id, len)?,
+        let mut copy = lock(&self.copy);
+        let file = if let Some(made) = &*copy {
+            made.file.clone()
+        } else {
+            let new = MemfdCopy::from_object(session, id, len)?;
+            copy.insert(new).file.clone()
         };
-        let copy = self.copy.insert(copy);
         Ok(Source {
-            file: &copy.file,
+            file,
             offset: 0,
             len,
         })
@@ -128,7 +146,7 @@ impl MemfdCopy {
         let bytes = memory.get_slice(0, len).map_err(|_| Errno::EFAULT)?;
         bytes.copy_from(written.bytes());
         Ok(MemfdCopy {
-            file,
+            file: Arc::new(file),
             memory,
             written,
         })

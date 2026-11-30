@@ -28,7 +28,7 @@ impl Region {
         generation: u64,
         executor: SessionId,
         object: SessionObject,
-        source: &Source<'_>,
+        source: &Source,
         queues: &dyn Queues,
     ) -> Result<u64, Errno> {
         let mapped = self.try_map(generation, executor, object, source, queues);
@@ -47,7 +47,7 @@ impl Region {
         generation: u64,
         executor: SessionId,
         object: SessionObject,
-        source: &Source<'_>,
+        source: &Source,
         queues: &dyn Queues,
     ) -> Result<u64, MapError> {
         if lock(&self.frontend).is_none() {

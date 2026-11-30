@@ -11,13 +11,14 @@ use ftlproxy_executor::{CallError, Events, Executor};
 use ftlproxy_log::{Event, Log};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_uapi::linux;
-use ftlproxy_wire::session::{FromHost, SessionRequest};
+use ftlproxy_wire::session::{FromHost, SessionOpen, SessionReply, SessionRequest};
 use ftlproxy_wire::{
-    ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Errno, Reply, Request, RequestId,
-    Status, WireError,
+    ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Errno, Reply, RequestId, Status,
+    WireError,
 };
 use vsock::{VMADDR_CID_ANY, VsockListener};
 
+use crate::clients::{Client, Clients, Registered};
 use crate::link::{Link, Stream};
 
 pub struct Listener(Listening);
@@ -100,6 +101,7 @@ pub struct Server {
     version: u32,
     log: Arc<Log>,
     sessions: Sessions,
+    clients: Clients,
 }
 
 impl Server {
@@ -109,6 +111,7 @@ impl Server {
             version,
             log,
             sessions: Sessions::default(),
+            clients: Clients::default(),
         }
     }
 
@@ -156,28 +159,33 @@ impl Server {
             self.log.write(Event::ControlStream { peer });
             return self.control(link, first);
         }
-        match Request::decode(&mut first).map_err(invalid)? {
-            (id, Request::OpenSession) => self.session(link, id, peer),
-            (id, _) => answer::<Vec<u8>>(&mut link, id, Err(Errno::EINVAL)),
+        let (id, SessionOpen { client }) = SessionOpen::decode(&mut first).map_err(invalid)?;
+        match self.clients.get(client) {
+            Some(client) => self.session(link, id, &client, peer),
+            None => answer::<Vec<u8>>(&mut link, id, Err(Errno::EACCES)),
         }
     }
 
     fn control(&self, mut link: Link, mut frame: Vec<u8>) -> io::Result<()> {
+        let mut registered: Option<Registered<'_>> = None;
         loop {
             let (id, request) = ControlRequest::decode(&mut frame).map_err(invalid)?;
             let reply = match request {
                 ControlRequest::Hello { version } if version != EXECUTOR_PROTOCOL_VERSION => {
                     ControlReply::Failed(Errno::EPROTO)
                 }
-                ControlRequest::Hello { .. } => match self.executor.identity() {
-                    Ok(device) => ControlReply::Device(device),
-                    Err(errno) => ControlReply::Failed(errno),
-                },
+                ControlRequest::Hello { .. } => self.hello(&mut registered),
                 ControlRequest::Status => ControlReply::Status(Status {
                     version: self.version,
                     sessions: self.sessions.count(),
                     health: self.executor.health(),
                 }),
+                ControlRequest::ReleaseExport(export) => {
+                    let client = registered.as_ref().map(Registered::client);
+                    let released =
+                        client.map_or(Err(Errno::ENOENT), |client| client.release(export));
+                    released.map_or_else(ControlReply::Failed, |()| ControlReply::Released)
+                }
             };
             link.send(|out| reply.encode(id, out))?;
             let Some(next) = link.receive()? else {
@@ -187,7 +195,34 @@ impl Server {
         }
     }
 
-    fn session(&self, mut link: Link, id: RequestId, peer: &str) -> io::Result<()> {
+    fn hello<'s>(&'s self, registered: &mut Option<Registered<'s>>) -> ControlReply<Vec<u8>> {
+        let device = match self.executor.identity() {
+            Ok(device) => device,
+            Err(errno) => return ControlReply::Failed(errno),
+        };
+        let client = match registered {
+            Some(registered) => registered,
+            None => match self
+                .clients
+                .register(self.executor.clone(), self.log.clone())
+            {
+                Ok(new) => registered.insert(new),
+                Err(errno) => return ControlReply::Failed(errno),
+            },
+        };
+        ControlReply::Device {
+            client: client.token(),
+            device,
+        }
+    }
+
+    fn session(
+        &self,
+        mut link: Link,
+        id: RequestId,
+        client: &Client,
+        peer: &str,
+    ) -> io::Result<()> {
         let writer = Arc::new(Mutex::new(link.try_clone()?));
         let events: Events = {
             let writer = writer.clone();
@@ -213,10 +248,16 @@ impl Server {
         answer::<Vec<u8>>(&mut lock(&writer), id, Ok(opened))?;
         while let Some(mut frame) = link.receive()? {
             let (id, request) = SessionRequest::decode(&mut frame).map_err(invalid)?;
-            let reply = match session.run(request.shared()) {
-                Ok(reply) => Ok(reply),
-                Err(CallError::Lost) => return Ok(()),
-                Err(refused) => Err(refused.errno()),
+            let reply = match request {
+                SessionRequest::Import(export) if !client.holds(export) => Err(Errno::ENOENT),
+                request => match session.run(request.shared()) {
+                    Ok(SessionReply::Exported(export)) => {
+                        client.hold(export).map(|()| SessionReply::Exported(export))
+                    }
+                    Ok(reply) => Ok(reply),
+                    Err(CallError::Lost) => return Ok(()),
+                    Err(refused) => Err(refused.errno()),
+                },
             };
             let reply = FromHost::Reply(id, reply);
             lock(&writer).send(|out| reply.encode(out))?;

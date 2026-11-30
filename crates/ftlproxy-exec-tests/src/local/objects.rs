@@ -48,7 +48,7 @@ fn the_first_transfer_cuts_its_bytes_at_the_chunks_of_the_copy_engine() {
         None,
     );
     let mut objects = Objects::new(copier);
-    let object = objects.insert(1, 8 * chunk_len, None).unwrap();
+    let object = objects.insert(1, 8 * chunk_len, None, None).unwrap();
     let mut changes = ChangeList::<Vec<u8>>::new();
     changes.push(object, 1000, &vec![7; 5 * 4096]).unwrap();
     objects

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::fs::File;
+use std::sync::Arc;
 
 use ftlproxy_executor::{CallError, Session};
 use ftlproxy_wire::Errno;
@@ -29,6 +30,15 @@ pub trait Resident: Send {
     fn mappable(&mut self) -> Option<&mut dyn Mappable> {
         None
     }
+
+    /// The resident of the same object in another session that imported it: both see the bytes
+    /// that either one or the GPU writes, and keep one record of the bytes that they last
+    /// exchanged with the executor.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOMEM` for a resident that the backend has no memory for.
+    fn share(&self) -> Result<Box<dyn Resident>, Errno>;
 }
 
 impl dyn Resident {
@@ -71,11 +81,11 @@ pub trait Mappable {
     /// # Errors
     ///
     /// Fails when the executor fails to give the bytes of the object.
-    fn source(&mut self, session: &mut dyn Session, id: ObjectId) -> Result<Source<'_>, CallError>;
+    fn source(&mut self, session: &mut dyn Session, id: ObjectId) -> Result<Source, CallError>;
 }
 
-pub struct Source<'a> {
-    pub file: &'a File,
+pub struct Source {
+    pub file: Arc<File>,
     pub offset: u64,
     pub len: u64,
 }

@@ -162,7 +162,7 @@ impl Fake {
 }
 
 impl Frontend for Fake {
-    fn map(&self, offset: u64, len: u64, source: &Source<'_>) -> io::Result<()> {
+    fn map(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
         let mut state = self.lock();
         state.refused()?;
         let file = FileOffset::new(source.file.try_clone()?, source.offset);

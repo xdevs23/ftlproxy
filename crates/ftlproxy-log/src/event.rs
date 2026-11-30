@@ -120,6 +120,10 @@ pub enum Event {
     SessionClosed {
         session: u32,
     },
+    ExportReleased {
+        export: u32,
+        errno: Option<u32>,
+    },
     #[serde(rename = "engine_cycles")]
     EngineBusy {
         session: u32,
@@ -194,6 +198,9 @@ pub enum Cause {
         nr: u32,
         created: RecordedId,
     },
+    ImportDiverged {
+        object: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +230,8 @@ pub enum Requested {
     Watch,
     WatchQueue,
     CancelWatch,
+    Export { object: u32 },
+    Import { export: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,9 +260,10 @@ impl Event {
             | Event::SessionClosed { session }
             | Event::EngineBusy { session, .. }
             | Event::SessionFailed { session, .. } => Scope::Session(*session),
-            Event::FrontendConnected | Event::FrontendGone | Event::SharedRegionAbsent { .. } => {
-                Scope::Device
-            }
+            Event::FrontendConnected
+            | Event::FrontendGone
+            | Event::SharedRegionAbsent { .. }
+            | Event::ExportReleased { .. } => Scope::Device,
             Event::Serving { .. }
             | Event::AcceptFailed { .. }
             | Event::PeerRefused { .. }

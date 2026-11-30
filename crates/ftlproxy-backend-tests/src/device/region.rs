@@ -8,24 +8,19 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use ftlproxy_host_driver::page_size;
-use ftlproxy_uapi::narrow;
-use ftlproxy_uapi_xe::{DRM_XE_GEM_CPU_CACHING_WC, DrmXeGemCreate};
 use ftlproxy_wire::SessionObject;
-use ftlproxy_wire::session::{Executed, ObjectId};
 use vhost::VhostUserMemoryRegionInfo;
 use vhost::vhost_user::VhostUserFrontend;
 use vhost::vhost_user::message::VhostUserProtocolFeatures;
-use zerocopy::{FromBytes, IntoBytes};
 
 use ftlproxy_backend::Immediate;
-use ftlproxy_wire::{Call, Called, Errno, Event, Reply, Request, SessionId};
-use ftlproxy_xe::testing::GEM_CREATE;
+use ftlproxy_wire::{Errno, Event, Reply, Request};
 
 use super::backend_channel::Shmem;
 use super::driver::Driver;
 use super::fake::{BLOCK, ECHO, gated_executor};
 use super::{call, echoed, failed, reply, serve, serve_with};
-use crate::{XE, no_extensions};
+use crate::XE;
 
 const REGION: u64 = 1 << 40;
 
@@ -49,42 +44,17 @@ impl Driver {
         (offset, file)
     }
 
-    fn map(&mut self, shmem: &Receiver<Shmem>, id: u64, object: SessionObject) -> (u64, File) {
+    pub(super) fn map(
+        &mut self,
+        shmem: &Receiver<Shmem>,
+        id: u64,
+        object: SessionObject,
+    ) -> (u64, File) {
         self.send(id, &Request::MapRegion(object));
         let (offset, file) = self.commit_map(shmem.recv().unwrap());
         let mut frame = self.used(0);
         assert!(matches!(reply(&mut frame, id), Reply::Mapped { offset: at } if at == offset));
         (offset, file)
-    }
-
-    fn create_host_object(&mut self, id: u64, session: SessionId) -> ObjectId {
-        let create = DrmXeGemCreate {
-            size: page_size().get(),
-            placement: 2,
-            cpu_caching: const { narrow(DRM_XE_GEM_CPU_CACHING_WC) },
-            ..Default::default()
-        };
-        let no_extensions = no_extensions();
-        let request = Request::Call(Call {
-            session,
-            nr: GEM_CREATE,
-            args: create.as_bytes(),
-            segments: &no_extensions,
-            pages: &[],
-        });
-        let mut frame = self.request(id, &request);
-        let Reply::Called(Executed {
-            called: Called {
-                result: Ok(_),
-                args,
-            },
-            ..
-        }) = reply(&mut frame, id)
-        else {
-            panic!("the object is created");
-        };
-        let handle = DrmXeGemCreate::read_from_bytes(args).unwrap().handle;
-        ObjectId::new(handle).unwrap()
     }
 }
 

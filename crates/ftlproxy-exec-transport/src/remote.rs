@@ -8,10 +8,12 @@ use std::thread::{self, JoinHandle};
 use ftlproxy_executor::{CallError, Events, Executor, Session};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_thread_join::join;
-use ftlproxy_wire::session::{FromHost, SessionEvent, SessionReply, SessionRequest};
+use ftlproxy_wire::session::{
+    ExportId, FromHost, SessionEvent, SessionOpen, SessionReply, SessionRequest,
+};
 use ftlproxy_wire::{
-    ControlReply, ControlRequest, DeviceIdentity, EXECUTOR_PROTOCOL_VERSION, Errno, Health, Reply,
-    Request, RequestId, SessionId, Status,
+    ClientToken, ControlReply, ControlRequest, DeviceIdentity, EXECUTOR_PROTOCOL_VERSION, Errno,
+    Health, Reply, RequestId, SessionId, Status,
 };
 
 use crate::ConnectError;
@@ -20,6 +22,7 @@ use crate::link::{Address, Link, unanswered};
 pub struct Remote {
     address: Address,
     control: Mutex<Link>,
+    client: ClientToken,
     device: DeviceIdentity<Vec<u8>>,
 }
 
@@ -29,13 +32,14 @@ impl Remote {
     /// Fails with [`ConnectError`].
     pub fn connect(address: Address) -> Result<Remote, ConnectError> {
         let control = Mutex::new(address.connect().map_err(ConnectError::Connect)?);
-        let device = say_hello(&control).map_err(|errno| match errno {
+        let (client, device) = say_hello(&control).map_err(|errno| match errno {
             Errno::EPROTO => ConnectError::OtherProtocolVersion,
             errno => ConnectError::Hello(errno),
         })?;
         Ok(Remote {
             address,
             control,
+            client,
             device,
         })
     }
@@ -71,12 +75,12 @@ fn control<T>(
     }
 }
 
-fn say_hello(link: &Mutex<Link>) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+fn say_hello(link: &Mutex<Link>) -> Result<(ClientToken, DeviceIdentity<Vec<u8>>), Errno> {
     let hello = ControlRequest::Hello {
         version: EXECUTOR_PROTOCOL_VERSION,
     };
     control(link, &hello, |reply| match reply {
-        ControlReply::Device(device) => Some(device.into_owned()),
+        ControlReply::Device { client, device } => Some((client, device.into_owned())),
         _ => None,
     })
 }
@@ -88,7 +92,10 @@ impl Executor for Remote {
 
     fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
         let mut link = self.address.connect().map_err(|_| Errno::ECANCELED)?;
-        let id = match request(&mut link, &Request::OpenSession).map_err(|_| Errno::ECANCELED)? {
+        let open = SessionOpen {
+            client: self.client,
+        };
+        let id = match request(&mut link, open).map_err(|_| Errno::ECANCELED)? {
             Reply::SessionOpened { session } => session,
             Reply::Failed(errno) => return Err(errno),
             _ => return Err(Errno::EIO),
@@ -124,10 +131,18 @@ impl Executor for Remote {
     fn runs_work(&self) -> bool {
         true
     }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        let release = ControlRequest::ReleaseExport(export);
+        control(&self.control, &release, |reply| match reply {
+            ControlReply::Released => Some(()),
+            _ => None,
+        })
+    }
 }
 
-fn request(link: &mut Link, request: &Request<&[u8]>) -> io::Result<Reply<Vec<u8>>> {
-    let (id, mut frame) = link.request(|id, frame| request.encode(id, frame))?;
+fn request(link: &mut Link, open: SessionOpen) -> io::Result<Reply<Vec<u8>>> {
+    let (id, mut frame) = link.request(|id, frame| open.encode(id, frame))?;
     match Reply::decode(&mut frame) {
         Ok((answered, reply)) if answered == id => Ok(reply.into_owned()),
         _ => Err(unanswered()),

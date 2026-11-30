@@ -15,5 +15,6 @@ workspace = true
 rustix = { workspace = true, features = ["fs", "std"] }
 vm-memory = { workspace = true, features = ["backend-mmap"] }
 ftlproxy-executor.workspace = true
+ftlproxy-mutex-lock.workspace = true
 ftlproxy-residency.workspace = true
 ftlproxy-wire = { workspace = true, features = ["alloc"] }

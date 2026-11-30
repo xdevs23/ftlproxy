@@ -28,7 +28,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                 ObjectFileError::Lost | ObjectFileError::UnknownObject(_) => CallError::Lost,
             })?;
             let source = Source {
-                file: &file.file,
+                file: file.file,
                 offset: file.offset,
                 len: file.len,
             };

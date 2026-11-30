@@ -5,9 +5,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 #[cfg(doc)]
 use super::{Event, Reply};
 use super::{Kind, ObjectBody, SessionBody, SessionObject, VersionBody};
-use crate::frame::{HEADER_LEN, encode, len32, split};
-use crate::session::{QueueWatch, Watch, WatchId};
-use crate::{Buffer, OutOfMemory, RequestId, SessionId, WireError};
+use crate::frame::{HEADER_LEN, Payload, encode, len32, split};
+use crate::session::{ObjectId, QueueWatch, Watch, WatchId};
+use crate::{Buffer, OutOfMemory, RequestId, SessionId, ShareId, WireError};
 
 /// A request of the guest protocol. Every request gets exactly one [`Reply`].
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +74,35 @@ pub enum Request<B> {
     /// bytes of its objects, and maps them again only after the [`Event::Resume`] of the session.
     /// The reply is a [`Reply::Held`].
     HoldAck(SessionId),
+    /// Shares a host object under an id that the guest chooses, which no other share of the device
+    /// has. Every session of the device may import the share until the guest releases it with a
+    /// [`Request::ReleaseShare`] to the session of the object, also after that session closed.
+    /// The reply is a [`Reply::Done`]. An id that another share has fails the request with
+    /// `EEXIST`.
+    Export {
+        /// The object.
+        object: SessionObject,
+        /// The share.
+        share: ShareId,
+    },
+    /// Gives a session an object of its own for the host object of a share. The reply is a
+    /// [`Reply::Imported`]. A share that does not exist fails the request with `ENOENT`, and one
+    /// whose host object the session has already with `EEXIST`.
+    Import {
+        /// The session that imports the share.
+        session: SessionId,
+        /// The share.
+        share: ShareId,
+    },
+    /// Ends a share after the requests to its exporting session that came before: objects
+    /// imported from it remain. The reply is a [`Reply::Done`]. A share that does not exist fails
+    /// the request with `ENOENT`.
+    ReleaseShare {
+        /// The session that exported the share.
+        exporter: SessionId,
+        /// The share.
+        share: ShareId,
+    },
 }
 
 /// The length of the frame of a [`Request::MapRegion`] or a [`Request::ReleaseAck`].
@@ -84,6 +113,12 @@ pub const CANCEL_WATCH_LEN: usize = HEADER_LEN + size_of::<SessionWatchIdBody>()
 
 /// The length of the frame of a [`Request::HoldAck`].
 pub const HOLD_ACK_LEN: usize = HEADER_LEN + size_of::<SessionBody>();
+
+/// The length of the frame of a [`Request::Export`], a [`Request::Import`] or a
+/// [`Request::ReleaseShare`].
+pub const SHARE_REQUEST_LEN: usize = HEADER_LEN + size_of::<ExportBody>();
+
+const _: () = assert!(size_of::<ExportBody>() == size_of::<SessionShareBody>());
 
 /// One forwarded ioctl.
 #[derive(Debug, PartialEq, Eq)]
@@ -123,6 +158,40 @@ struct CallBody {
 struct SessionWatchIdBody {
     session: u32,
     watch: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct ExportBody {
+    session: u32,
+    object: u32,
+    share: u64,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct SessionShareBody {
+    session: u32,
+    reserved: u32,
+    share: u64,
+}
+
+impl SessionShareBody {
+    fn new(session: SessionId, share: ShareId) -> SessionShareBody {
+        SessionShareBody {
+            session: session.0,
+            reserved: 0,
+            share: share.0,
+        }
+    }
+
+    fn read(payload: &mut Payload<'_>) -> Result<(SessionId, ShareId), WireError> {
+        let body: SessionShareBody = payload.head()?;
+        if body.reserved != 0 {
+            return Err(WireError::Malformed);
+        }
+        Ok((SessionId(body.session), ShareId(body.share)))
+    }
 }
 
 impl<B: AsRef<[u8]>> Request<B> {
@@ -174,6 +243,22 @@ impl<B: AsRef<[u8]>> Request<B> {
                 encode(out, Kind::CancelSessionWatch, request, &[body.as_bytes()])
             }
             Request::HoldAck(session) => session.encode(Kind::HoldAck, request, out),
+            Request::Export { object, share } => {
+                let body = ExportBody {
+                    session: object.session.0,
+                    object: object.object.get(),
+                    share: share.0,
+                };
+                encode(out, Kind::ExportShare, request, &[body.as_bytes()])
+            }
+            Request::Import { session, share } => {
+                let body = SessionShareBody::new(*session, *share);
+                encode(out, Kind::ImportShare, request, &[body.as_bytes()])
+            }
+            Request::ReleaseShare { exporter, share } => {
+                let body = SessionShareBody::new(*exporter, *share);
+                encode(out, Kind::ReleaseShare, request, &[body.as_bytes()])
+            }
         }
     }
 }
@@ -221,6 +306,24 @@ impl<'a> Request<&'a mut [u8]> {
                 }
             }
             Kind::HoldAck => Request::HoldAck(SessionId::read(&mut payload)?),
+            Kind::ExportShare => {
+                let body: ExportBody = payload.head()?;
+                Request::Export {
+                    object: SessionObject {
+                        session: SessionId(body.session),
+                        object: ObjectId::read(body.object)?,
+                    },
+                    share: ShareId(body.share),
+                }
+            }
+            Kind::ImportShare => {
+                let (session, share) = SessionShareBody::read(&mut payload)?;
+                Request::Import { session, share }
+            }
+            Kind::ReleaseShare => {
+                let (exporter, share) = SessionShareBody::read(&mut payload)?;
+                Request::ReleaseShare { exporter, share }
+            }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };
         payload.end()?;

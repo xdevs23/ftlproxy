@@ -15,7 +15,7 @@ pub trait Frontend: Send + Sync {
     /// # Errors
     ///
     /// Fails when the frontend returns an error for the mapping.
-    fn map(&self, offset: u64, len: u64, source: &Source<'_>) -> io::Result<()>;
+    fn map(&self, offset: u64, len: u64, source: &Source) -> io::Result<()>;
 
     /// # Errors
     ///
@@ -57,9 +57,9 @@ impl Region {
 }
 
 impl Frontend for Backend {
-    fn map(&self, offset: u64, len: u64, source: &Source<'_>) -> io::Result<()> {
+    fn map(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
         let mapping = shmem_mapping(offset, len, source.offset);
-        self.shmem_map(&mapping, source.file).map(drop)
+        self.shmem_map(&mapping, &source.file).map(drop)
     }
 
     fn unmap(&self, offset: u64, len: u64) -> io::Result<()> {

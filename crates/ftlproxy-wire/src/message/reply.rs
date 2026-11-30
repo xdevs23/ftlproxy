@@ -4,9 +4,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(doc)]
 use super::{Call, Request};
-use super::{ErrnoBody, Kind, SessionBody, longest, userspace_errno};
+use super::{ErrnoBody, Kind, ObjectIdBody, SessionBody, longest, userspace_errno};
 use crate::frame::{HEADER_LEN, Payload, encode, len32, split};
-use crate::session::{EXECUTED_HEAD_LEN, Executed};
+use crate::session::{EXECUTED_HEAD_LEN, Executed, ObjectId};
 use crate::{Buffer, Errno, OutOfMemory, PciConfigHeader, RequestId, SessionId, WireError};
 
 /// The reply to a [`Request`].
@@ -30,11 +30,16 @@ pub enum Reply<B> {
     },
     /// The reply to a [`Request::ReleaseAck`] and a [`Request::ReleaseRegion`].
     Released,
-    /// The reply to a [`Request::Watch`], a [`Request::WatchQueue`] and a
-    /// [`Request::CancelWatch`].
+    /// The reply to a [`Request::Watch`], a [`Request::WatchQueue`], a [`Request::CancelWatch`],
+    /// a [`Request::Export`] and a [`Request::ReleaseShare`].
     Done,
     /// The reply to a [`Request::HoldAck`].
     Held,
+    /// The object that a [`Request::Import`] gave its session.
+    Imported {
+        /// The object, by the id that the backend gave it in the importing session.
+        object: ObjectId,
+    },
     /// The request could not run at all.
     Failed(Errno),
     /// The reply does not fit the buffer of the request. A guest whose request has no effect on
@@ -106,12 +111,13 @@ pub const HELLO_REPLY_LEN: usize = HEADER_LEN + size_of::<IdentityBody>() + size
 /// The length of the longest reply frame to [`Request::OpenSession`],
 /// [`Request::CloseSession`], [`Request::MapRegion`], [`Request::ReleaseAck`],
 /// [`Request::ReleaseRegion`], [`Request::Watch`], [`Request::WatchQueue`],
-/// [`Request::CancelWatch`] and [`Request::HoldAck`]: the longest of the replies whose frames have
-/// a fixed length.
+/// [`Request::CancelWatch`], [`Request::HoldAck`], [`Request::Export`], [`Request::Import`] and
+/// [`Request::ReleaseShare`]: the longest of the replies whose frames have a fixed length.
 pub const REPLY_LEN: usize = longest(&[
     size_of::<SessionBody>(),
     0,
     size_of::<OffsetBody>(),
+    size_of::<ObjectIdBody>(),
     size_of::<ErrnoBody>(),
     size_of::<LenBody>(),
 ]);
@@ -137,6 +143,7 @@ mod owned {
                 Reply::Released => Reply::Released,
                 Reply::Done => Reply::Done,
                 Reply::Held => Reply::Held,
+                Reply::Imported { object } => Reply::Imported { object },
                 Reply::Failed(errno) => Reply::Failed(errno),
                 Reply::TooShort { needed } => Reply::TooShort { needed },
             }
@@ -263,6 +270,7 @@ impl<B: AsRef<[u8]>> Reply<B> {
             Reply::Released => encode(out, Kind::Released, request, &[]),
             Reply::Done => encode(out, Kind::SessionDone, request, &[]),
             Reply::Held => encode(out, Kind::Held, request, &[]),
+            Reply::Imported { object } => object_reply(*object, Kind::Imported, request, out),
             Reply::Failed(errno) => failed(*errno, request, out),
             Reply::TooShort { needed } => {
                 let body = LenBody { len: *needed };
@@ -270,6 +278,22 @@ impl<B: AsRef<[u8]>> Reply<B> {
             }
         }
     }
+}
+
+pub(crate) fn object_reply(
+    object: ObjectId,
+    kind: Kind,
+    request: RequestId,
+    out: &mut impl Buffer,
+) -> Result<(), OutOfMemory> {
+    let body = ObjectIdBody {
+        object: object.get(),
+    };
+    encode(out, kind, request, &[body.as_bytes()])
+}
+
+pub(crate) fn read_object(payload: &mut Payload<'_>) -> Result<ObjectId, WireError> {
+    ObjectId::read(payload.head::<ObjectIdBody>()?.object)
 }
 
 pub(crate) fn failed(
@@ -306,6 +330,9 @@ impl<'a> Reply<&'a mut [u8]> {
             Kind::Released => Reply::Released,
             Kind::SessionDone => Reply::Done,
             Kind::Held => Reply::Held,
+            Kind::Imported => Reply::Imported {
+                object: read_object(&mut payload)?,
+            },
             Kind::Failed => Reply::Failed(userspace_errno(payload.head::<ErrnoBody>()?.errno)?),
             Kind::TooShort => Reply::TooShort {
                 needed: payload.head::<LenBody>()?.len,

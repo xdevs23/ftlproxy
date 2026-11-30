@@ -96,9 +96,9 @@ impl Setup {
     }
 }
 
-pub(crate) fn source(file: &File, len: u64) -> Source<'_> {
+pub(crate) fn source(file: &File, len: u64) -> Source {
     Source {
-        file,
+        file: Arc::new(file.try_clone().unwrap()),
         offset: 0,
         len,
     }

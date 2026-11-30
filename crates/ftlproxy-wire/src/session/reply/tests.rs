@@ -3,13 +3,13 @@
 use alloc::vec::Vec;
 
 use crate::session;
-use crate::tests::{assert_same, fence};
+use crate::tests::{assert_same, fence, object};
 use crate::{Called, Errno, HEADER_LEN, RequestId, WireError};
 
 #[test]
 fn session_replies_and_events_survive_encoding() {
     let fence = fence(3, 9);
-    let messages: [session::FromHost<&[u8]>; 9] = [
+    let messages: [session::FromHost<&[u8]>; 11] = [
         session::FromHost::Reply(
             RequestId(7),
             Ok(session::SessionReply::Executed(session::Executed {
@@ -33,6 +33,14 @@ fn session_replies_and_events_survive_encoding() {
         session::FromHost::Reply(RequestId(7), Ok(session::SessionReply::Bytes(&[3; 5]))),
         session::FromHost::Reply(RequestId(7), Ok(session::SessionReply::Changes(&[]))),
         session::FromHost::Reply(RequestId(7), Ok(session::SessionReply::Done)),
+        session::FromHost::Reply(
+            RequestId(7),
+            Ok(session::SessionReply::Exported(session::ExportId(9))),
+        ),
+        session::FromHost::Reply(
+            RequestId(7),
+            Ok(session::SessionReply::Imported(object(u32::MAX))),
+        ),
         session::FromHost::Reply(RequestId(7), Err(Errno::ENODEV)),
         session::FromHost::Event(session::SessionEvent::FenceSignalled(fence)),
         session::FromHost::Event(session::SessionEvent::WatchFired {

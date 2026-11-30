@@ -23,7 +23,7 @@ use crate::XE;
 
 impl InProcessExecutor for FakeExecutor {
     fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
-        Ok(Box::new(FakeSession::new(&self.0, events)))
+        Ok(Box::new(self.session(events)))
     }
 }
 

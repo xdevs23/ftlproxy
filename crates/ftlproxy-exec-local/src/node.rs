@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::thread::RawPthread;
 use std::ptr::{self, NonNull};
@@ -12,12 +12,12 @@ use std::sync::Arc;
 use ftlproxy_executor::errno;
 use ftlproxy_host_driver::device_file::ioctl;
 use ftlproxy_host_driver::{
-    DeviceFile, HostVendorDriver, Mapped, Node, call, wire_errno, wire_errno_from_raw,
+    DeviceFile, HostVendorDriver, Mapped, Node, call, prime, wire_errno, wire_errno_from_raw,
 };
 use ftlproxy_uapi::drm::{
-    DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
-    DRM_IOCTL_SYNCOBJ_QUERY, DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd,
-    DrmSyncobjTimelineArray,
+    DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY,
+    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_QUERY, DrmGemClose, DrmSyncobjCreate,
+    DrmSyncobjDestroy, DrmSyncobjEventfd, DrmSyncobjTimelineArray,
 };
 use ftlproxy_wire::Errno;
 use rustix::mm::{MapFlags, ProtFlags};
@@ -43,6 +43,11 @@ unsafe impl Plain for DrmSyncobjDestroy {
 // SAFETY: a handle, a point and a file descriptor.
 unsafe impl Plain for DrmSyncobjEventfd {
     const CMD: u32 = DRM_IOCTL_SYNCOBJ_EVENTFD;
+}
+
+// SAFETY: the handle and the padding.
+unsafe impl Plain for DrmGemClose {
+    const CMD: u32 = DRM_IOCTL_GEM_CLOSE;
 }
 
 pub(crate) fn plain<T: Plain>(node: &dyn Node, arg: &mut T) -> Result<(), Errno> {
@@ -143,6 +148,14 @@ impl<V: HostVendorDriver> Node for RenderNode<V> {
 
     fn interrupt(&self, thread: RawPthread) -> Result<(), Errno> {
         self.wake.interrupt(thread)
+    }
+
+    fn handle_to_fd(&self, handle: u32) -> Result<OwnedFd, Errno> {
+        prime::handle_to_fd(self.file.as_fd(), handle)
+    }
+
+    fn fd_to_handle(&self, buffer: BorrowedFd<'_>) -> Result<u32, Errno> {
+        prime::fd_to_handle(self.file.as_fd(), buffer)
     }
 }
 

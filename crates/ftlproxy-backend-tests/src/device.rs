@@ -25,6 +25,7 @@ mod in_process;
 mod lifecycle;
 mod region;
 mod requests;
+mod shares;
 
 struct Served {
     dir: tempfile::TempDir,

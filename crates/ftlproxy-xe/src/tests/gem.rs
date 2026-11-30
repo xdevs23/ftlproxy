@@ -36,13 +36,40 @@ fn write_back_objects_in_system_memory_alone_live_in_guest_ram() {
         residence: Residence::GuestRam,
         vm: NonZeroU32::new(vm),
         unknown: Errno::ENOENT,
+        export_refused: None,
     };
     assert!(walked::<GemCreate>(gem_create(1, wb, 0)).contains(&Seen::Names(new(0))));
     let in_vm = DrmXeGemCreate {
         vm_id: 4,
         ..gem_create(1, wb, 0)
     };
-    assert!(walked::<GemCreate>(in_vm).contains(&Seen::Names(new(4))));
+    let refused = Name::NewObject {
+        size: 0x10_000,
+        residence: Residence::GuestRam,
+        vm: NonZeroU32::new(4),
+        unknown: Errno::ENOENT,
+        export_refused: Some(Errno::EPERM),
+    };
+    assert!(walked::<GemCreate>(in_vm).contains(&Seen::Names(refused)));
+}
+
+#[test]
+fn only_an_object_outside_every_vm_exports_as_a_dma_buf() {
+    let wb = const { narrow(DRM_XE_GEM_CPU_CACHING_WB) };
+    let refusal = |vm_id| {
+        let created = DrmXeGemCreate {
+            vm_id,
+            ..gem_create(1, wb, 0)
+        };
+        walked::<GemCreate>(created)
+            .iter()
+            .find_map(|seen| match seen {
+                Seen::Names(Name::NewObject { export_refused, .. }) => Some(*export_refused),
+                _ => None,
+            })
+    };
+    assert_eq!(refusal(0), Some(None));
+    assert_eq!(refusal(7), Some(Some(Errno::EPERM)));
 }
 
 #[test]

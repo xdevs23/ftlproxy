@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Range as Span;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
 use std::ptr;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ pub mod bind;
 pub mod copy;
 pub mod device_file;
 mod errno;
+pub mod prime;
 pub mod region;
 pub mod sweep;
 pub mod unknown_device;
@@ -50,6 +52,21 @@ pub trait Node: DeviceFile + Send + Sync {
     ///
     /// Fails when the thread cannot be signalled.
     fn interrupt(&self, thread: RawPthread) -> Result<(), Errno>;
+
+    /// Exports the object `handle` as a dma-buf, as [`prime::handle_to_fd`] does.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error number of the driver, such as for an object that it does not export.
+    fn handle_to_fd(&self, handle: u32) -> Result<OwnedFd, Errno>;
+
+    /// Imports the dma-buf `buffer` as the handle of an object, as [`prime::fd_to_handle`] does: a
+    /// node that has a handle for the dma-buf already gets that handle.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error number of the driver, such as for a file that is no dma-buf.
+    fn fd_to_handle(&self, buffer: BorrowedFd<'_>) -> Result<u32, Errno>;
 }
 
 pub trait Mapped: Send + Sync {

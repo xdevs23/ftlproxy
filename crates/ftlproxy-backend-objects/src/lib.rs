@@ -16,6 +16,7 @@ pub use failure::{Failure, MapRefusal};
 pub use forward::Forwarded;
 pub use guest::{Guest, HoldTimes};
 pub use session::SessionOps;
+pub use shares::{ReleaseExport, Shares};
 pub use usage::Usage;
 use watches::Watches;
 
@@ -29,6 +30,8 @@ mod guest;
 mod guest_watches;
 mod region;
 mod session;
+mod shares;
+mod sharing;
 mod sync;
 mod usage;
 mod watches;
@@ -44,6 +47,7 @@ pub struct Objects<R, S: SessionOps + ?Sized = dyn Session> {
     bind: Option<Arc<dyn Bind>>,
     region: Option<SessionRegion>,
     guest: Box<dyn Guest>,
+    shares: Arc<Shares>,
     residents: HashMap<ObjectId, Box<dyn Resident>>,
     synced: usize,
     next_object: u32,
@@ -59,6 +63,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         bind: Option<Arc<dyn Bind>>,
         region: Option<SessionRegion>,
         guest: Box<dyn Guest>,
+        shares: Arc<Shares>,
     ) -> Objects<R, S> {
         Objects {
             registry,
@@ -66,6 +71,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             bind,
             region,
             guest,
+            shares,
             residents: HashMap::new(),
             synced: 0,
             next_object: u32::MAX,

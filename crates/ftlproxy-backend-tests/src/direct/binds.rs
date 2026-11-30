@@ -112,7 +112,10 @@ fn page_runs_expand_one_bind_and_unmap_all_uses_the_binding_records() {
         setup.seen(),
         [
             RecordedRequest::Bind {
-                runs: vec![(0x9000, pages::PAGE_SIZE), (0xa000, 2 * pages::PAGE_SIZE)],
+                runs: vec![
+                    (0x9000, 0x2000, pages::PAGE_SIZE),
+                    (0xa000, 0x5000, 2 * pages::PAGE_SIZE),
+                ],
                 unmaps: vec![],
                 operations: 2,
             },
@@ -272,7 +275,7 @@ fn unmap_all_covers_an_earlier_map_of_the_same_atomic_bind() {
         setup.seen(),
         [
             RecordedRequest::Bind {
-                runs: vec![(0x9000, pages::PAGE_SIZE)],
+                runs: vec![(0x9000, 0, pages::PAGE_SIZE)],
                 unmaps: std::iter::once(0x9000..0xa000).collect(),
                 operations: 2,
             },

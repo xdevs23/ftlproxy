@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ftlproxy_executor::{CallError, Events, Executor, Session, discard_events, io_error};
 use ftlproxy_host_driver::SessionCall;
 use ftlproxy_host_driver::sweep::{Recorded, Replied};
-use ftlproxy_wire::session::{Executed, SessionReply, SessionRequest};
+use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
 use ftlproxy_wire::{
     Called, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId,
 };
@@ -253,6 +253,10 @@ impl Executor for Replay {
             .calls
             .iter()
             .any(|call| called(&call.reply).is_ok())
+    }
+
+    fn release_export(&self, _: ExportId) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
     }
 }
 

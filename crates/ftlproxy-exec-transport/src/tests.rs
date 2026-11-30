@@ -10,12 +10,14 @@ use std::thread;
 use ftlproxy_executor::{CallError, Events, Executor, Session, discard_events};
 use ftlproxy_log::{Event, Log, LogFile, Record};
 use ftlproxy_mutex_lock::lock;
+use ftlproxy_wire::session::SessionOpen;
 use ftlproxy_wire::session::{
-    ChangeList, Compare, Executed, ObjectId, Range, SessionEvent, SessionReply, SessionRequest,
-    Watch, WatchId,
+    ChangeList, Compare, Executed, ExportId, ObjectId, Range, SessionEvent, SessionReply,
+    SessionRequest, Watch, WatchId,
 };
 use ftlproxy_wire::{
-    Called, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId,
+    Called, ClientToken, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, Reply,
+    SessionId,
 };
 use rustix::io::Errno as OsErrno;
 use rustix::net::Shutdown;
@@ -49,6 +51,16 @@ struct StandInExecutor {
     opened: AtomicU32,
     identified: Arc<AtomicU32>,
     dropped: Arc<AtomicBool>,
+    exports: Arc<AtomicU32>,
+    released: Mutex<Vec<mpsc::Sender<ExportId>>>,
+}
+
+impl StandInExecutor {
+    fn releases(&self) -> mpsc::Receiver<ExportId> {
+        let (sender, released) = mpsc::channel();
+        lock(&self.released).push(sender);
+        released
+    }
 }
 
 impl Executor for StandInExecutor {
@@ -63,6 +75,7 @@ impl Executor for StandInExecutor {
             events,
             object: [0; OBJECT_LEN],
             dropped: self.dropped.clone(),
+            exports: self.exports.clone(),
         }))
     }
 
@@ -73,6 +86,13 @@ impl Executor for StandInExecutor {
     fn replies(&self) -> bool {
         true
     }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        for released in lock(&self.released).iter() {
+            released.send(export).unwrap();
+        }
+        Ok(())
+    }
 }
 
 struct StandInSession {
@@ -80,6 +100,7 @@ struct StandInSession {
     events: Events,
     object: [u8; OBJECT_LEN],
     dropped: Arc<AtomicBool>,
+    exports: Arc<AtomicU32>,
 }
 
 impl StandInSession {
@@ -130,6 +151,11 @@ impl Session for StandInSession {
                 });
                 Ok(SessionReply::Done)
             }
+            SessionRequest::Export(OBJECT) => {
+                let export = self.exports.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(SessionReply::Exported(ExportId(export)))
+            }
+            SessionRequest::Import(_) => Ok(SessionReply::Imported(OBJECT)),
             _ => Err(Errno::EOPNOTSUPP.into()),
         }
     }
@@ -353,4 +379,68 @@ fn a_session_that_breaks_is_lost_alone() {
             .iter()
             .any(|event| matches!(event, Event::ConnectionFailed { .. }))
     );
+}
+
+#[test]
+fn a_client_alone_imports_and_releases_the_exports_of_its_sessions() {
+    with_host_service(StandInExecutor::default(), |_, address| {
+        let exporter = Remote::connect(address.clone()).unwrap();
+        let other = Remote::connect(address).unwrap();
+        let export = exporter
+            .open(discard_events())
+            .unwrap()
+            .export(OBJECT)
+            .unwrap();
+        let mut stranger = other.open(discard_events()).unwrap();
+        assert!(matches!(
+            stranger.import(export),
+            Err(CallError::Refused(Errno::ENOENT))
+        ));
+        assert_eq!(other.release_export(export), Err(Errno::ENOENT));
+        let mut importer = exporter.open(discard_events()).unwrap();
+        assert_eq!(importer.import(export).unwrap(), OBJECT);
+        assert_eq!(exporter.release_export(export), Ok(()));
+        assert!(matches!(
+            importer.import(export),
+            Err(CallError::Refused(Errno::ENOENT))
+        ));
+        assert_eq!(exporter.release_export(export), Err(Errno::ENOENT));
+    });
+}
+
+#[test]
+fn the_exports_of_a_client_are_released_once_its_control_stream_ends() {
+    let executor = StandInExecutor::default();
+    let released = executor.releases();
+    let mut exports = Vec::new();
+    with_host_service(executor, |_, address| {
+        let client = Remote::connect(address).unwrap();
+        let mut session = client.open(discard_events()).unwrap();
+        exports = vec![
+            session.export(OBJECT).unwrap(),
+            session.export(OBJECT).unwrap(),
+        ];
+        assert_eq!(client.release_export(exports[0]), Ok(()));
+        assert_eq!(released.try_recv(), Ok(exports[0]));
+        drop(session);
+        drop(client);
+    });
+    let after_serving_ended: Vec<ExportId> = released.iter().collect();
+    assert_eq!(after_serving_ended, exports[1..]);
+}
+
+#[test]
+fn a_session_stream_needs_the_token_of_an_open_control_stream() {
+    with_host_service(StandInExecutor::default(), |server, address| {
+        let mut link = address.connect().unwrap();
+        let open = SessionOpen {
+            client: ClientToken(0),
+        };
+        let (id, mut frame) = link.request(|id, frame| open.encode(id, frame)).unwrap();
+        assert_eq!(
+            Reply::decode_for(&mut frame, id),
+            Ok(Reply::Failed(Errno::EACCES))
+        );
+        assert_eq!(server.open_sessions(), 0);
+    });
 }

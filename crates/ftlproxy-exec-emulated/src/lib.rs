@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::File;
 use std::num::NonZeroU64;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,15 +24,38 @@ use ftlproxy_host_driver::{DeviceFile, Mapped, Node, wire_errno};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_walk::walk_each;
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{Executed, ObjectId, SessionReply, SessionRequest, VmId, Watch};
+use ftlproxy_wire::session::{
+    Executed, ExportId, ObjectId, SessionReply, SessionRequest, VmId, Watch,
+};
 use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
 use rustix::fs::{MemfdFlags, memfd_create};
+
+use exports::{Export, Exports};
+
+mod exports;
 
 pub struct Emulated<R> {
     registry: R,
     replay: Replay,
     sessions: AtomicU32,
+    buffers: Arc<Buffers>,
+    exports: Arc<Exports>,
     page: NonZeroU64,
+}
+
+/// The buffers of the emulated device, by the number that each object of a session has as its
+/// handle: the objects of two sessions have the same handle when they share their bytes.
+#[derive(Default)]
+struct Buffers(AtomicU32);
+
+impl Buffers {
+    fn next(&self) -> Result<u32, Errno> {
+        let given = |last: u32| last.checked_add(1);
+        let last = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, given);
+        last.ok().and_then(given).ok_or(Errno::ENOMEM)
+    }
 }
 
 impl<R> Emulated<R> {
@@ -40,6 +64,8 @@ impl<R> Emulated<R> {
             registry,
             replay: Replay::new(snapshot),
             sessions: AtomicU32::new(0),
+            buffers: Arc::default(),
+            exports: Arc::default(),
             page,
         }
     }
@@ -53,7 +79,14 @@ impl<R> Emulated<R> {
             id,
             registry: self.registry,
             replay: self.replay.open(events)?,
-            state: State::default(),
+            state: State {
+                objects: Objects::default(),
+                vms: HashSet::new(),
+                last_vm: 0,
+                files: HashMap::new(),
+                buffers: self.buffers.clone(),
+            },
+            exports: self.exports.clone(),
             page: self.page,
         })
     }
@@ -81,6 +114,10 @@ impl<R: Registry + Copy + Send + Sync + 'static> Executor for Emulated<R> {
     fn replies(&self) -> bool {
         self.replay.replies()
     }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        self.exports.release(export)
+    }
 }
 
 struct EmulatedSession<R> {
@@ -88,15 +125,16 @@ struct EmulatedSession<R> {
     registry: R,
     replay: Box<dyn Session>,
     state: State,
+    exports: Arc<Exports>,
     page: NonZeroU64,
 }
 
-#[derive(Default)]
 struct State {
     objects: Objects,
     vms: HashSet<VmId>,
     last_vm: u32,
     files: HashMap<ObjectId, Arc<File>>,
+    buffers: Arc<Buffers>,
 }
 
 impl<R: Registry + Send> Session for EmulatedSession<R> {
@@ -126,6 +164,12 @@ impl<R: Registry + Send> Session for EmulatedSession<R> {
             SessionRequest::ReadChanged(ranges) => Ok(SessionReply::Changes(
                 state.objects.read_changed(&InMemory, ranges)?,
             )),
+            SessionRequest::Export(object) => {
+                Ok(SessionReply::Exported(state.export(object, &self.exports)?))
+            }
+            SessionRequest::Import(export) => {
+                Ok(SessionReply::Imported(state.import(export, &self.exports)?))
+            }
             SessionRequest::Watch(_)
             | SessionRequest::WatchQueue(_)
             | SessionRequest::CancelWatch { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
@@ -178,19 +222,10 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
             .objects
             .size(object)
             .map_err(|_| ObjectFileError::UnknownObject(object))?;
-        if let Some(file) = self.state.files.get(&object) {
-            return Ok(ObjectFile {
-                file: file.clone(),
-                offset: 0,
-                len,
-            });
-        }
-        let fd = memfd_create("ftlproxy-emulated-object", MemfdFlags::CLOEXEC)
-            .map_err(|error| ObjectFileError::Offset(wire_errno(error)))?;
-        let file = Arc::new(File::from(fd));
-        file.set_len(len)
-            .map_err(|error| ObjectFileError::Offset(errno(&error)))?;
-        let _none_for_a_new_object = self.state.files.insert(object, file.clone());
+        let file = self
+            .state
+            .file(object, len)
+            .map_err(ObjectFileError::Offset)?;
         Ok(ObjectFile {
             file,
             offset: 0,
@@ -200,6 +235,45 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
 }
 
 impl State {
+    fn file(&mut self, object: ObjectId, len: u64) -> Result<Arc<File>, Errno> {
+        if let Some(file) = self.files.get(&object) {
+            return Ok(file.clone());
+        }
+        let fd =
+            memfd_create("ftlproxy-emulated-object", MemfdFlags::CLOEXEC).map_err(wire_errno)?;
+        let file = Arc::new(File::from(fd));
+        file.set_len(len).map_err(|error| errno(&error))?;
+        let _none_for_a_new_object = self.files.insert(object, file.clone());
+        Ok(file)
+    }
+
+    fn export(&mut self, object: ObjectId, exports: &Exports) -> Result<ExportId, Errno> {
+        let buffer = self.objects.exportable_handle(object)?;
+        let (mapping, size) = self.objects.mapping(&InMemory, object)?;
+        let file = self.file(object, size)?;
+        exports.insert(Export {
+            buffer,
+            size,
+            mapping,
+            file,
+        })
+    }
+
+    fn import(&mut self, export: ExportId, exports: &Exports) -> Result<ObjectId, Errno> {
+        let Export {
+            buffer,
+            size,
+            mapping,
+            file,
+        } = exports.get(export)?;
+        if self.objects.has_handle(buffer) {
+            return Err(Errno::EEXIST);
+        }
+        let object = self.objects.insert_imported(buffer, size, Some(mapping))?;
+        let _none_for_a_new_object = self.files.insert(object, file);
+        Ok(object)
+    }
+
     fn call(
         &mut self,
         registry: &impl Registry,
@@ -359,8 +433,16 @@ impl Visitor for Emulate<'_, '_> {
             } if !commit => {
                 let _known = self.vm(vm.get(), unknown)?;
             }
-            Name::NewObject { size, vm, .. } if commit => {
-                *field = self.state.objects.insert(0, size, vm)?.get();
+            Name::NewObject {
+                size,
+                vm,
+                export_refused,
+                ..
+            } if commit => {
+                let buffer = self.state.buffers.next()?;
+                *field = (self.state.objects)
+                    .insert(buffer, size, vm, export_refused)?
+                    .get();
             }
             Name::Object => self.check_object(*field)?,
             Name::ClosedObject => {
@@ -430,6 +512,14 @@ impl Node for InMemory {
 
     fn interrupt(&self, _: RawPthread) -> Result<(), Errno> {
         Ok(())
+    }
+
+    fn handle_to_fd(&self, _: u32) -> Result<OwnedFd, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn fd_to_handle(&self, _: BorrowedFd<'_>) -> Result<u32, Errno> {
+        Err(Errno::EOPNOTSUPP)
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use ftlproxy_executor::{CallError, Events, Executor, Session};
 use ftlproxy_uapi_xe::DrmXeGemCreate;
 use ftlproxy_wire::session::{
-    Executed, Fence, QueueId, SessionEvent, SessionReply, SessionRequest,
+    Executed, ExportId, Fence, ObjectId, QueueId, SessionEvent, SessionReply, SessionRequest,
 };
 use zerocopy::FromBytes;
 
@@ -23,30 +23,119 @@ pub(super) const PANIC: u32 = 4;
 pub(super) const SIGNAL: u32 = 5;
 pub(super) const LOSE_LATER: u32 = 6;
 
-pub(super) struct FakeExecutor(pub(super) Arc<Gate>);
+pub(super) struct FakeExecutor {
+    gate: Arc<Gate>,
+    exports: Arc<Exports>,
+}
 
-pub(super) struct Gate {
+struct Gate {
     entered: Mutex<Sender<()>>,
     release: Mutex<Receiver<()>>,
+}
+
+/// The exports of the executor, which an export passes through the gate to make.
+struct Exports {
+    made: Mutex<u32>,
+    ledger: Mutex<Sender<Ledgered>>,
+}
+
+/// What happened to the exports and sessions of the executor, in the order in which it happened.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Ledgered {
+    Exported(ObjectId, ExportId),
+    Imported(ExportId, ObjectId),
+    Released(ExportId),
+    SessionEnded,
 }
 
 pub(super) struct GateControl {
     pub(super) entered: Receiver<()>,
     pub(super) release: Sender<()>,
+    pub(super) ledger: Receiver<Ledgered>,
+}
+
+impl GateControl {
+    /// Lets one call or export through the gate once it waits there.
+    pub(super) fn open_once(&self) {
+        self.entered.recv().unwrap();
+        self.release.send(()).unwrap();
+    }
+
+    /// What the executor ledgered since the last look, without waiting.
+    pub(super) fn ledgered(&self) -> Vec<Ledgered> {
+        self.ledger.try_iter().collect()
+    }
+
+    /// What the executor ledgered up to the end of a session, waiting for that end.
+    pub(super) fn ledgered_until_a_session_ends(&self) -> Vec<Ledgered> {
+        let mut ledgered = Vec::new();
+        for entry in &self.ledger {
+            let ended = entry == Ledgered::SessionEnded;
+            ledgered.push(entry);
+            if ended {
+                break;
+            }
+        }
+        ledgered
+    }
 }
 
 pub(super) fn gated_executor() -> (FakeExecutor, GateControl) {
     let (entered, entered_receiver) = mpsc::channel();
     let (release_sender, release) = mpsc::channel();
+    let (ledger, ledger_receiver) = mpsc::channel();
     let gate = Gate {
         entered: Mutex::new(entered),
         release: Mutex::new(release),
     };
+    let exports = Exports {
+        made: Mutex::new(0),
+        ledger: Mutex::new(ledger),
+    };
     let control = GateControl {
         entered: entered_receiver,
         release: release_sender,
+        ledger: ledger_receiver,
     };
-    (FakeExecutor(Arc::new(gate)), control)
+    let executor = FakeExecutor {
+        gate: Arc::new(gate),
+        exports: Arc::new(exports),
+    };
+    (executor, control)
+}
+
+impl FakeExecutor {
+    pub(super) fn session(&self, events: Events) -> FakeSession {
+        FakeSession {
+            gate: self.gate.clone(),
+            exports: self.exports.clone(),
+            created: 0,
+            events,
+        }
+    }
+}
+
+impl Gate {
+    fn pass(&self) {
+        lock(&self.entered).send(()).unwrap();
+        lock(&self.release).recv().unwrap();
+    }
+}
+
+impl Exports {
+    fn ledger(&self, ledgered: Ledgered) {
+        let _unread_once_the_test_ended = lock(&self.ledger).send(ledgered);
+    }
+
+    fn export(&self, object: ObjectId) -> ExportId {
+        let export = {
+            let mut made = lock(&self.made);
+            *made += 1;
+            ExportId(*made)
+        };
+        self.ledger(Ledgered::Exported(object, export));
+        export
+    }
 }
 
 impl Executor for FakeExecutor {
@@ -55,7 +144,7 @@ impl Executor for FakeExecutor {
     }
 
     fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        Ok(Box::new(FakeSession::new(&self.0, events)))
+        Ok(Box::new(self.session(events)))
     }
 
     fn health(&self) -> Health {
@@ -65,21 +154,30 @@ impl Executor for FakeExecutor {
     fn replies(&self) -> bool {
         true
     }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        self.exports.ledger(Ledgered::Released(export));
+        Ok(())
+    }
 }
 
 pub(super) struct FakeSession {
     gate: Arc<Gate>,
+    exports: Arc<Exports>,
     created: u32,
     events: Events,
 }
 
 impl FakeSession {
-    pub(super) fn new(gate: &Arc<Gate>, events: Events) -> FakeSession {
-        FakeSession {
-            gate: gate.clone(),
-            created: 0,
-            events,
-        }
+    fn create(&mut self) -> u32 {
+        self.created += 1;
+        self.created
+    }
+}
+
+impl Drop for FakeSession {
+    fn drop(&mut self) {
+        self.exports.ledger(Ledgered::SessionEnded);
     }
 }
 
@@ -102,6 +200,16 @@ impl Session for FakeSession {
                 (self.events)(fired);
                 return Ok(SessionReply::Done);
             }
+            SessionRequest::Export(object) => {
+                let export = self.exports.export(object);
+                self.gate.pass();
+                return Ok(SessionReply::Exported(export));
+            }
+            SessionRequest::Import(export) => {
+                let object = ObjectId::new(self.create()).unwrap();
+                self.exports.ledger(Ledgered::Imported(export, object));
+                return Ok(SessionReply::Imported(object));
+            }
             _ => unreachable!("the backend runs no other requests here"),
         };
         let mut args = args.to_vec();
@@ -110,13 +218,9 @@ impl Session for FakeSession {
             SIGNAL => (self.events)(SessionEvent::FenceSignalled(point_2())),
             LOSE_LATER => (self.events)(SessionEvent::Lost(Errno::EIO)),
             PANIC => panic!("the executor breaks"),
-            BLOCK => {
-                lock(&self.gate.entered).send(()).unwrap();
-                lock(&self.gate.release).recv().unwrap();
-            }
+            BLOCK => self.gate.pass(),
             GEM_CREATE => {
-                self.created += 1;
-                DrmXeGemCreate::mut_from_bytes(&mut args).unwrap().handle = self.created;
+                DrmXeGemCreate::mut_from_bytes(&mut args).unwrap().handle = self.create();
             }
             _ => {}
         }

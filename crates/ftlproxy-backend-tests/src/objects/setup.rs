@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ftlproxy_backend_region::SessionIds;
+use ftlproxy_backend_region::{Region, SessionIds};
 use ftlproxy_backend_region_fake::{self as fake, Fake, FakeKernelVhost};
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_uapi::narrow;
@@ -13,13 +13,13 @@ use ftlproxy_executor::CallError;
 use ftlproxy_wire::pages::{self, PageRun};
 use ftlproxy_wire::segment;
 use ftlproxy_wire::session::{Executed, ObjectId, QueueId, SessionEvent};
-use ftlproxy_wire::{Errno, SessionId};
+use ftlproxy_wire::{Errno, SessionId, ShareId};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use ftlproxy_log::LogFile;
 use tempfile::TempDir;
 
-use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects};
+use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, Shares};
 use ftlproxy_residency::Residency;
 use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_vendors::Vendor;
@@ -30,7 +30,7 @@ use ftlproxy_xe::testing::{
 use super::recording_session::{RecordedRequest, RecordingSession};
 use super::{GEM_CLOSE, MAP, PAGE_SIZE, RAM, RAM_LEN};
 use crate::recorded_requests::RecordedRequests;
-use crate::{HOST_PAGE, XE, no_extensions};
+use crate::{HOST_PAGE, XE, no_extensions, unshared};
 
 struct Held {
     memory: GuestMemoryMmap,
@@ -66,7 +66,65 @@ pub(super) struct Setup {
     pub(super) memory: GuestMemoryMmap,
     pub(super) frontend: Arc<Fake>,
     pub(super) watched: Arc<Mutex<(u64, usize)>>,
-    _log: TempDir,
+    _log: Arc<TempDir>,
+}
+
+/// What the sessions of one device have in common: guest RAM, the region and the log.
+pub(super) struct Device {
+    memory: GuestMemoryMmap,
+    region: Arc<Region>,
+    frontend: Arc<Fake>,
+    log: Arc<TempDir>,
+}
+
+impl Device {
+    pub(super) fn new() -> Device {
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogFile::create(dir.path(), "test-objects")
+            .unwrap()
+            .log()
+            .clone();
+        let kernel_vhost = Arc::new(FakeKernelVhost::default());
+        let (region, frontend) = fake::region(16 * PAGE_SIZE, HOST_PAGE, &log, kernel_vhost);
+        Device {
+            memory: GuestMemoryMmap::from_ranges(&[(GuestAddress(RAM), RAM_LEN)]).unwrap(),
+            region,
+            frontend,
+            log: Arc::new(dir),
+        }
+    }
+
+    /// A session of the device, numbered `id`, whose objects share through `shares`.
+    pub(super) fn session(
+        &self,
+        residency: Arc<dyn Residency>,
+        id: SessionId,
+        shares: Arc<Shares>,
+    ) -> Setup {
+        let release = |object| panic!("{object:?} was released");
+        let ids = SessionIds {
+            device: id,
+            executor: id,
+        };
+        let region = self
+            .region
+            .session(0, ids, Box::new(fake::Running(release)));
+        let executor = RecordingSession::default();
+        let watched = Arc::default();
+        let guest = Held {
+            memory: self.memory.clone(),
+            watched: Arc::clone(&watched),
+            seen: executor.seen.clone(),
+        };
+        Setup {
+            objects: Objects::new(XE, residency, None, Some(region), Box::new(guest), shares),
+            executor,
+            memory: self.memory.clone(),
+            frontend: self.frontend.clone(),
+            watched,
+            _log: self.log.clone(),
+        }
+    }
 }
 
 impl Setup {
@@ -75,38 +133,7 @@ impl Setup {
     }
 
     pub(super) fn with_residency(residency: Arc<dyn Residency>) -> Setup {
-        let dir = tempfile::tempdir().unwrap();
-        let log = LogFile::create(dir.path(), "test-objects")
-            .unwrap()
-            .log()
-            .clone();
-        let kernel_vhost = Arc::new(FakeKernelVhost::default());
-        let (region, frontend) = fake::region(16 * PAGE_SIZE, HOST_PAGE, &log, kernel_vhost);
-        let release = |object| panic!("{object:?} was released");
-        let region = region.session(
-            0,
-            SessionIds {
-                device: SessionId(1),
-                executor: SessionId(1),
-            },
-            Box::new(fake::Running(release)),
-        );
-        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(RAM), RAM_LEN)]).unwrap();
-        let executor = RecordingSession::default();
-        let watched = Arc::default();
-        let guest = Held {
-            memory: memory.clone(),
-            watched: Arc::clone(&watched),
-            seen: executor.seen.clone(),
-        };
-        Setup {
-            objects: Objects::new(XE, residency, None, Some(region), Box::new(guest)),
-            executor,
-            memory,
-            frontend,
-            watched,
-            _log: dir,
-        }
+        Device::new().session(residency, SessionId(1), unshared())
     }
 
     pub(super) fn without_region(&mut self) {
@@ -115,7 +142,8 @@ impl Setup {
             watched: Arc::clone(&self.watched),
             seen: self.executor.seen.clone(),
         };
-        self.objects = Objects::new(XE, Arc::new(Mirrored), None, None, Box::new(guest));
+        let residency = Arc::new(Mirrored);
+        self.objects = Objects::new(XE, residency, None, None, Box::new(guest), unshared());
     }
 
     fn forward(
@@ -182,6 +210,16 @@ impl Setup {
     pub(super) fn map(&mut self, object: u32) -> Result<u64, Failure> {
         let object = ObjectId::new(object).unwrap();
         self.objects.map(&mut self.executor, object)
+    }
+
+    pub(super) fn export(&mut self, object: u32, share: ShareId) -> Result<(), Failure> {
+        let object = ObjectId::new(object).unwrap();
+        self.objects.export(&mut self.executor, object, share)
+    }
+
+    pub(super) fn import(&mut self, share: ShareId) -> Result<u32, Failure> {
+        let imported = self.objects.import(&mut self.executor, share)?;
+        Ok(imported.get())
     }
 
     pub(super) fn vm(&mut self) -> u32 {

@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ftlproxy_core::drm::GemCloseArgs;
+use ftlproxy_exec_local::NodeFile;
 use ftlproxy_host_driver::{DeviceFile, Mapped, Node};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_uapi::drm::{
@@ -33,11 +34,12 @@ use ftlproxy_xe::wait::condition;
 use ftlproxy_xe_host::commands::{
     MEM_COPY, MEM_COPY_PAGE, MEM_COPY_PAGE_MODE, MI_BATCH_BUFFER_END, MI_NOOP,
 };
+use rustix::fs::{MemfdFlags, fstat, memfd_create};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub(crate) const FIRST_HANDLE: u32 = 100;
 
-type Query = Box<dyn Fn(u32, &mut [u8]) -> Result<(), Errno> + Send + Sync>;
+type Query = Arc<dyn Fn(u32, &mut [u8]) -> Result<(), Errno> + Send + Sync>;
 
 pub(crate) struct FakeNode {
     query: Query,
@@ -81,6 +83,25 @@ pub(crate) struct State {
     object_vms: HashMap<u32, u32>,
     pub(crate) copies: Vec<u64>,
     pub(crate) batches: usize,
+    dma_bufs: HashMap<DmaBuf, u32>,
+    pub(crate) exported: Vec<u32>,
+}
+
+/// A dma-buf of the stand-in, by the inode of the memfd that stands in for it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DmaBuf {
+    device: u64,
+    inode: u64,
+}
+
+impl DmaBuf {
+    fn of(file: BorrowedFd<'_>) -> DmaBuf {
+        let stat = fstat(file).expect("the status of a file of the test");
+        DmaBuf {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+        }
+    }
 }
 
 struct VmRange {
@@ -115,8 +136,18 @@ impl FakeNode {
         query: impl Fn(u32, &mut [u8]) -> Result<(), Errno> + Send + Sync + 'static,
     ) -> FakeNode {
         FakeNode {
-            query: Box::new(query),
+            query: Arc::new(query),
             shared: Arc::default(),
+            file: Arc::new(tempfile::tempfile().expect("a file of the stand-in")),
+        }
+    }
+
+    /// Another file of the device of the node, as a second session opens it: the files share the
+    /// objects of the device and the numbers of their handles.
+    pub(crate) fn sibling(&self) -> FakeNode {
+        FakeNode {
+            query: self.query.clone(),
+            shared: self.shared.clone(),
             file: Arc::new(tempfile::tempfile().expect("a file of the stand-in")),
         }
     }
@@ -743,6 +774,42 @@ impl Node for FakeNode {
         let _state = self.state();
         self.shared.changed.notify_all();
         Ok(())
+    }
+
+    fn handle_to_fd(&self, handle: u32) -> Result<OwnedFd, Errno> {
+        let mut state = self.state();
+        state.check_open(handle)?;
+        let buffer = memfd_create("ftlproxy-stand-in-dma-buf", MemfdFlags::CLOEXEC)
+            .expect("a memfd that stands in for a dma-buf");
+        let _new_inode = state.dma_bufs.insert(DmaBuf::of(buffer.as_fd()), handle);
+        state.exported.push(handle);
+        Ok(buffer)
+    }
+
+    /// The handle of the object of the dma-buf, which the dma-buf holds after its last handle
+    /// closed: an import then gets a handle of its own for it.
+    fn fd_to_handle(&self, buffer: BorrowedFd<'_>) -> Result<u32, Errno> {
+        let mut state = self.state();
+        let dma_buf = DmaBuf::of(buffer);
+        let handle = *state.dma_bufs.get(&dma_buf).ok_or(Errno::EINVAL)?;
+        if state.check_open(handle).is_ok() {
+            return Ok(handle);
+        }
+        let bytes = state
+            .objects
+            .remove(&handle)
+            .expect("the object of a dma-buf");
+        let reopened = state.next();
+        let _new_handle = state.objects.insert(reopened, bytes);
+        let _reopened = state.dma_bufs.insert(dma_buf, reopened);
+        Ok(reopened)
+    }
+}
+
+pub(crate) fn node_file(node: &Arc<FakeNode>) -> NodeFile {
+    NodeFile {
+        node: node.clone(),
+        file: node.file().clone(),
     }
 }
 

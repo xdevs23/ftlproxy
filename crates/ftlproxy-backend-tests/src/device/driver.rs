@@ -10,11 +10,18 @@ use virtio_queue::desc::RawDescriptor;
 use virtio_queue::desc::split::Descriptor as SplitDescriptor;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
+use ftlproxy_host_driver::page_size;
+use ftlproxy_uapi::narrow;
+use ftlproxy_uapi_xe::{DRM_XE_GEM_CPU_CACHING_WC, DrmXeGemCreate};
 use ftlproxy_vhost_test_frontend::{self as vhost_frontend, SplitQueue};
-use ftlproxy_wire::{Reply, Request, RequestId, SessionId};
+use ftlproxy_wire::session::{Executed, ObjectId};
+use ftlproxy_wire::{Call, Called, Reply, Request, RequestId, SessionId};
+use ftlproxy_xe::testing::GEM_CREATE;
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::backend_channel::BackendRequests;
 use super::reply;
+use crate::no_extensions;
 
 const BUFFERS: u64 = 0x1_0000;
 pub(super) const REPLY_LEN: u32 = 4096;
@@ -219,5 +226,35 @@ impl Driver {
     pub(super) fn open_unused_session(&mut self, id: u64) {
         let mut frame = self.request(id, &Request::OpenSession);
         assert!(matches!(reply(&mut frame, id), Reply::SessionOpened { .. }));
+    }
+
+    pub(super) fn create_host_object(&mut self, id: u64, session: SessionId) -> ObjectId {
+        let create = DrmXeGemCreate {
+            size: page_size().get(),
+            placement: 2,
+            cpu_caching: const { narrow(DRM_XE_GEM_CPU_CACHING_WC) },
+            ..Default::default()
+        };
+        let no_extensions = no_extensions();
+        let request = Request::Call(Call {
+            session,
+            nr: GEM_CREATE,
+            args: create.as_bytes(),
+            segments: &no_extensions,
+            pages: &[],
+        });
+        let mut frame = self.request(id, &request);
+        let Reply::Called(Executed {
+            called: Called {
+                result: Ok(_),
+                args,
+            },
+            ..
+        }) = reply(&mut frame, id)
+        else {
+            panic!("the object is created");
+        };
+        let handle = DrmXeGemCreate::read_from_bytes(args).unwrap().handle;
+        ObjectId::new(handle).unwrap()
     }
 }

@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::mem;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
 use std::slice;
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,14 @@ impl Node for FailingNode {
     }
 
     fn interrupt(&self, _: RawPthread) -> Result<(), Errno> {
+        Err(self.errno)
+    }
+
+    fn handle_to_fd(&self, _: u32) -> Result<OwnedFd, Errno> {
+        Err(self.errno)
+    }
+
+    fn fd_to_handle(&self, _: BorrowedFd<'_>) -> Result<u32, Errno> {
         Err(self.errno)
     }
 }

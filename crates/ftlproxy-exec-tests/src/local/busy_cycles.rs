@@ -9,7 +9,7 @@ use ftlproxy_wire::SessionId;
 
 use super::LocalSession;
 use crate::XE;
-use crate::fake::FakeNode;
+use crate::fake::{FakeNode, node_file};
 
 #[test]
 fn a_session_records_the_busy_cycles_of_its_file_once_as_it_closes() {
@@ -20,11 +20,11 @@ fn a_session_records_the_busy_cycles_of_its_file_once_as_it_closes() {
     let session = LocalSession::new(
         SessionId(4),
         XE,
-        node.clone(),
-        node.file().clone(),
+        node_file(&node),
         discard_events(),
         Some(log.clone()),
         page_size(),
+        Arc::default(),
     );
     let events = || -> Vec<Event> {
         let records = Log::read(file.path()).unwrap();

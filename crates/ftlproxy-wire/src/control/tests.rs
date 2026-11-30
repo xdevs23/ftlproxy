@@ -2,12 +2,19 @@
 
 use alloc::vec::Vec;
 
+use crate::session::ExportId;
 use crate::tests::{assert_same, device, request_frame};
-use crate::{ControlReply, ControlRequest, Errno, Health, Request, RequestId, Status, WireError};
+use crate::{
+    ClientToken, ControlReply, ControlRequest, Errno, Health, Request, RequestId, Status, WireError,
+};
 
 #[test]
 fn control_messages_survive_encoding() {
-    for request in [ControlRequest::Hello { version: 1 }, ControlRequest::Status] {
+    for request in [
+        ControlRequest::Hello { version: 1 },
+        ControlRequest::Status,
+        ControlRequest::ReleaseExport(ExportId(6)),
+    ] {
         let mut frame = Vec::new();
         request.encode(RequestId(4), &mut frame).unwrap();
         assert_eq!(
@@ -15,8 +22,12 @@ fn control_messages_survive_encoding() {
             Ok((RequestId(4), request))
         );
     }
-    let replies: [ControlReply<&[u8]>; 3] = [
-        ControlReply::Device(device()),
+    let replies: [ControlReply<&[u8]>; 4] = [
+        ControlReply::Device {
+            client: ClientToken(u64::MAX),
+            device: device(),
+        },
+        ControlReply::Released,
         ControlReply::Status(Status {
             version: 1,
             sessions: 3,

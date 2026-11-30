@@ -7,7 +7,9 @@ use ftlproxy_executor::{
     MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{Executed, ObjectId, SessionReply, SessionRequest, VmId, Watch};
+use ftlproxy_wire::session::{
+    Executed, ExportId, ObjectId, SessionReply, SessionRequest, VmId, Watch,
+};
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
 
 pub struct Policed<E, R> {
@@ -53,6 +55,10 @@ impl<E: Executor, R: HostVendor> Executor for Policed<E, R> {
 
     fn runs_work(&self) -> bool {
         self.inner.runs_work()
+    }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        self.inner.release_export(export)
     }
 }
 

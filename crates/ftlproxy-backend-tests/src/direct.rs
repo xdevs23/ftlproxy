@@ -8,6 +8,7 @@ mod policy;
 mod recording_session;
 mod region;
 mod setup;
+mod shares;
 mod watches;
 
 const PAGE: u64 = pages::PAGE_SIZE as u64;

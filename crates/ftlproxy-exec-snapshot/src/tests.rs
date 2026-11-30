@@ -43,6 +43,10 @@ impl Executor for StandInExecutor {
     fn replies(&self) -> bool {
         true
     }
+
+    fn release_export(&self, _: ExportId) -> Result<(), Errno> {
+        Err(Errno::ENOENT)
+    }
 }
 
 struct StandInSession;

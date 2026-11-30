@@ -103,7 +103,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         })
     }
 
-    fn allocate_object(&mut self) -> Result<ObjectId, Errno> {
+    pub(super) fn allocate_object(&mut self) -> Result<ObjectId, Errno> {
         let first = self.next_object;
         loop {
             let id = ObjectId::new(self.next_object).ok_or(Errno::ENOMEM)?;

@@ -42,6 +42,10 @@ impl Resident for Host {
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::Object
     }
+
+    fn share(&self) -> Result<Box<dyn Resident>, Errno> {
+        Ok(Box::new(Host))
+    }
 }
 
 struct Guest(Runs);
@@ -49,6 +53,10 @@ struct Guest(Runs);
 impl Resident for Guest {
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::GuestPages(&self.0)
+    }
+
+    fn share(&self) -> Result<Box<dyn Resident>, Errno> {
+        Ok(Box::new(Guest(self.0.clone())))
     }
 }
 

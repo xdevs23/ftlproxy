@@ -41,11 +41,21 @@ impl Resident for InPlaceObject {
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::Object
     }
+
+    fn share(&self) -> Result<Box<dyn Resident>, Errno> {
+        Ok(Box::new(InPlaceObject))
+    }
 }
 
 impl Resident for InPlacePages {
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::GuestPages(&self.runs)
+    }
+
+    fn share(&self) -> Result<Box<dyn Resident>, Errno> {
+        Ok(Box::new(InPlacePages {
+            runs: self.runs.clone(),
+        }))
     }
 }
 

@@ -11,6 +11,7 @@ use vm_memory::{
     Permissions,
 };
 
+#[derive(Clone)]
 pub struct Runs {
     runs: Vec<PageRun>,
     offsets: Vec<u64>,

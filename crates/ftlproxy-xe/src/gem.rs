@@ -67,11 +67,15 @@ impl Walk for GemCreate {
         if caching == 0 || caching > DRM_XE_GEM_CPU_CACHING_WC {
             return v.deny(&Refusal::UnknownValue);
         }
+        let vm = NonZeroU32::new(s.vm_id);
         let new = Name::NewObject {
             size: s.size,
             residence: residence(s),
-            vm: NonZeroU32::new(s.vm_id),
+            vm,
             unknown: Errno::ENOENT,
+            // `xe_gem_prime_export` in drivers/gpu/drm/xe/xe_dma_buf.c of Linux 7.3.5 fails an
+            // object of a VM with EPERM, checked 2026-11-30.
+            export_refused: vm.map(|_| Errno::EPERM),
         };
         v.names(&mut s.handle, new)?;
         v.scalar(&mut s.cpu_caching)?;

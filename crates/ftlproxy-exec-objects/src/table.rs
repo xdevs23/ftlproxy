@@ -47,4 +47,8 @@ impl<T> Table<T> {
     pub fn remove(&mut self, id: u32) -> Option<T> {
         self.by_id.remove(&id)
     }
+
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.by_id.values()
+    }
 }

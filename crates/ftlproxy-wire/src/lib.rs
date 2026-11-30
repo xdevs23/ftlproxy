@@ -27,17 +27,19 @@ pub mod span;
 #[cfg(test)]
 mod tests;
 
-pub use control::{ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Health, Status};
+pub use control::{
+    ClientToken, ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Health, Status,
+};
 pub use frame::{HEADER_LEN, frame_len};
 pub use message::{
     CANCEL_WATCH_LEN, Call, Called, DeviceIdentity, DrmVersion, EVENT_LEN, Event, HELLO_REPLY_LEN,
-    HOLD_ACK_LEN, Identity, Loss, OBJECT_REQUEST_LEN, REPLY_LEN, Reply, Request, SessionObject,
-    call_len, called_len,
+    HOLD_ACK_LEN, Identity, Loss, OBJECT_REQUEST_LEN, REPLY_LEN, Reply, Request, SHARE_REQUEST_LEN,
+    SessionObject, call_len, called_len,
 };
 pub use pci::{PCI_CONFIG_HEADER_LEN, PciConfigHeader};
 
 /// The version of the guest protocol. Both ends of a link must use the same one.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The id of the only shared memory region of the transport device.
 pub const SHM_ID: u8 = 0;
@@ -94,6 +96,11 @@ impl Queue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub u32);
 
+/// A share of a host object between the sessions of the device, by the id that the guest chose
+/// for it. An id names one share of the device at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShareId(pub u64);
+
 /// The id that pairs a request with its reply. Events have 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(pub u64);
@@ -104,6 +111,8 @@ pub struct RequestId(pub u64);
 pub struct Errno(NonZeroU32);
 
 impl Errno {
+    /// Operation not permitted.
+    pub const EPERM: Errno = Errno::known(linux::EPERM);
     /// No such file or directory: no object or watch of that id.
     pub const ENOENT: Errno = Errno::known(linux::ENOENT);
     /// Argument list too long: more links of an extension chain than the callee accepts.
@@ -116,6 +125,10 @@ impl Errno {
     pub const ENOMEM: Errno = Errno::known(linux::ENOMEM);
     /// Device or resource busy: a watch of that id runs.
     pub const EBUSY: Errno = Errno::known(linux::EBUSY);
+    /// File exists: an id that names something already.
+    pub const EEXIST: Errno = Errno::known(linux::EEXIST);
+    /// Permission denied.
+    pub const EACCES: Errno = Errno::known(linux::EACCES);
     /// Bad address.
     pub const EFAULT: Errno = Errno::known(linux::EFAULT);
     /// No such device.

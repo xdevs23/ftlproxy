@@ -641,9 +641,17 @@ impl Visitor for Collect<'_> {
         let succeeded = self.segments.is_some();
         let state = &mut *self.state;
         match name {
-            Name::NewObject { size, vm, .. } if succeeded => {
+            Name::NewObject {
+                size,
+                vm,
+                export_refused,
+                ..
+            } if succeeded => {
                 let handle = self.returned_args.get(field).ok_or(Errno::EIO)?;
-                *field = state.objects.insert(handle, size, vm)?.get();
+                *field = state
+                    .objects
+                    .insert(handle, size, vm, export_refused)?
+                    .get();
             }
             Name::ClosedObject if succeeded => {
                 if let Some(id) = ObjectId::new(*field) {

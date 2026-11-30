@@ -35,6 +35,7 @@ impl Event {
             | Event::ObjectFile { .. }
             | Event::Region { .. }
             | Event::SessionClosed { .. }
+            | Event::ExportReleased { .. }
             | Event::EngineBusy { .. }
             | Event::CopierOff { .. }
             | Event::RequestFailed { .. }

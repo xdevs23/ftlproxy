@@ -13,7 +13,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use super::{LocalSession, list};
 use crate::XE;
-use crate::fake::FakeNode;
+use crate::fake::{FakeNode, node_file};
 
 pub(super) const ALL_CONFIG_FLAGS: u64 = 0x3f;
 
@@ -110,15 +110,14 @@ fn run_on(
     sent: &[&[u8]],
 ) -> Result<Called<Vec<u8>>, Errno> {
     let node = Arc::new(FakeNode::new(kernel));
-    let file = node.file().clone();
     let mut session = LocalSession::new(
         SessionId(1),
         XE,
-        node,
-        file,
+        node_file(&node),
         discard_events(),
         None,
         page_size(),
+        Arc::default(),
     );
     let executed = session
         .call(DEVICE_QUERY, args.as_bytes(), &list(sent))

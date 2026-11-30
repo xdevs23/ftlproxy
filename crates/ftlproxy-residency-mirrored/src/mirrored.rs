@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::sync::{Arc, Mutex};
+
 use ftlproxy_executor::CallError;
+use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::pages;
 use ftlproxy_residency::written::{GuestBytes, Written};
 use ftlproxy_residency::{
@@ -24,17 +27,20 @@ impl Residency for Mirrored {
     }
 }
 
+/// Guest pages that the executor mirrors. The residents of the object in every session that
+/// shares it share the record of the bytes that the executor and the guest last exchanged, so that
+/// a change that one session brings over is no change for the other.
 struct Mirror {
-    runs: Runs,
-    written: Written,
+    runs: Arc<Runs>,
+    written: Arc<Mutex<Written>>,
 }
 
 impl Mirror {
     fn new(memory: &GuestMemoryMmap, size: u64, runs: Vec<PageRun>) -> Result<Mirror, Errno> {
         pages::check(memory, &runs)?;
         Ok(Mirror {
-            runs: Runs::new(runs),
-            written: Written::zeroed(size)?,
+            runs: Arc::new(Runs::new(runs)),
+            written: Arc::new(Mutex::new(Written::zeroed(size)?)),
         })
     }
 }
@@ -42,6 +48,13 @@ impl Mirror {
 impl Resident for Mirror {
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::Synced(self)
+    }
+
+    fn share(&self) -> Result<Box<dyn Resident>, Errno> {
+        Ok(Box::new(Mirror {
+            runs: self.runs.clone(),
+            written: self.written.clone(),
+        }))
     }
 }
 
@@ -56,15 +69,15 @@ impl Synced for Mirror {
             runs: &self.runs,
             memory,
         };
-        self.written.write_changed(id, &mut pages, write)
+        lock(&self.written).write_changed(id, &mut pages, write)
     }
 
     fn written(&mut self, at: usize, bytes: &[u8]) {
-        self.written.written(at, bytes);
+        lock(&self.written).written(at, bytes);
     }
 
     fn compared_len(&self) -> u64 {
-        self.written.bytes().len() as u64
+        lock(&self.written).bytes().len() as u64
     }
 
     fn apply(&mut self, memory: &GuestMemoryMmap, changed: Changed) -> Result<(), Errno> {
@@ -72,7 +85,7 @@ impl Synced for Mirror {
             runs: &self.runs,
             memory,
         };
-        self.written.apply(changed, &mut pages)
+        lock(&self.written).apply(changed, &mut pages)
     }
 }
 

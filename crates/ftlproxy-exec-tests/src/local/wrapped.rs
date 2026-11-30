@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ftlproxy_core::EngineClass;
-use ftlproxy_exec_local::LocalSession;
+use ftlproxy_exec_local::{Exports, LocalSession, NodeFile};
 use ftlproxy_exec_snapshot::{Origin, Snapshot};
 use ftlproxy_exec_wrappers::{Logged, Policed};
 use ftlproxy_executor::{
@@ -17,7 +17,7 @@ use ftlproxy_host_driver::{HostDriver, page_size};
 use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, LogFile};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vendors::Vendor;
-use ftlproxy_wire::session::{ObjectId, VmId};
+use ftlproxy_wire::session::{ExportId, ObjectId, VmId};
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
@@ -33,6 +33,7 @@ use crate::fake::FakeNode;
 struct FakeXe {
     ioctl: fn(u32, &mut [u8]) -> Result<(), Errno>,
     sessions: AtomicU32,
+    exports: Arc<Exports>,
 }
 
 impl FakeXe {
@@ -40,7 +41,9 @@ impl FakeXe {
         let id = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
         let node = Arc::new(FakeNode::new(self.ioctl));
         let file = node.file().clone();
-        LocalSession::new(id, XE, node, file, events, None, page_size())
+        let node = NodeFile { node, file };
+        let exports = self.exports.clone();
+        LocalSession::new(id, XE, node, events, None, page_size(), exports)
     }
 }
 
@@ -54,6 +57,7 @@ fn fake_xe() -> FakeXe {
     FakeXe {
         ioctl: xe,
         sessions: AtomicU32::new(0),
+        exports: Arc::default(),
     }
 }
 
@@ -87,12 +91,17 @@ impl Executor for FakeXe {
     fn replies(&self) -> bool {
         true
     }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        self.exports.release(export)
+    }
 }
 
 fn policed(ioctl: fn(u32, &mut [u8]) -> Result<(), Errno>) -> Box<dyn Session> {
     let executor = FakeXe {
         ioctl,
         sessions: AtomicU32::new(0),
+        exports: Arc::default(),
     };
     Policed::new(executor, XE).open(discard_events()).unwrap()
 }

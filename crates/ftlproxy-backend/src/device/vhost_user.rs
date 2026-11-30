@@ -91,8 +91,8 @@ where
     }
 
     fn reset_device(&self) {
-        let _generation_unused_after_a_reset =
-            self.restart(&mut lock(&self.shared.waiting_replies));
+        let restart = self.restart(&mut lock(&self.shared.waiting_replies));
+        let _generation_unused_after_a_reset = restart.finish();
     }
 
     fn handle_event(

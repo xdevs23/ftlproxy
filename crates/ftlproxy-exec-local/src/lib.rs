@@ -18,18 +18,21 @@ use ftlproxy_host_driver::bind::MemoryBinder;
 use ftlproxy_host_driver::device_file::drm_version;
 use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor};
 use ftlproxy_log::{Event, Log};
-use ftlproxy_wire::session::{QueueId, SessionReply, SessionRequest};
+use ftlproxy_uapi::drm::DrmGemClose;
+use ftlproxy_wire::session::{ExportId, ObjectId, QueueId, SessionReply, SessionRequest};
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
 use rustix::fs::{Mode, OFlags};
 
+pub use exports::Exports;
 use fences::Fences;
 use in_process::BoundMemory;
-use node::RenderNode;
 pub use node::WakeSignal;
+use node::{RenderNode, plain};
 pub use open_error::LocalOpenError;
 use watches::Watches;
 
 mod call;
+mod exports;
 mod fences;
 mod in_process;
 mod node;
@@ -45,6 +48,7 @@ pub struct Local<V> {
     vendor: V,
     driver: Vec<u8>,
     sessions: AtomicU32,
+    exports: Arc<Exports>,
     log: Option<Arc<Log>>,
 }
 
@@ -69,6 +73,7 @@ impl<V: HostVendorDriver> Local<V> {
             vendor,
             driver: version.name,
             sessions: AtomicU32::new(0),
+            exports: Arc::default(),
             log,
         })
     }
@@ -107,14 +112,18 @@ impl<V: HostVendorDriver> Local<V> {
         let id = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
         let file = node.file().clone();
         let log = self.log.clone();
+        let node = NodeFile {
+            node: Arc::new(node),
+            file,
+        };
         Ok(LocalSession::new(
             id,
             self.vendor,
-            Arc::new(node),
-            file,
+            node,
             events,
             log,
             page_size(),
+            self.exports.clone(),
         ))
     }
 
@@ -149,6 +158,10 @@ impl<V: HostVendorDriver> Executor for Local<V> {
     fn runs_work(&self) -> bool {
         true
     }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        self.exports.release(export)
+    }
 }
 
 impl<V: HostVendorDriver> InProcessExecutor for Local<V> {
@@ -157,12 +170,20 @@ impl<V: HostVendorDriver> InProcessExecutor for Local<V> {
     }
 }
 
+/// The render node of a session: the node that runs its ioctls, and the file of the node whose use
+/// of the engines the session reports when it ends.
+pub struct NodeFile {
+    pub node: Arc<dyn Node>,
+    pub file: Arc<File>,
+}
+
 pub struct LocalSession<V: HostVendorDriver> {
     id: SessionId,
     vendor: V,
     watches: Watches<V>,
     state: SessionState,
     file: Arc<File>,
+    exports: Arc<Exports>,
     lost: bool,
     log: Option<Arc<Log>>,
 }
@@ -238,6 +259,27 @@ impl SessionState {
         let _closed_queue = self.queues.remove(queue.get());
         self.fences.remove(queue)
     }
+
+    fn export(&self, object: ObjectId, exports: &Exports) -> Result<ExportId, Errno> {
+        let handle = self.objects.exportable_handle(object)?;
+        let size = self.objects.size(object)?;
+        let buffer = self.node.handle_to_fd(handle)?;
+        exports.insert(buffer, size)
+    }
+
+    fn import(&mut self, export: ExportId, exports: &Exports) -> Result<ObjectId, Errno> {
+        let export = exports.get(export)?;
+        let handle = self.node.fd_to_handle(export.buffer.as_fd())?;
+        if self.objects.has_handle(handle) {
+            return Err(Errno::EEXIST);
+        }
+        let imported = self.objects.insert_imported(handle, export.size, None);
+        if imported.is_err() {
+            let mut close = DrmGemClose { handle, pad: 0 };
+            let _closed_with_the_session_if_not_now = plain(&*self.node, &mut close);
+        }
+        imported
+    }
 }
 
 impl<V: HostVendorDriver> LocalSession<V> {
@@ -245,11 +287,11 @@ impl<V: HostVendorDriver> LocalSession<V> {
     pub fn new(
         id: SessionId,
         vendor: V,
-        node: Arc<dyn Node>,
-        file: Arc<File>,
+        NodeFile { node, file }: NodeFile,
         events: Events,
         log: Option<Arc<Log>>,
         page: NonZeroU64,
+        exports: Arc<Exports>,
     ) -> LocalSession<V> {
         let copier_log = (log.clone()).map(|log| SessionLog { log, session: id });
         LocalSession {
@@ -258,6 +300,7 @@ impl<V: HostVendorDriver> LocalSession<V> {
             watches: Watches::new(vendor, node.clone(), events.clone()),
             state: SessionState::new(vendor, node, events, copier_log, page),
             file,
+            exports,
             lost: false,
             log,
         }
@@ -330,6 +373,12 @@ impl<V: HostVendorDriver> LocalSession<V> {
             SessionRequest::CancelWatch { watch } => {
                 self.watches.cancel(watch)?;
                 SessionReply::Done
+            }
+            SessionRequest::Export(object) => {
+                SessionReply::Exported(state.export(object, &self.exports)?)
+            }
+            SessionRequest::Import(export) => {
+                SessionReply::Imported(state.import(export, &self.exports)?)
             }
         })
     }

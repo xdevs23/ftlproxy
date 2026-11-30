@@ -23,6 +23,9 @@ pub enum Name {
         vm: Option<NonZeroU32>,
         /// The error number for a `vm` that the caller lacks.
         unknown: Errno,
+        /// The error number with which the driver refuses to export the object as a dma-buf, if
+        /// it refuses.
+        export_refused: Option<Errno>,
     },
     /// A buffer object that the call leaves open.
     Object,

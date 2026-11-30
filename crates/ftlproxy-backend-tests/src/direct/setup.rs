@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects};
+use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, Shares};
 use ftlproxy_backend_region::{Region, SessionIds};
 use ftlproxy_backend_region_fake::{self as fake, Fake, FakeKernelVhost};
 use ftlproxy_core::drm::GemCloseArgs;
@@ -17,7 +17,7 @@ use ftlproxy_uapi::{ioc_nr, narrow};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::pages::{self, PageRun};
 use ftlproxy_wire::session::{Compare, Fence, ObjectId, Watch, WatchId};
-use ftlproxy_wire::{Errno, SessionId};
+use ftlproxy_wire::{Errno, SessionId, ShareId};
 use ftlproxy_xe::testing::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_BIND, VM_CREATE};
 use ftlproxy_xe_host::XeHost;
 use tempfile::TempDir;
@@ -27,7 +27,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use super::recording_session::{RecordedRequest, RecordingSession};
 use super::{PAGE, RAM};
 use crate::recorded_requests::RecordedRequests;
-use crate::{HOST_PAGE, XE, no_extensions};
+use crate::{HOST_PAGE, XE, no_extensions, unshared};
 
 const GEM_CLOSE: u32 = ioc_nr(DRM_IOCTL_GEM_CLOSE);
 
@@ -72,11 +72,19 @@ pub(super) struct Setup {
     pub(super) offset_error: Arc<Mutex<Option<Errno>>>,
     pub(super) region: Arc<Region>,
     pub(super) frontend: Arc<Fake>,
-    _log: TempDir,
+    _log: Arc<TempDir>,
 }
 
-impl Setup {
-    pub(super) fn new() -> Self {
+/// What the sessions of one device have in common: guest RAM, the region and the log.
+pub(super) struct Device {
+    memory: GuestMemoryMmap,
+    region: Arc<Region>,
+    frontend: Arc<Fake>,
+    log: Arc<TempDir>,
+}
+
+impl Device {
+    pub(super) fn new() -> Device {
         let dir = tempfile::tempdir().unwrap();
         let log = LogFile::create(dir.path(), "test-direct")
             .unwrap()
@@ -84,37 +92,54 @@ impl Setup {
             .clone();
         let kernel_vhost = Arc::new(FakeKernelVhost::default());
         let (region, frontend) = fake::region(16 * PAGE, HOST_PAGE, &log, kernel_vhost);
-        let session_region = region.session(
-            0,
-            SessionIds {
-                device: SessionId(1),
-                executor: SessionId(1),
-            },
-            Box::new(fake::Running(|object| panic!("{object:?} was released"))),
-        );
         let memory =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(RAM), 16 * pages::PAGE_SIZE)]).unwrap();
+        Device {
+            memory,
+            region,
+            frontend,
+            log: Arc::new(dir),
+        }
+    }
+
+    /// A session of the device, numbered `id`, whose objects share through `shares`.
+    pub(super) fn session(&self, id: SessionId, shares: Arc<Shares>) -> Setup {
+        let ids = SessionIds {
+            device: id,
+            executor: id,
+        };
+        let release = |object| panic!("{object:?} was released");
+        let session_region = self
+            .region
+            .session(0, ids, Box::new(fake::Running(release)));
         let offset_error = Arc::new(Mutex::new(None));
         let (executor, seen) = RecordingSession::new(offset_error.clone());
         let walks: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
         let residency = Arc::new(Direct::new(XeHost));
-        Self {
+        Setup {
             objects: Objects::new(
                 Counting(walks),
                 residency.clone(),
                 Some(residency),
                 Some(session_region),
                 Box::new(NoHold),
+                shares,
             ),
             executor: Box::new(executor),
-            memory,
+            memory: self.memory.clone(),
             seen,
             walks,
             offset_error,
-            region,
-            frontend,
-            _log: dir,
+            region: self.region.clone(),
+            frontend: self.frontend.clone(),
+            _log: self.log.clone(),
         }
+    }
+}
+
+impl Setup {
+    pub(super) fn new() -> Self {
+        Device::new().session(SessionId(1), unshared())
     }
 
     pub(super) fn call<T: IntoBytes + FromBytes + Immutable>(
@@ -280,6 +305,16 @@ impl Setup {
         };
         self.objects
             .watch(self.executor.as_mut(), &self.memory, watch)
+    }
+
+    pub(super) fn export(&mut self, object: u32, share: ShareId) -> Result<(), Failure> {
+        let object = ObjectId::new(object).unwrap();
+        self.objects.export(self.executor.as_mut(), object, share)
+    }
+
+    pub(super) fn import(&mut self, share: ShareId) -> Result<u32, Failure> {
+        let imported = self.objects.import(self.executor.as_mut(), share)?;
+        Ok(imported.get())
     }
 
     pub(super) fn seen(&self) -> Vec<RecordedRequest> {

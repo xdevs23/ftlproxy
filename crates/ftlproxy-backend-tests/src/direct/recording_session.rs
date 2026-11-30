@@ -11,7 +11,7 @@ use ftlproxy_executor::{
 use ftlproxy_host_driver::bind::MemoryBindError;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::session::{
-    Executed, Fence, ObjectId, QueueId, SessionReply, SessionRequest, VmId, Watch,
+    Executed, ExportId, Fence, ObjectId, QueueId, SessionReply, SessionRequest, VmId, Watch,
 };
 use ftlproxy_wire::{Called, Errno, SessionId};
 use ftlproxy_xe::testing::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_CREATE};
@@ -27,7 +27,8 @@ const QUEUE: u32 = 3;
 pub(super) enum RecordedRequest {
     Call(u32),
     Bind {
-        runs: Vec<(u64, usize)>,
+        /// The address in the VM, the offset in guest RAM and the length of each run of pages.
+        runs: Vec<(u64, usize, usize)>,
         unmaps: Vec<Range<u64>>,
         operations: u32,
     },
@@ -36,6 +37,8 @@ pub(super) enum RecordedRequest {
     Watch,
     Read,
     Write,
+    Export(ObjectId),
+    Import(ExportId),
 }
 
 pub(super) struct RecordingSession {
@@ -112,6 +115,15 @@ impl Session for RecordingSession {
                 self.seen.push(RecordedRequest::Write);
                 Err(CallError::Refused(Errno::EIO))
             }
+            SessionRequest::Export(object) => {
+                self.seen.push(RecordedRequest::Export(object));
+                Ok(SessionReply::Exported(ExportId(object.get())))
+            }
+            SessionRequest::Import(export) => {
+                self.seen.push(RecordedRequest::Import(export));
+                self.objects += 100;
+                Ok(SessionReply::Imported(ObjectId::new(self.objects).unwrap()))
+            }
             _ => Ok(SessionReply::Done),
         }
     }
@@ -128,7 +140,7 @@ impl InProcess for RecordingSession {
         let mut unmaps = Vec::new();
         for change in call.changes {
             match change {
-                MemoryChange::Map(run) => runs.push((run.addr, run.len)),
+                MemoryChange::Map(run) => runs.push((run.addr, run.offset, run.len)),
                 MemoryChange::Unmap(range) => unmaps.push(range),
             }
         }

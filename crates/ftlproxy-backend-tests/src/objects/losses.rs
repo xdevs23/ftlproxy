@@ -14,7 +14,7 @@ use ftlproxy_xe::testing::{EXEC_QUEUE_CREATE, VM_CREATE};
 use super::recording_session::{QUEUE, fired, point};
 use super::setup::{Setup, run};
 use super::{MAP, PAGE_SIZE, RAM};
-use crate::XE;
+use crate::{XE, unshared};
 
 struct Reset;
 
@@ -31,7 +31,8 @@ impl Guest for Reset {
 #[test]
 fn bytes_come_back_to_a_guest_that_is_held_or_not_at_all() {
     let mut setup = Setup::new();
-    setup.objects = Objects::new(XE, Arc::new(Mirrored), None, None, Box::new(Reset));
+    let residency = Arc::new(Mirrored);
+    setup.objects = Objects::new(XE, residency, None, None, Box::new(Reset), unshared());
     let object = setup.create(&[run(RAM, 1)]);
     let vm = setup.vm();
     setup.bind(vm, MAP, object, 0, PAGE_SIZE);

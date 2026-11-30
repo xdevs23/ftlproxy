@@ -15,6 +15,7 @@ workspace = true
 testing = []
 
 [dependencies]
+rustix = { workspace = true, features = ["rand"] }
 vsock.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-log.workspace = true

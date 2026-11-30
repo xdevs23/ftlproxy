@@ -5,12 +5,12 @@ use crate::session;
 use crate::tests::{Limited, assert_same, queue_watch, request_frame, watch};
 use crate::{
     CANCEL_WATCH_LEN, Call, HEADER_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, OutOfMemory, Request,
-    RequestId, SessionId, WireError, call_len,
+    RequestId, SHARE_REQUEST_LEN, SessionId, ShareId, WireError, call_len,
 };
 
 #[test]
 fn requests_survive_encoding() {
-    let requests: [Request<&[u8]>; 11] = [
+    let requests: [Request<&[u8]>; 14] = [
         Request::Hello { version: 1 },
         Request::OpenSession,
         Request::CloseSession {
@@ -41,6 +41,18 @@ fn requests_survive_encoding() {
             watch: session::WatchId(5),
         },
         Request::HoldAck(SessionId(3)),
+        Request::Export {
+            object: session_object(3, 5),
+            share: ShareId(u64::MAX - 1),
+        },
+        Request::Import {
+            session: SessionId(4),
+            share: ShareId(1 << 40),
+        },
+        Request::ReleaseShare {
+            exporter: SessionId(3),
+            share: ShareId(7),
+        },
     ];
     for (id, request) in requests.iter().enumerate() {
         let mut frame = request_frame(request, id as u64);
@@ -115,4 +127,54 @@ fn a_frame_that_the_buffer_has_no_room_for_fails() {
     let mut buffer = Limited::new(whole);
     call.encode(RequestId(1), &mut buffer).unwrap();
     assert_eq!(&buffer[..], request_frame(&call, 1));
+}
+
+#[test]
+fn a_share_request_has_the_share_request_length() {
+    let share = ShareId(9);
+    for request in [
+        Request::<&[u8]>::Export {
+            object: session_object(1, 2),
+            share,
+        },
+        Request::Import {
+            session: SessionId(2),
+            share,
+        },
+        Request::ReleaseShare {
+            exporter: SessionId(1),
+            share,
+        },
+    ] {
+        assert_eq!(request_frame(&request, 0).len(), SHARE_REQUEST_LEN);
+    }
+}
+
+#[test]
+fn an_export_of_object_0_does_not_decode() {
+    let export = Request::<&[u8]>::Export {
+        object: session_object(1, 1),
+        share: ShareId(2),
+    };
+    let mut frame = request_frame(&export, 0);
+    frame[HEADER_LEN + 4] = 0;
+    assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_share_request_with_reserved_bytes_set_does_not_decode() {
+    for request in [
+        Request::<&[u8]>::Import {
+            session: SessionId(2),
+            share: ShareId(3),
+        },
+        Request::ReleaseShare {
+            exporter: SessionId(2),
+            share: ShareId(3),
+        },
+    ] {
+        let mut frame = request_frame(&request, 0);
+        frame[HEADER_LEN + 4] = 1;
+        assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
+    }
 }

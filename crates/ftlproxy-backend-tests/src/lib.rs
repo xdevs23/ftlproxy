@@ -18,6 +18,14 @@ const XE: ftlproxy_vendors::Vendor = ftlproxy_vendors::Vendor::Xe(ftlproxy_xe::X
 const HOST_PAGE: std::num::NonZeroU64 = std::num::NonZeroU64::new(4096).unwrap();
 
 #[cfg(test)]
+fn unshared() -> std::sync::Arc<ftlproxy_backend_objects::Shares> {
+    let release = |export| panic!("{export:?} was released without a share");
+    std::sync::Arc::new(ftlproxy_backend_objects::Shares::new(std::sync::Arc::new(
+        release,
+    )))
+}
+
+#[cfg(test)]
 fn no_extensions() -> Vec<u8> {
     let mut list = Vec::new();
     ftlproxy_wire::segment::append(&mut list, &[]).unwrap();

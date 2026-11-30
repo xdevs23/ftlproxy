@@ -6,11 +6,11 @@ use std::sync::mpsc::{self, SendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use ftlproxy_backend_objects::{Bind, Objects, ObjectsConfig};
+use ftlproxy_backend_objects::{Bind, Objects, ObjectsConfig, ReleaseExport, Shares};
 use ftlproxy_backend_region::{Region, SessionIds};
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::{Events, Executor, Session as _};
-use ftlproxy_log::Log;
+use ftlproxy_log::{Event as LogEvent, Log};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::Residency;
 use ftlproxy_wire::{Errno, Identity, Reply, Request, RequestId, SessionId};
@@ -21,7 +21,7 @@ use crate::DeviceExecutor;
 use crate::delivery::{Outgoing, Rings, SessionQueues};
 use crate::hello::{Answer, HelloReplies};
 use crate::ring::{Ring, Start};
-use crate::session::{Job, Message, SessionGuest, Work, run_session};
+use crate::session::{Job, Message, Release, SessionGuest, Work, run_session};
 use crate::shared::{Chain, Shared};
 
 #[cfg(test)]
@@ -36,6 +36,8 @@ pub(crate) struct Device<R, E: DeviceExecutor + ?Sized = dyn Executor> {
     region: Option<Arc<Region>>,
     identity: Identity<Vec<u8>>,
     hello: Arc<dyn HelloReplies>,
+    release: ReleaseExport,
+    shares: Mutex<Arc<Shares>>,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -59,7 +61,20 @@ where
         hello: Arc<dyn HelloReplies>,
         log: Arc<Log>,
     ) -> Device<R, E> {
+        let release: ReleaseExport = {
+            let (executor, log) = (executor.clone(), log.clone());
+            Arc::new(move |export| {
+                if let Err(errno) = executor.release_export(export) {
+                    log.write(LogEvent::ExportReleased {
+                        export: export.0,
+                        errno: Some(errno.get()),
+                    });
+                }
+            })
+        };
         Device {
+            shares: Mutex::new(Arc::new(Shares::new(release.clone()))),
+            release,
             executor,
             registry,
             residency: objects.residency,
@@ -140,6 +155,24 @@ where
             Request::Watch { session, watch } => (session, Job::Watch(watch)),
             Request::WatchQueue { session, watch } => (session, Job::WatchQueue(watch)),
             Request::CancelWatch { session, watch } => (session, Job::CancelWatch(watch)),
+            Request::Export { object, share } => (
+                object.session,
+                Job::Export {
+                    object: object.object,
+                    share,
+                },
+            ),
+            Request::Import { session, share } => (session, Job::Import(share)),
+            Request::ReleaseShare { exporter, share } => {
+                let release = Release {
+                    generation,
+                    id,
+                    chain,
+                    share,
+                };
+                self.release_share(exporter, release, rings);
+                return generation;
+            }
             Request::ReleaseAck(object) => {
                 let acked = self.region.as_ref().map(|region| region.acked(object));
                 let reply = acked.map(|()| Reply::Released).ok_or(Errno::ENODEV);
@@ -169,12 +202,9 @@ where
             return generation;
         }
         let ended = !lock(&self.shared.sessions).open.is_empty();
-        let generation = if ended {
-            self.restart(&mut waiting)
-        } else {
-            generation
-        };
+        let restart = ended.then(|| self.restart(&mut waiting));
         drop(waiting);
+        let generation = restart.map_or(generation, Restart::finish);
         let identity = self.identity.clone();
         self.hello
             .pass(Answer::new(generation, chain, id, identity, rings));
@@ -190,8 +220,9 @@ where
         if generation != self.shared.generation() {
             return generation;
         }
-        let generation = self.restart(&mut waiting);
+        let restart = self.restart(&mut waiting);
         drop(waiting);
+        let generation = restart.finish();
         let queues = SessionQueues {
             rings: rings.clone(),
             generation,
@@ -228,6 +259,25 @@ where
             rings.lose(work.generation, session);
             let failed = Err(Errno::ECANCELED);
             rings.complete::<&[u8]>(work.generation, work.chain, work.id, failed);
+        }
+    }
+
+    fn release_share(&self, exporter: SessionId, release: Release, rings: &Rings) {
+        let (thread, shares) = {
+            let sessions = lock(&self.shared.sessions);
+            if release.generation != self.shared.generation() {
+                return;
+            }
+            let thread = sessions.open.get(&exporter).cloned();
+            (thread, lock(&self.shares).clone())
+        };
+        let Some(thread) = thread else {
+            return release.run(&shares, rings);
+        };
+        if let Err(SendError(Message::ReleaseShare(release))) =
+            thread.send(Message::ReleaseShare(release))
+        {
+            release.run(&shares, rings);
         }
     }
 
@@ -272,16 +322,20 @@ where
             session: id,
             executor,
         };
+        let shares = lock(&self.shares).clone();
         let objects = Objects::<R, E::Session>::new(
             self.registry,
             self.residency.clone(),
             self.bind.clone(),
             region,
             Box::new(guest),
+            shares.clone(),
         );
         let thread = thread::Builder::new()
             .name(format!("session {}", id.0))
-            .spawn(move || run_session(id, generation, session, objects, &receiver, &rings))
+            .spawn(move || {
+                run_session(id, generation, session, objects, &shares, &receiver, &rings);
+            })
             .map_err(|_| Errno::ENOMEM)?;
         let _none_for_a_new_id = sessions.open.insert(id, sender);
         let (ended, running) = sessions
@@ -295,29 +349,34 @@ where
         Ok(id)
     }
 
-    fn restart(&self, waiting: &mut MutexGuard<'_, Vec<Outgoing>>) -> u64 {
+    /// Starts a new generation. The caller finishes the restart once it no longer holds
+    /// `waiting`, since releasing the exports of the ended shares can wait on the executor.
+    fn restart(&self, waiting: &mut MutexGuard<'_, Vec<Outgoing>>) -> Restart {
         let mut sessions = lock(&self.shared.sessions);
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(region) = &self.region {
             region.reset(generation);
         }
         sessions.open.clear();
+        let fresh = Arc::new(Shares::new(self.release.clone()));
+        let ended = std::mem::replace(&mut *lock(&self.shares), fresh);
         drop(sessions);
         lock(&self.shared.pending).clear();
         waiting.clear();
         self.shared.started.notify_all();
         lock(&self.shared.held).clear();
         self.shared.confirmed.notify_all();
-        generation
+        Restart { generation, ended }
     }
 
     fn settle_start(&self, rings: &Rings) -> Option<Resumption> {
         let mut waiting = lock(&self.shared.waiting_replies);
         let starts = rings.all().map(Ring::start);
         let resumption = resumption(&starts);
+        let mut restart = None;
         if let Some(resumption) = resumption {
             if resumption == Resumption::Reset {
-                let _read_by_each_request = self.restart(&mut waiting);
+                restart = Some(self.restart(&mut waiting));
             }
             for (queue, start) in rings.all().into_iter().zip(starts) {
                 if let Some(stop) = start.stop() {
@@ -327,6 +386,10 @@ where
             rings.send_waiting(&mut waiting);
         }
         self.shared.started.notify_all();
+        drop(waiting);
+        if let Some(restart) = restart {
+            let _read_by_each_request = restart.finish();
+        }
         resumption
     }
 
@@ -340,6 +403,21 @@ where
     pub(crate) fn join_sessions(&self) {
         let threads = std::mem::take(&mut lock(&self.shared.sessions).threads);
         join(threads);
+    }
+}
+
+/// A generation that started while the shares of the one before it still hold their exports.
+#[must_use]
+struct Restart {
+    generation: u64,
+    ended: Arc<Shares>,
+}
+
+impl Restart {
+    /// Releases the exports of the ended generation, and gives the new generation.
+    fn finish(self) -> u64 {
+        self.ended.close();
+        self.generation
     }
 }
 

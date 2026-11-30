@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use ftlproxy_executor::{CallError, Session};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::session::{
-    Compare, Executed, Fence, ObjectId, QueueId, QueueWatch, SessionEvent, SessionReply,
+    Compare, Executed, ExportId, Fence, ObjectId, QueueId, QueueWatch, SessionEvent, SessionReply,
     SessionRequest, Watch, WatchId, push_change,
 };
 use ftlproxy_wire::{Called, Errno, SessionId};
@@ -29,6 +29,8 @@ pub(super) enum RecordedRequest {
     Cancel(WatchId),
     Hold(Vec<u8>),
     Resume(Vec<u8>),
+    Export(u32),
+    Import(ExportId),
 }
 
 #[derive(Default)]
@@ -142,6 +144,15 @@ impl Session for RecordingSession {
             SessionRequest::CancelWatch { watch } => {
                 self.seen.push(RecordedRequest::Cancel(watch));
                 Ok(SessionReply::Done)
+            }
+            SessionRequest::Export(object) => {
+                self.seen.push(RecordedRequest::Export(object.get()));
+                Ok(SessionReply::Exported(ExportId(object.get())))
+            }
+            SessionRequest::Import(export) => {
+                self.seen.push(RecordedRequest::Import(export));
+                self.objects += 1;
+                Ok(SessionReply::Imported(ObjectId::new(self.objects).unwrap()))
             }
         }
     }

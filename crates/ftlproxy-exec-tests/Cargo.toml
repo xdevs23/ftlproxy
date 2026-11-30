@@ -13,7 +13,7 @@ workspace = true
 
 [dev-dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["fs", "net"] }
 tempfile.workspace = true
 vm-memory = { workspace = true, features = ["backend-mmap"] }
 zerocopy.workspace = true

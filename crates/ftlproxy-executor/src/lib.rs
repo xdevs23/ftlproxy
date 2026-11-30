@@ -9,8 +9,8 @@ use std::{fmt, io};
 use ftlproxy_host_driver::wire_errno_from_raw;
 use ftlproxy_log::Cause;
 use ftlproxy_wire::session::{
-    ChangeList, Executed, QueueWatch, Range, RangeList, SessionEvent, SessionReply, SessionRequest,
-    Watch, WatchId,
+    ChangeList, Executed, ExportId, ObjectId, QueueWatch, Range, RangeList, SessionEvent,
+    SessionReply, SessionRequest, Watch, WatchId,
 };
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
 
@@ -46,6 +46,15 @@ pub trait Executor: Send + Sync {
     fn runs_work(&self) -> bool {
         false
     }
+
+    /// Releases an export that a session of the executor made with [`Session::export`]. The
+    /// objects that sessions imported from it remain.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` for an export that the executor does not have, and with `EOPNOTSUPP`
+    /// for an executor without exports.
+    fn release_export(&self, export: ExportId) -> Result<(), Errno>;
 }
 
 impl<E: Executor + ?Sized> Executor for Box<E> {
@@ -67,6 +76,10 @@ impl<E: Executor + ?Sized> Executor for Box<E> {
 
     fn runs_work(&self) -> bool {
         (**self).runs_work()
+    }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        (**self).release_export(export)
     }
 }
 
@@ -152,6 +165,26 @@ pub trait Session: Send {
     /// Fails as [`Session::run`] fails.
     fn cancel_watch(&mut self, watch: WatchId) -> Result<(), CallError> {
         done(&self.run(SessionRequest::CancelWatch { watch })?)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn export(&mut self, object: ObjectId) -> Result<ExportId, CallError> {
+        match self.run(SessionRequest::Export(object))? {
+            SessionReply::Exported(export) => Ok(export),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn import(&mut self, export: ExportId) -> Result<ObjectId, CallError> {
+        match self.run(SessionRequest::Import(export))? {
+            SessionReply::Imported(object) => Ok(object),
+            _ => Err(unexpected()),
+        }
     }
 }
 

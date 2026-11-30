@@ -3,6 +3,7 @@
 use ftlproxy_exec_wrappers::Logged;
 use ftlproxy_executor::{Events, Executor, InProcessExecutor, InProcessSession, Session};
 use ftlproxy_vendors::Vendor;
+use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{DeviceIdentity, Errno, Health};
 
 pub(crate) enum MaybeLogged<E> {
@@ -38,6 +39,10 @@ impl<E: Executor> Executor for MaybeLogged<E> {
 
     fn runs_work(&self) -> bool {
         self.executor().runs_work()
+    }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        self.executor().release_export(export)
     }
 }
 

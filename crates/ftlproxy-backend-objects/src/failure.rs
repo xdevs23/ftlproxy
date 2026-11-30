@@ -30,6 +30,9 @@ pub enum Failure {
         nr: u32,
         created: RecordedId,
     },
+    ImportDiverged {
+        object: ObjectId,
+    },
 }
 
 impl Failure {
@@ -40,7 +43,9 @@ impl Failure {
             Failure::Denied { denied, .. } => denied.errno(),
             Failure::Refused { errno, .. } => *errno,
             Failure::MapRefused { refusal, .. } => refusal.errno(),
-            Failure::Completion { .. } | Failure::RecordsDiverged { .. } => CallError::Lost.errno(),
+            Failure::Completion { .. }
+            | Failure::RecordsDiverged { .. }
+            | Failure::ImportDiverged { .. } => CallError::Lost.errno(),
         }
     }
 }
@@ -48,6 +53,12 @@ impl Failure {
 impl From<CallError> for Failure {
     fn from(error: CallError) -> Failure {
         Failure::Call(error)
+    }
+}
+
+impl From<Errno> for Failure {
+    fn from(errno: Errno) -> Failure {
+        Failure::Call(CallError::Refused(errno))
     }
 }
 
@@ -65,6 +76,9 @@ impl From<Failure> for Cause {
                 error: error.map(|error| Box::new(error.into())),
             },
             Failure::RecordsDiverged { nr, created } => Cause::RecordsDiverged { nr, created },
+            Failure::ImportDiverged { object } => Cause::ImportDiverged {
+                object: object.get(),
+            },
         }
     }
 }

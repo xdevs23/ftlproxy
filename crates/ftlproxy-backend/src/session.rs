@@ -5,13 +5,13 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::PoisonError;
 use std::sync::mpsc::Receiver;
 
-use ftlproxy_backend_objects::{Failure, Forwarded, Guest, HoldTimes, Objects, SessionOps};
+use ftlproxy_backend_objects::{Failure, Forwarded, Guest, HoldTimes, Objects, SessionOps, Shares};
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::CallError;
 use ftlproxy_log::{Cause, Event as LogEvent, RegionMapOutcome, RegionStep};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::{ObjectId, QueueWatch, SessionEvent, Watch, WatchId};
-use ftlproxy_wire::{Errno, Event, Loss, Reply, RequestId, SessionId};
+use ftlproxy_wire::{Errno, Event, Loss, Reply, RequestId, SessionId, ShareId};
 use vm_memory::GuestMemoryMmap;
 
 use crate::delivery::Rings;
@@ -19,6 +19,7 @@ use crate::shared::Chain;
 
 pub(crate) enum Message {
     Work(Work),
+    ReleaseShare(Release),
     Event(SessionEvent),
 }
 
@@ -41,6 +42,36 @@ pub(crate) enum Job {
     Watch(Watch),
     WatchQueue(QueueWatch),
     CancelWatch(WatchId),
+    Export {
+        object: ObjectId,
+        share: ShareId,
+    },
+    Import(ShareId),
+}
+
+/// A [`ftlproxy_wire::Request::ReleaseShare`], which runs on the thread of the exporting session
+/// after the requests that came before it, also once the session closed.
+pub(crate) struct Release {
+    pub(crate) generation: u64,
+    pub(crate) id: RequestId,
+    pub(crate) chain: Chain,
+    pub(crate) share: ShareId,
+}
+
+impl Release {
+    pub(crate) fn run(self, shares: &Shares, rings: &Rings) {
+        let Release {
+            generation,
+            id,
+            chain,
+            share,
+        } = self;
+        if generation != rings.shared.generation() {
+            return;
+        }
+        let released = shares.release(share).map(|()| Reply::<&[u8]>::Done);
+        rings.complete(generation, chain, id, released);
+    }
 }
 
 pub(crate) struct SessionGuest {
@@ -61,6 +92,7 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
     generation: u64,
     session: Box<S>,
     objects: Objects<R, S>,
+    shares: &Shares,
     messages: &Receiver<Message>,
     rings: &Rings,
 ) {
@@ -76,13 +108,14 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
     while let Some(message) = deferred.take().or_else(|| messages.recv().ok()) {
         match message {
             Message::Work(work) => thread.run(work),
+            Message::ReleaseShare(release) => release.run(shares, rings),
             Message::Event(event) => {
                 let mut events = vec![event];
                 while let Ok(message) = messages.try_recv() {
                     match message {
                         Message::Event(event) => events.push(event),
-                        work @ Message::Work(_) => {
-                            deferred = Some(work);
+                        request @ (Message::Work(_) | Message::ReleaseShare(_)) => {
+                            deferred = Some(request);
                             break;
                         }
                     }
@@ -211,7 +244,9 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
                     step: RegionStep::Map(failed),
                 });
             }
-            Failure::Completion { .. } | Failure::RecordsDiverged { .. } => {
+            Failure::Completion { .. }
+            | Failure::RecordsDiverged { .. }
+            | Failure::ImportDiverged { .. } => {
                 self.log(failure.into());
                 self.lose();
             }
@@ -263,6 +298,14 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
         Job::CancelWatch(watch) => {
             objects.cancel_watch(session, watch)?;
             Ok(Ran::Reply(Reply::Done))
+        }
+        Job::Export { object, share } => {
+            objects.export(session, object, share)?;
+            Ok(Ran::Reply(Reply::Done))
+        }
+        Job::Import(share) => {
+            let object = objects.import(session, share)?;
+            Ok(Ran::Reply(Reply::Imported { object }))
         }
         Job::Close => Ok(Ran::Closed),
     }

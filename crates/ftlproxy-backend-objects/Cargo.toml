@@ -17,11 +17,12 @@ ftlproxy-backend-region.workspace = true
 ftlproxy-core.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-log.workspace = true
+ftlproxy-mutex-lock.workspace = true
 ftlproxy-residency.workspace = true
 ftlproxy-vm = { workspace = true, features = ["alloc"] }
 ftlproxy-walk.workspace = true
 ftlproxy-wire = { workspace = true, features = ["alloc"] }
+zerocopy.workspace = true
 
 [dev-dependencies]
 ftlproxy-uapi.workspace = true
-zerocopy.workspace = true

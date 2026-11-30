@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
+use ftlproxy_exec_local::Exports;
 use ftlproxy_executor::{CallError, Session};
 use ftlproxy_host_driver::page_size;
 use ftlproxy_uapi_xe::*;
@@ -13,7 +14,7 @@ use ftlproxy_wire::{Errno, SessionId};
 use ftlproxy_xe::testing::EXEC;
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::fake::FakeNode;
+use crate::fake::{FakeNode, node_file};
 use crate::{XE, no_extensions};
 
 mod busy_cycles;
@@ -24,6 +25,7 @@ mod ids;
 mod in_process;
 mod objects;
 mod refusals;
+mod shares;
 mod timelines;
 mod watches;
 mod wrapped;
@@ -44,15 +46,23 @@ fn session_with_events() -> (Arc<FakeNode>, LocalSession, Receiver<SessionEvent>
 }
 
 fn session_on_node(node: &Arc<FakeNode>, id: SessionId) -> (LocalSession, Receiver<SessionEvent>) {
+    session_sharing_exports(node, id, Arc::default())
+}
+
+fn session_sharing_exports(
+    node: &Arc<FakeNode>,
+    id: SessionId,
+    exports: Arc<Exports>,
+) -> (LocalSession, Receiver<SessionEvent>) {
     let (sender, events) = mpsc::channel();
     let session = LocalSession::new(
         id,
         XE,
-        node.clone(),
-        node.file().clone(),
+        node_file(node),
         Arc::new(move |event| sender.send(event).unwrap()),
         None,
         page_size(),
+        exports,
     );
     (session, events)
 }

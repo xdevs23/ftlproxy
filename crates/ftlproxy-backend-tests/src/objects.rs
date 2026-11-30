@@ -11,6 +11,7 @@ mod read_back;
 mod recording_session;
 mod region;
 mod setup;
+mod shares;
 mod watches;
 mod writes;
 

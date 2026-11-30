@@ -4,9 +4,9 @@ use core::num::NonZeroU64;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use super::{QueueId, WatchId};
+use super::{ExportId, ExportIdBody, ObjectId, QueueId, WatchId};
 use crate::frame::{Payload, encode, len32, split};
-use crate::message::{ErrnoBody, Kind, failed, userspace_errno};
+use crate::message::{ErrnoBody, Kind, failed, object_reply, read_object, userspace_errno};
 use crate::{Buffer, Called, Errno, OutOfMemory, RequestId, WireError};
 
 /// The reply to a [`SessionRequest`] that ran.
@@ -21,6 +21,10 @@ pub enum SessionReply<B> {
     Changes(B),
     /// The request ran and returns nothing.
     Done,
+    /// The export of a [`SessionRequest::Export`].
+    Exported(ExportId),
+    /// The new object of a [`SessionRequest::Import`].
+    Imported(ObjectId),
 }
 
 /// The result of a forwarded ioctl.
@@ -199,6 +203,11 @@ impl<B: AsRef<[u8]>> SessionReply<B> {
             SessionReply::Bytes(bytes) => encode(out, Kind::Bytes, request, &[bytes.as_ref()]),
             SessionReply::Changes(list) => encode(out, Kind::Changes, request, &[list.as_ref()]),
             SessionReply::Done => encode(out, Kind::Done, request, &[]),
+            SessionReply::Exported(export) => {
+                let body = ExportIdBody { export: export.0 };
+                encode(out, Kind::Exported, request, &[body.as_bytes()])
+            }
+            SessionReply::Imported(object) => object_reply(*object, Kind::Imported, request, out),
         }
     }
 }
@@ -216,6 +225,10 @@ impl<'a> FromHost<&'a mut [u8]> {
             Kind::Bytes => reply(SessionReply::Bytes(payload.rest())),
             Kind::Changes => reply(SessionReply::Changes(payload.rest())),
             Kind::Done => reply(SessionReply::Done),
+            Kind::Exported => reply(SessionReply::Exported(ExportId(
+                payload.head::<ExportIdBody>()?.export,
+            ))),
+            Kind::Imported => reply(SessionReply::Imported(read_object(&mut payload)?)),
             Kind::Failed => FromHost::Reply(
                 request,
                 Err(userspace_errno(payload.head::<ErrnoBody>()?.errno)?),
@@ -266,6 +279,8 @@ mod owned {
                 SessionReply::Bytes(bytes) => SessionReply::Bytes(bytes.to_vec()),
                 SessionReply::Changes(list) => SessionReply::Changes(list.to_vec()),
                 SessionReply::Done => SessionReply::Done,
+                SessionReply::Exported(export) => SessionReply::Exported(export),
+                SessionReply::Imported(object) => SessionReply::Imported(object),
             }
         }
     }
