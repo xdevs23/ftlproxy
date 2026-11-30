@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ftlproxy_core::drm::{close_object, GemCloseArgs, GEM_CLOSE};
 use ftlproxy_core::walk::{CallerMemory, Residence};
-use ftlproxy_guest::share::{Home, HomeList, Homes};
+use ftlproxy_guest::share::{Home, HomeList, Homes, Liveness};
 use ftlproxy_guest::{shared, NewObject, Shared};
 use ftlproxy_wire::pages::PageRun;
 use ftlproxy_wire::session::{ObjectId, Watch};
@@ -755,8 +755,10 @@ unsafe fn fault_host(
             let Some(home) = home else {
                 return SIGBUS;
             };
-            let Ok(offset) = object.link.map_region(home) else {
-                return SIGBUS;
+            let offset = match object.link.map_region(home) {
+                Ok(offset) => offset,
+                Err(_) if !object.link.live(home.session) => continue,
+                Err(_) => return SIGBUS,
             };
             state = mapping.lock();
             if state.releases != releases {
