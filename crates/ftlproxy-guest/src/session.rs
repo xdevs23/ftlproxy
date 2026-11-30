@@ -105,6 +105,11 @@ impl<M: SessionMap> Sessions<M> {
         }
     }
 
+    /// Whether the guest has not closed `session` yet, which the host opened, lost or not.
+    pub fn has(&self, session: SessionId) -> bool {
+        self.map.get(session).is_some()
+    }
+
     /// Forgets `session`, which the guest closes, and returns whether the backend has it, so that
     /// the guest sends the close.
     pub fn close(&mut self, session: SessionId) -> bool {
@@ -274,7 +279,9 @@ mod tests {
         sessions.apply(&lost(ONE));
         assert_eq!(sessions.check(ONE), Err(Errno::ECANCELED));
         assert_eq!(sessions.check(TWO), Ok(()));
+        assert!(sessions.has(ONE), "a lost session is the guest's to close");
         assert!(sessions.close(ONE));
+        assert!(!sessions.has(ONE));
         assert!(!sessions.close(ONE), "a session is closed once");
         sessions.apply(&lost(ONE));
         assert_eq!(sessions.map.get(&ONE), None);

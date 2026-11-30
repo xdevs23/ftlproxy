@@ -6,12 +6,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ftlproxy_core::walk::Queue as WalkQueue;
 use ftlproxy_guest::request::Slot;
 use ftlproxy_guest::session::{Liveness, SessionMap, Sessions};
+use ftlproxy_guest::share;
 use ftlproxy_guest::wait::{List, WatchRecord, WatchState, Watches};
 use ftlproxy_guest::Wait;
 use ftlproxy_wire::session::{Fence, QueueId, WatchId};
 use ftlproxy_wire::{
     Buffer, Errno, Event, Loss, OutOfMemory, Reply, Request, RequestId, SessionId, SessionObject,
-    CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, REPLY_LEN, SHM_ID,
+    ShareId, CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, REPLY_LEN, SHM_ID,
 };
 use kernel::alloc::KVVec;
 use kernel::device::Device;
@@ -43,6 +44,7 @@ pub(crate) struct Link {
     vdev: NonNull<sys::virtio_device>,
     region: Option<ShmRegion>,
     next_request: AtomicU64,
+    next_share: AtomicU64,
     #[pin]
     state: Mutex<State>,
     #[pin]
@@ -176,7 +178,7 @@ struct InFlight {
 struct EventBuffer([u8; EVENT_LEN]);
 
 pub(crate) struct Resumed<'a> {
-    _locked: MutexGuard<'a, State>,
+    state: MutexGuard<'a, State>,
 }
 
 pub(crate) struct ReplyFrame {
@@ -198,6 +200,7 @@ impl Link {
                 vdev,
                 region,
                 next_request: AtomicU64::new(1),
+                next_share: AtomicU64::new(1),
                 state <- new_mutex!(State {
                     queues: None,
                     sessions: Sessions::new(Tree(RBTree::new())),
@@ -348,26 +351,39 @@ impl Link {
         opened
     }
 
-    pub(crate) fn resumed(&self, object: Option<SessionObject>) -> Result<Resumed<'_>, Errno> {
-        loop {
-            let state = self.state.lock();
-            let held = object
-                .and_then(|object| state.holds.get(&object.session))
-                .is_some_and(|holds| holds.held);
-            if !held {
-                return Ok(Resumed { _locked: state });
-            }
-            let seen = self.resumes.load(Ordering::Relaxed);
-            drop(state);
-            // SAFETY: the queue and the count are valid as long as the link, and the count
-            // changes before the queue is woken.
-            let waited = unsafe {
-                sys::ftlproxy_wait_changed(self.resumed.get(), self.resumes.as_ptr(), seen)
-            };
-            if waited != 0 {
-                return Err(Errno::EINTR);
-            }
+    pub(crate) fn resumes(&self) -> u64 {
+        self.resumes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn resumed_now(
+        &self,
+        sessions: impl IntoIterator<Item = SessionId>,
+    ) -> Option<Resumed<'_>> {
+        let state = self.state.lock();
+        let waits = |session| {
+            let holds = state.holds.get(&session);
+            holds.is_some_and(|holds| holds.held || !state.sessions.has(session))
+        };
+        if sessions.into_iter().any(waits) {
+            return None;
         }
+        Some(Resumed { state })
+    }
+
+    pub(crate) fn wait_resumed(&self, seen: u64) -> Result<(), Errno> {
+        // SAFETY: the queue and the count are valid as long as the link, and the count changes
+        // before the queue is woken.
+        let waited =
+            unsafe { sys::ftlproxy_wait_changed(self.resumed.get(), self.resumes.as_ptr(), seen) };
+        if waited == 0 {
+            Ok(())
+        } else {
+            Err(Errno::EINTR)
+        }
+    }
+
+    pub(crate) fn new_share(&self) -> ShareId {
+        ShareId(self.next_share.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn region(&self) -> Option<&ShmRegion> {
@@ -719,6 +735,7 @@ impl Link {
             if holds.ack.is_some() {
                 state.prepared = state.prepared.saturating_sub(1);
             }
+            self.resume_all();
         }
         let reply = written.and_then(|written| {
             let written = usize::try_from(written).map_err(|_| Errno::EIO)?;
@@ -858,7 +875,7 @@ impl Link {
             return;
         };
         // SAFETY: the object is registered, and the link is locked.
-        unsafe { registered.object.unmap() };
+        unsafe { registered.object.unmap(object) };
         let Some(ack) = registered.acks.pop() else {
             self.warn(format_args!(
                 "no confirmation is prepared for the release of object {}",
@@ -999,7 +1016,7 @@ impl State {
         for (object, registered) in self.objects.iter() {
             if ends(object) {
                 // SAFETY: the object is registered, and the link is locked.
-                unsafe { registered.object.unmap() };
+                unsafe { registered.object.unmap(*object) };
             }
         }
     }
@@ -1108,6 +1125,18 @@ impl Buffers for InFlight {
 impl Buffers for EventBuffer {
     fn parts(&mut self) -> (&[u8], &mut [u8]) {
         (&[], &mut self.0)
+    }
+}
+
+impl share::Liveness for Resumed<'_> {
+    fn live(&self, session: SessionId) -> bool {
+        self.state.sessions.check(session).is_ok()
+    }
+}
+
+impl share::Liveness for Link {
+    fn live(&self, session: SessionId) -> bool {
+        self.check(session).is_ok()
     }
 }
 

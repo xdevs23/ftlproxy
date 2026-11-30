@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use core::mem::MaybeUninit;
+use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ftlproxy_core::drm::{close_object, GemCloseArgs, GEM_CLOSE};
 use ftlproxy_core::walk::{CallerMemory, Residence};
-use ftlproxy_guest::{shared, Shared};
+use ftlproxy_guest::share::{Home, HomeList, Homes};
+use ftlproxy_guest::{shared, NewObject, Shared};
 use ftlproxy_wire::pages::PageRun;
 use ftlproxy_wire::session::{ObjectId, Watch};
-use ftlproxy_wire::{call_len, called_len, Call, Errno, Request, SessionId, SessionObject};
+use ftlproxy_wire::{
+    call_len, called_len, Call, Errno, OutOfMemory, Request, SessionId, SessionObject,
+};
 use kernel::alloc::KVVec;
 use kernel::new_mutex;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
@@ -18,7 +22,9 @@ use kernel::rbtree::{RBTree, RBTreeNodeReservation};
 use kernel::sync::{Arc, Mutex};
 use zerocopy::IntoBytes;
 
-use crate::link::{Close, Link, Registered, ShmRegion};
+use crate::drm;
+use crate::errno::errno;
+use crate::link::{Close, Link, Registered, Resumed, ShmRegion};
 use crate::sys;
 use crate::user_pages::UserPages;
 
@@ -121,16 +127,56 @@ struct Object {
     gem: sys::drm_gem_object,
     place: Place,
     link: Arc<Link>,
-    backend: Option<SessionObject>,
-    node: Option<RBTreeNodeReservation<SessionObject, Registered>>,
-    close: Close,
+    homes: Pin<KBox<Mutex<ObjectHomes>>>,
+    created: Option<Kept>,
     used: Arc<AtomicU64>,
 }
 
+pub(crate) type ObjectHomes = Homes<HomeVec, Close>;
+
+pub(crate) struct Kept {
+    close: Close,
+    pages: Option<KBox<dyn Send>>,
+    node: Option<RBTreeNodeReservation<SessionObject, Registered>>,
+}
+
+pub(crate) struct HomeVec(KVec<Home<Kept>>);
+
+impl Deref for HomeVec {
+    type Target = [Home<Kept>];
+
+    fn deref(&self) -> &[Home<Kept>] {
+        &self.0
+    }
+}
+
+impl HomeList for HomeVec {
+    type Kept = Kept;
+
+    fn push(&mut self, home: Home<Kept>) -> Result<(), (OutOfMemory, Home<Kept>)> {
+        if self.0.reserve(1, GFP_KERNEL).is_err() {
+            return Err((OutOfMemory, home));
+        }
+        self.0
+            .push_within_capacity(home)
+            .map_err(|full| (OutOfMemory, full.0))
+    }
+}
+
 enum Place {
-    GuestRam(KBox<Pages>),
-    CallerPages(KBox<CallerPages>),
+    GuestRam(Arc<Pages>),
+    CallerPages(Arc<CallerPages>),
     Host(Pin<KBox<Mutex<Mapping>>>),
+}
+
+impl Place {
+    fn keeper(&self) -> Result<Option<KBox<dyn Send>>> {
+        Ok(match self {
+            Place::GuestRam(pages) => Some(KBox::new(pages.clone(), GFP_KERNEL)?),
+            Place::CallerPages(pages) => Some(KBox::new(pages.clone(), GFP_KERNEL)?),
+            Place::Host(_) => None,
+        })
+    }
 }
 
 struct CallerPages {
@@ -257,9 +303,14 @@ impl NewCallerObject {
             None
         };
         let objects = among.as_ref().map(|(objects, _)| objects.clone());
-        let place = Place::CallerPages(KBox::new(CallerPages { pages, objects }, GFP_KERNEL)?);
+        let place = Place::CallerPages(Arc::new(CallerPages { pages, objects }, GFP_KERNEL)?);
+        let new = NewObject {
+            size: memory.size(),
+            residence: Residence::GuestRam,
+            export_refused: None,
+        };
         // SAFETY: the caller vouches for the device.
-        let object = unsafe { ObjectRef::with_place(drm, memory.size(), place, link, used) }?;
+        let object = unsafe { ObjectRef::with_place(drm, new, place, link, used) }?;
         Ok(NewCallerObject {
             object,
             memory,
@@ -284,8 +335,14 @@ impl NewCallerObject {
 }
 
 struct Mapping {
-    offset: Option<u64>,
+    mapped: Option<Mapped>,
     releases: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Mapped {
+    home: SessionObject,
+    offset: u64,
 }
 
 pub(crate) struct RegisteredObject(NonNull<Object>);
@@ -305,25 +362,25 @@ impl ObjectRef {
     /// `drm` is a valid device of the driver.
     pub(crate) unsafe fn new(
         drm: *mut sys::drm_device,
-        size: u64,
-        residence: Residence,
+        new: NewObject,
         link: Arc<Link>,
         used: Arc<AtomicU64>,
     ) -> Result<ObjectRef> {
-        let place = match residence {
-            Residence::GuestRam => {
-                Place::GuestRam(KBox::new(Pages::allocate(size >> PAGE_SHIFT)?, GFP_KERNEL)?)
-            }
+        let place = match new.residence {
+            Residence::GuestRam => Place::GuestRam(Arc::new(
+                Pages::allocate(new.size >> PAGE_SHIFT)?,
+                GFP_KERNEL,
+            )?),
             Residence::Host => {
                 let mapping = Mapping {
-                    offset: None,
+                    mapped: None,
                     releases: 0,
                 };
                 Place::Host(KBox::pin_init(new_mutex!(mapping), GFP_KERNEL)?)
             }
         };
         // SAFETY: the caller vouches for the device.
-        unsafe { ObjectRef::with_place(drm, size, place, link, used) }
+        unsafe { ObjectRef::with_place(drm, new, place, link, used) }
     }
 
     /// # Safety
@@ -331,25 +388,27 @@ impl ObjectRef {
     /// `drm` is a valid device of the driver.
     unsafe fn with_place(
         drm: *mut sys::drm_device,
-        size: u64,
+        new: NewObject,
         place: Place,
         link: Arc<Link>,
         used: Arc<AtomicU64>,
     ) -> Result<ObjectRef> {
-        let len = usize::try_from(size).map_err(|_| ENOMEM)?;
-        let close = link.prepare_close(CLOSE_LEN, CLOSED_LEN)?;
-        let object = KBox::new(
+        let len = usize::try_from(new.size).map_err(|_| ENOMEM)?;
+        let first = KVec::with_capacity(1, GFP_KERNEL)?;
+        let homes = Homes::new(HomeVec(first), new.export_refused);
+        let homes = KBox::pin_init(new_mutex!(homes), GFP_KERNEL)?;
+        let mut object = KBox::new(
             Object {
                 gem: pin_init::zeroed(),
                 place,
                 link,
-                backend: None,
-                node: Some(RBTreeNodeReservation::new(GFP_KERNEL)?),
-                close,
+                homes,
+                created: None,
                 used,
             },
             GFP_KERNEL,
         )?;
+        object.created = Some(prepare_home(&object.link, &object.place)?);
         let object = KBox::into_raw(object);
         // SAFETY: the object is new, its size is whole pages, and its device valid. From here on
         // the reference count of the object owns its memory, which `free` releases.
@@ -357,7 +416,7 @@ impl ObjectRef {
             (*object).gem.funcs = &raw const FUNCS.0;
             sys::drm_gem_private_object_init(drm, &raw mut (*object).gem, len);
             if let Place::GuestRam(_) = (*object).place {
-                (*object).used.fetch_add(size, Ordering::Relaxed);
+                (*object).used.fetch_add(new.size, Ordering::Relaxed);
             }
             Ok(ObjectRef(NonNull::new_unchecked(object)))
         }
@@ -381,18 +440,15 @@ impl ObjectRef {
     ///
     /// Nothing else refers to the object yet.
     pub(crate) unsafe fn created(&mut self, session: SessionId, id: ObjectId) {
-        let pointer = self.0;
-        // SAFETY: nothing else refers to the object, so its backend object is the reference's to
-        // set.
-        let object = unsafe { self.0.as_mut() };
-        let backend = SessionObject {
-            session,
-            object: id,
-        };
-        object.backend = Some(backend);
-        if let Some(node) = object.node.take() {
-            let registered = Registered::new(RegisteredObject(pointer));
-            object.link.register(node.into_node(backend, registered));
+        // SAFETY: nothing else refers to the object, so its prepared home is the reference's to
+        // take.
+        let created = unsafe { self.0.as_mut() }.created.take();
+        if let Some(kept) = created {
+            let object = SessionObject {
+                session,
+                object: id,
+            };
+            let _room_reserved_in_with_place = self.keep(Home { object, kept });
         }
     }
 
@@ -414,10 +470,30 @@ impl ObjectRef {
         // SAFETY: the file is valid; the lookup takes a reference of the object.
         let gem = unsafe { sys::drm_gem_object_lookup(file, handle) };
         let gem = NonNull::new(gem).ok_or(Errno::ENOENT)?;
-        // SAFETY: the object is valid. The device creates no other kind of object, and imports
-        // none from other drivers, so every object of its files is an `Object`.
+        // SAFETY: the lookup took the reference.
+        unsafe { ObjectRef::adopt(gem) }
+    }
+
+    /// # Safety
+    ///
+    /// `gem` is a valid object, which the caller keeps from going during the call.
+    pub(crate) unsafe fn opened(gem: NonNull<sys::drm_gem_object>) -> Result<ObjectRef, Errno> {
+        // SAFETY: the caller vouches for the object, of which the `ObjectRef` owns the reference.
+        unsafe {
+            sys::drm_gem_object_get(gem.as_ptr());
+            ObjectRef::adopt(gem)
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `gem` is a valid object, and the caller hands its reference of the object over.
+    unsafe fn adopt(gem: NonNull<sys::drm_gem_object>) -> Result<ObjectRef, Errno> {
+        // SAFETY: the object is valid. Every object with the functions of the driver is an
+        // `Object`. The DRM core refuses a dma-buf of another driver, since the driver imports
+        // none, so an object without them is never one of the driver.
         if unsafe { gem.as_ref() }.funcs != &raw const FUNCS.0 {
-            // SAFETY: the lookup took the reference.
+            // SAFETY: the caller handed the reference over.
             unsafe { sys::drm_gem_object_put(gem.as_ptr()) };
             return Err(Errno::EINVAL);
         }
@@ -425,22 +501,59 @@ impl ObjectRef {
     }
 
     pub(crate) fn id(&self, session: Option<SessionId>) -> Result<ObjectId, Errno> {
-        match self.object().backend {
-            Some(backend) if Some(backend.session) == session => Ok(backend.object),
-            _ => Err(Errno::EINVAL),
-        }
+        self.object().homes.lock().id(session)
     }
 
-    pub(crate) fn backend(&self) -> Option<SessionObject> {
-        self.object().backend
+    pub(crate) fn home_for(&self, session: Option<SessionId>) -> Option<SessionObject> {
+        let object = self.object();
+        let homes = object.homes.lock();
+        homes.home_for(session, &*object.link)
+    }
+
+    pub(crate) fn with_homes<T>(&self, f: impl FnOnce(&mut ObjectHomes, &Link) -> T) -> T {
+        let object = self.object();
+        f(&mut object.homes.lock(), &object.link)
+    }
+
+    pub(crate) fn link(&self) -> &Link {
+        &self.object().link
+    }
+
+    pub(crate) fn prepare_home(&self) -> Result<Kept, Errno> {
+        let object = self.object();
+        prepare_home(&object.link, &object.place).map_err(errno)
+    }
+
+    pub(crate) fn keep(&self, mut home: Home<Kept>) -> Result<(), Errno> {
+        let object = self.object();
+        if let Some(node) = home.kept.node.take() {
+            let registered = Registered::new(RegisteredObject(self.0));
+            object
+                .link
+                .register(node.into_node(home.object, registered));
+        }
+        let added = object.homes.lock().add(home);
+        added.map_err(|(OutOfMemory, home)| {
+            object.link.unregister(home.object);
+            close(&object.link, home);
+            Errno::ENOMEM
+        })
+    }
+
+    pub(crate) fn discard(&self, kept: Kept) {
+        discard(&self.object().link, kept);
     }
 
     pub(crate) fn mmap_offset(&self) -> Result<u64> {
-        let gem = self.gem();
+        self.prepare_mmap()?;
+        // SAFETY: the offset node of the object was set up above, and remains until the object
+        // is released.
+        Ok(unsafe { sys::drm_vma_node_offset_addr(&raw mut (*self.gem()).vma_node) })
+    }
+
+    pub(crate) fn prepare_mmap(&self) -> Result {
         // SAFETY: the object is valid; the offset remains valid until the object is released.
-        kernel::error::to_result(unsafe { sys::drm_gem_create_mmap_offset(gem) })?;
-        // SAFETY: the offset node was set up above.
-        Ok(unsafe { sys::drm_vma_node_offset_addr(&raw mut (*gem).vma_node) })
+        kernel::error::to_result(unsafe { sys::drm_gem_create_mmap_offset(self.gem()) })
     }
 
     pub(crate) fn mapped(addr: u64) -> Option<(ObjectRef, u64)> {
@@ -487,6 +600,30 @@ impl Drop for ObjectRef {
     }
 }
 
+fn prepare_home(link: &Link, place: &Place) -> Result<Kept> {
+    let node = RBTreeNodeReservation::new(GFP_KERNEL)?;
+    let pages = place.keeper()?;
+    let close = link.prepare_close(CLOSE_LEN, CLOSED_LEN)?;
+    Ok(Kept {
+        close,
+        pages,
+        node: Some(node),
+    })
+}
+
+fn discard(link: &Link, kept: Kept) {
+    link.cancel_close(kept.close);
+}
+
+fn close(link: &Link, home: Home<Kept>) {
+    let Home {
+        object: SessionObject { session, object },
+        kept: Kept { close, pages, .. },
+    } = home;
+    let args = close_object(object);
+    link.send_close(close, &close_request(session, &args), pages);
+}
+
 const CLOSE_LEN: usize = call_len(size_of::<GemCloseArgs>(), 0, 0);
 
 const CLOSED_LEN: usize = called_len(size_of::<GemCloseArgs>(), 0);
@@ -509,6 +646,7 @@ unsafe impl<T> Sync for Table<T> {}
 
 static FUNCS: Table<sys::drm_gem_object_funcs> = Table(sys::drm_gem_object_funcs {
     free: Some(free),
+    open: Some(drm::object_opened),
     mmap: Some(mmap),
     vm_ops: &raw const VM_OPS.0,
     ..pin_init::zeroed()
@@ -584,7 +722,7 @@ unsafe extern "C" fn fault(vmf: *mut sys::vm_fault) -> sys::vm_fault_t {
     let Some((pfn, left)) = run else {
         return SIGBUS;
     };
-    let Ok(_resumed) = object.link.resumed(object.backend) else {
+    let Ok((_resumed, ())) = object.resumed(|_, _| ()) else {
         return SIGBUS;
     };
     // SAFETY: the mapping is a mixed map, and the pages are the object's.
@@ -602,29 +740,36 @@ unsafe fn fault_host(
     mapping: &Mutex<Mapping>,
     page: usize,
 ) -> sys::vm_fault_t {
-    let (Some(region), Some(backend)) = (object.link.region(), object.backend) else {
+    let Some(region) = object.link.region() else {
         return SIGBUS;
     };
     loop {
         let mut state = mapping.lock();
-        if state.offset.is_none() {
+        if state.mapped.is_none() {
             let releases = state.releases;
             drop(state);
-            let Ok(offset) = object.link.map_region(backend) else {
+            let Ok((resumed, home)) = object.resumed(|homes, resumed| homes.live(resumed)) else {
+                return SIGBUS;
+            };
+            drop(resumed);
+            let Some(home) = home else {
+                return SIGBUS;
+            };
+            let Ok(offset) = object.link.map_region(home) else {
                 return SIGBUS;
             };
             state = mapping.lock();
             if state.releases != releases {
                 continue;
             }
-            state.offset = Some(offset);
+            state.mapped = Some(Mapped { home, offset });
         }
         drop(state);
-        let Ok(_resumed) = object.link.resumed(Some(backend)) else {
+        let Ok((_resumed, ())) = object.resumed(|_, _| ()) else {
             return SIGBUS;
         };
         let state = mapping.lock();
-        let Some(offset) = state.offset else {
+        let Some(Mapped { offset, .. }) = state.mapped else {
             continue;
         };
         let Some((pfn, left)) = frames(region, offset, object, page) else {
@@ -666,20 +811,41 @@ unsafe fn insert(
     hit
 }
 
+impl Object {
+    fn resumed<T>(
+        &self,
+        f: impl Fn(&ObjectHomes, &Resumed<'_>) -> T,
+    ) -> Result<(Resumed<'_>, T), Errno> {
+        loop {
+            let seen = self.link.resumes();
+            {
+                let homes = self.homes.lock();
+                if let Some(resumed) = self.link.resumed_now(homes.sessions()) {
+                    let found = f(&homes, &resumed);
+                    return Ok((resumed, found));
+                }
+            }
+            self.link.wait_resumed(seen)?;
+        }
+    }
+}
+
 impl RegisteredObject {
     /// # Safety
     ///
-    /// The object is registered, as it is until its release removes it from the registry while
-    /// the link is locked, which the caller has locked.
-    pub(crate) unsafe fn unmap(&self) {
+    /// The object is registered as `home`, as it is until its release removes it from the
+    /// registry while the link is locked, which the caller has locked.
+    pub(crate) unsafe fn unmap(&self, home: SessionObject) {
         // SAFETY: the object is valid while it is registered.
         let object = unsafe { self.0.as_ref() };
         if let Place::Host(mapping) = &object.place {
             let mut state = mapping.lock();
-            state.offset = None;
             state.releases = state.releases.wrapping_add(1);
-            // SAFETY: the object is valid, and so is its device.
-            unsafe { sys::ftlproxy_gem_unmap_user((&raw const object.gem).cast_mut()) };
+            if state.mapped.is_some_and(|mapped| mapped.home == home) {
+                state.mapped = None;
+                // SAFETY: the object is valid, and so is its device.
+                unsafe { sys::ftlproxy_gem_unmap_user((&raw const object.gem).cast_mut()) };
+            }
         }
     }
 
@@ -695,11 +861,15 @@ impl RegisteredObject {
 unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
     let object = gem.cast::<Object>();
     // SAFETY: the object is an `Object` from `ObjectRef::with_place`, and this is its release. It
-    // leaves the registry of its link and the objects of memory of the caller of its file first.
-    // Its parts are read out once each, and its memory is freed without them.
-    let (size, place, link, backend, node, close, used) = unsafe {
-        if let Some(backend) = (*object).backend {
-            (*object).link.unregister(backend);
+    // leaves the registry of its link under each of its homes and the objects of memory of the
+    // caller of its file first. Its parts are read out once each, and its memory is freed without
+    // them.
+    let (size, place, link, homes, share, created, used) = unsafe {
+        let empty = Homes::new(HomeVec(KVec::new()), None);
+        let homes = core::mem::replace(&mut *(*object).homes.lock(), empty);
+        let (homes, share) = homes.into_parts();
+        for home in homes.iter() {
+            (*object).link.unregister(home.object);
         }
         if let Place::CallerPages(pages) = &(*object).place {
             if let Some(objects) = &pages.objects {
@@ -712,29 +882,29 @@ unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
             (*gem).size,
             ptr::read(&raw const (*object).place),
             ptr::read(&raw const (*object).link),
-            ptr::read(&raw const (*object).backend),
-            ptr::read(&raw const (*object).node),
-            ptr::read(&raw const (*object).close),
+            homes,
+            share,
+            ptr::read(&raw const (*object).created),
             ptr::read(&raw const (*object).used),
         );
         drop(KBox::<MaybeUninit<Object>>::from_raw(object.cast()));
         parts
     };
-    drop(node);
-    let held: Option<KBox<dyn Send>> = match place {
-        Place::GuestRam(pages) => {
-            used.fetch_sub(size as u64, Ordering::Relaxed);
-            Some(pages)
-        }
-        Place::CallerPages(pages) => Some(pages),
-        Place::Host(_) => None,
-    };
-    match backend {
-        Some(SessionObject { session, object }) => {
-            let args = close_object(object);
-            let request = close_request(session, &args);
-            link.send_close(close, &request, held);
-        }
-        None => link.cancel_close(close),
+    if let Place::GuestRam(_) = place {
+        used.fetch_sub(size as u64, Ordering::Relaxed);
+    }
+    drop(place);
+    if let Some(kept) = created {
+        discard(&link, kept);
+    }
+    for home in homes.0 {
+        close(&link, home);
+    }
+    if let Some(share) = share {
+        let release = Request::ReleaseShare {
+            exporter: share.exporter,
+            share: share.id,
+        };
+        link.send_close(share.release, &release, None);
     }
 }

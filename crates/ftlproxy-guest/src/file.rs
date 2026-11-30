@@ -11,10 +11,12 @@
 //! the fences of its work are.
 
 use ftlproxy_core::driver::DriverState;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Residence};
+use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
 use ftlproxy_vm::{Bindings, List};
 use ftlproxy_wire::session::{Fence, ObjectId, QueueId, VmId};
 use ftlproxy_wire::{Buffer, Errno, OutOfMemory, SessionId};
+
+use crate::NewObject;
 
 /// The objects and syncobjs of the guest file whose ioctl runs, and its VMs.
 pub trait File {
@@ -33,25 +35,25 @@ pub trait File {
     /// Fails with the error number of the signal that ended the wait.
     fn serialize(&mut self) -> Result<(), Errno>;
 
+    /// The id of the object `handle` in the session of the file.
+    ///
     /// # Errors
     ///
-    /// Fails with `ENOENT` for a handle that does not exist, and with `EINVAL` for an object of
-    /// another session.
+    /// Fails with `ENOENT` for a handle that does not exist, and with `EINVAL` for an object
+    /// without a home in the session of the file.
     fn object(&mut self, handle: u32) -> Result<ObjectId, Errno>;
 
     /// The object with the id `id` that the call retains since [`File::object`] returned it, as the
     /// binding records have it.
     fn held(&mut self, id: ObjectId) -> Option<Object<Self>>;
 
+    /// Allocates the object `new` that the call creates, and appends the pages of an object in
+    /// guest RAM to `pages`.
+    ///
     /// # Errors
     ///
     /// Fails with `ENOMEM` without memory for the object, its pages or its entry.
-    fn allocate<B: Buffer>(
-        &mut self,
-        size: u64,
-        residence: Residence,
-        pages: &mut B,
-    ) -> Result<(), Errno>;
+    fn allocate<B: Buffer>(&mut self, new: NewObject, pages: &mut B) -> Result<(), Errno>;
 
     /// Records that the backend created the object that the call allocated, with the id `id`.
     /// From here on, the object is closed on the backend when it goes.

@@ -1,31 +1,100 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use core::ops::Deref;
+use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use ftlproxy_core::driver::DriverState;
 use ftlproxy_core::walk::{CallerMemory, MemoryObject, Queue, Residence};
-use ftlproxy_guest::{CallerObject, File, Submitted, shared};
+use ftlproxy_guest::share::{Home, HomeList, Homes};
+use ftlproxy_guest::{CallerObject, File, NewObject, Submitted, shared};
 use ftlproxy_wire::pages::{self, PageRun};
 use ftlproxy_wire::session::{Fence, ObjectId, QueueId};
-use ftlproxy_wire::{Buffer, Errno, SessionId};
+use ftlproxy_wire::{Buffer, Errno, OutOfMemory, SessionId, SessionObject};
 
+use super::CREATOR;
 use crate::tests::Vms;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(super) struct TestObject {
-    pub(super) id: ObjectId,
+    homes: RefCell<Homes<HomeVec, ()>>,
     pages: Option<Rc<CallerMemory>>,
 }
 
 pub(super) type Ref = Rc<TestObject>;
 
+impl TestObject {
+    fn new(
+        home: SessionObject,
+        export_refused: Option<Errno>,
+        pages: Option<Rc<CallerMemory>>,
+    ) -> Ref {
+        let mut homes = Homes::new(HomeVec(Vec::new()), export_refused);
+        homes
+            .add(Home {
+                object: home,
+                kept: (),
+            })
+            .unwrap();
+        Rc::new(TestObject {
+            homes: RefCell::new(homes),
+            pages,
+        })
+    }
+
+    pub(super) fn id(&self, session: SessionId) -> Result<ObjectId, Errno> {
+        self.homes.borrow().id(Some(session))
+    }
+
+    pub(super) fn homes(&self) -> RefMut<'_, Homes<HomeVec, ()>> {
+        self.homes.borrow_mut()
+    }
+}
+
+impl PartialEq for TestObject {
+    fn eq(&self, other: &TestObject) -> bool {
+        core::ptr::eq(self, other)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct HomeVec(Vec<Home<()>>);
+
+impl Deref for HomeVec {
+    type Target = [Home<()>];
+
+    fn deref(&self) -> &[Home<()>] {
+        &self.0
+    }
+}
+
+impl HomeList for HomeVec {
+    type Kept = ();
+
+    fn push(&mut self, home: Home<()>) -> Result<(), (OutOfMemory, Home<()>)> {
+        self.0.push(home);
+        Ok(())
+    }
+}
+
+/// The session of a guest file, which the file that a setup starts with has.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Session(pub(super) SessionId);
+
+impl Default for Session {
+    fn default() -> Session {
+        Session(CREATOR)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct GuestFile {
+    pub(super) session: Session,
     pub(super) vms: Vms<Ref>,
     pub(super) handles: BTreeMap<u32, (Ref, u64)>,
     pub(super) held: Vec<Ref>,
-    allocated: Option<(u64, Option<ObjectId>)>,
+    allocated: Option<(NewObject, Option<ObjectId>)>,
     pub(super) pins: Vec<Weak<CallerMemory>>,
     pub(super) pin_failure: Option<Errno>,
     of_memory: Vec<Weak<TestObject>>,
@@ -56,6 +125,20 @@ pub(super) fn user_pages(count: u64) -> Vec<PageRun> {
 }
 
 impl GuestFile {
+    pub(super) fn of(session: SessionId) -> GuestFile {
+        GuestFile {
+            session: Session(session),
+            ..GuestFile::default()
+        }
+    }
+
+    pub(super) fn insert(&mut self, object: Ref, size: u64) -> u32 {
+        let handle = u32::try_from(self.handles.len()).unwrap() + 1;
+        let replaced = self.handles.insert(handle, (object, size));
+        assert!(replaced.is_none(), "handle {handle} is new");
+        handle
+    }
+
     pub(super) fn pinned(&self) -> Vec<CallerMemory> {
         self.pins
             .iter()
@@ -80,26 +163,24 @@ impl File for GuestFile {
 
     fn object(&mut self, handle: u32) -> Result<ObjectId, Errno> {
         let (object, _) = self.handles.get(&handle).ok_or(Errno::ENOENT)?;
+        let id = object.id(self.session.0)?;
         self.held.push(object.clone());
-        Ok(object.id)
+        Ok(id)
     }
 
     fn held(&mut self, id: ObjectId) -> Option<Ref> {
-        self.held.iter().find(|object| object.id == id).cloned()
+        let session = self.session.0;
+        let mut held = self.held.iter();
+        held.find(|object| object.id(session) == Ok(id)).cloned()
     }
 
-    fn allocate<B: Buffer>(
-        &mut self,
-        size: u64,
-        residence: Residence,
-        list: &mut B,
-    ) -> Result<(), Errno> {
-        assert!(self.allocated.replace((size, None)).is_none());
+    fn allocate<B: Buffer>(&mut self, new: NewObject, list: &mut B) -> Result<(), Errno> {
+        assert!(self.allocated.replace((new, None)).is_none());
         let run = PageRun {
             addr: PAGES,
-            len: size,
+            len: new.size,
         };
-        match residence {
+        match new.residence {
             Residence::GuestRam => pages::push(list, &[run]).map_err(|_| Errno::ENOMEM),
             Residence::Host => Ok(()),
         }
@@ -120,7 +201,7 @@ impl File for GuestFile {
             let pinned = object.pages.as_ref().unwrap();
             if let Some(shared) = shared(pinned.addr(), pinned.size(), memory).filter(|s| s.whole) {
                 let mapped = MemoryObject {
-                    object: object.id.0,
+                    object: object.id(self.session.0)?.0,
                     offset: shared.offset,
                 };
                 self.mapped.push((memory, mapped));
@@ -141,14 +222,15 @@ impl File for GuestFile {
     fn memory_created(
         &mut self,
         pinned: Rc<CallerMemory>,
-        _: SessionId,
+        session: SessionId,
         id: ObjectId,
     ) -> Result<(), Errno> {
         let memory = *pinned;
-        let object = Rc::new(TestObject {
-            id,
-            pages: Some(pinned),
-        });
+        let home = SessionObject {
+            session,
+            object: id,
+        };
+        let object = TestObject::new(home, None, Some(pinned));
         self.of_memory.push(Rc::downgrade(&object));
         self.held.push(object);
         let mapped = MemoryObject {
@@ -175,15 +257,13 @@ impl File for GuestFile {
     }
 
     fn handle(&mut self) -> Result<u32, Errno> {
-        let (size, id) = self.allocated.take().unwrap();
-        let handle = u32::try_from(self.handles.len()).unwrap() + 1;
-        let object = Rc::new(TestObject {
-            id: id.unwrap(),
-            pages: None,
-        });
-        let replaced = self.handles.insert(handle, (object, size));
-        assert!(replaced.is_none(), "handle {handle} is new");
-        Ok(handle)
+        let (new, id) = self.allocated.take().unwrap();
+        let home = SessionObject {
+            session: self.session.0,
+            object: id.unwrap(),
+        };
+        let object = TestObject::new(home, new.export_refused, None);
+        Ok(self.insert(object, new.size))
     }
 
     fn mmap_offset(&mut self, handle: u32) -> Result<u64, Errno> {

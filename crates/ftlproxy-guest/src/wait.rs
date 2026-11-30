@@ -102,7 +102,9 @@ pub trait Waits {
 
     /// The object that a mapping of the caller maps at `addr`, or the object of memory of the
     /// caller that the file maps in place of the memory at `addr`, and the offset of `addr` in it,
-    /// if the object has the value there, as [`Watch::fits`] checks.
+    /// if the object has the value there, as [`Watch::fits`] checks. The object is the host object
+    /// in the session of the file if it has one there, and else one in another session that the
+    /// host has, as an object that files share has.
     ///
     /// The backend brings what work wrote into an object of memory of the caller back while the
     /// process may read the memory: the hold of the session removes the mappings of objects of

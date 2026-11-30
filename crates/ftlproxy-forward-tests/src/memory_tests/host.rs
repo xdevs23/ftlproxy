@@ -1,32 +1,62 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use core::num::NonZeroU64;
+use std::collections::{BTreeMap, BTreeSet};
 
+use ftlproxy_guest::share::Liveness;
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{Backend, Wait, Waits};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::pages::{Entries, PageRun};
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{Executed, Fence, WatchId};
-use ftlproxy_wire::{Called, Errno, Reply, Request, RequestId, SessionId, SessionObject};
+use ftlproxy_wire::session::{Executed, Fence, ObjectId, WatchId};
+use ftlproxy_wire::{Called, Errno, Reply, Request, RequestId, SessionId, SessionObject, ShareId};
 use ftlproxy_xe::nr::GEM_MMAP_OFFSET;
 use ftlproxy_xe::testing::{
     EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, GEM_CREATE, VM_BIND, VM_CREATE, VM_DESTROY,
 };
 use zerocopy::FromBytes;
 
+use super::file::{Ref, Session};
 use super::{FIRST_ID, POINT, QUEUE, VM, queue_id};
 
 pub(super) struct Sent {
+    pub(super) session: SessionId,
     pub(super) args: Vec<u8>,
     pub(super) segments: Vec<Vec<u8>>,
     pub(super) pages: Vec<Vec<PageRun>>,
     pub(super) wait: Wait,
 }
 
+/// A request of the guest that shares an object between sessions.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Shared {
+    Export(SessionObject, ShareId, Wait),
+    Import(SessionId, ShareId, Wait),
+    Release(SessionId, ShareId),
+}
+
+/// The sessions that the host has: every one that it did not lose.
+#[derive(Default)]
+pub(super) struct Lost(pub(super) BTreeSet<SessionId>);
+
+impl Liveness for Lost {
+    fn live(&self, session: SessionId) -> bool {
+        !self.0.contains(&session)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Host {
+    pub(super) session: Session,
+    pub(super) lost: Lost,
     pub(super) sent: Vec<Sent>,
+    pub(super) shared: Vec<Shared>,
+    shares: BTreeMap<ShareId, SessionObject>,
+    imported: BTreeSet<(SessionId, ShareId)>,
+    pub(super) share_failure: Option<Errno>,
+    pub(super) mapping: Option<(u64, Ref)>,
+    pub(super) watched: Vec<Target>,
     objects: u32,
     pub(super) failure: Option<Errno>,
     pub(super) failing: Option<u32>,
@@ -39,7 +69,12 @@ pub(super) struct Host {
 
 impl Backend for Host {
     fn session(&mut self) -> Result<SessionId, Errno> {
-        Ok(SessionId(4))
+        let session = self.session.0;
+        if self.lost.live(session) {
+            Ok(session)
+        } else {
+            Err(Errno::ECANCELED)
+        }
     }
 
     fn call(
@@ -50,11 +85,24 @@ impl Backend for Host {
     ) -> Result<Reply<&mut [u8]>, Errno> {
         self.request.clear();
         request.encode(RequestId(1), &mut self.request).unwrap();
-        let (id, Request::Call(call)) = Request::decode(&mut self.request).unwrap() else {
-            panic!("only calls reach this host");
+        let (id, request) = Request::decode(&mut self.request).unwrap();
+        let call = match request {
+            Request::Call(call) => call,
+            Request::Export { object, share } => {
+                self.shared.push(Shared::Export(object, share, wait));
+                let reply = self.export(object, share);
+                return Ok(self.reply(id, &reply));
+            }
+            Request::Import { session, share } => {
+                self.shared.push(Shared::Import(session, share, wait));
+                let reply = self.import(session, share);
+                return Ok(self.reply(id, &reply));
+            }
+            _ => panic!("only calls and shares reach this host"),
         };
         let mut args = call.args.to_vec();
         let sent = Sent {
+            session: call.session,
             args: args.clone(),
             segments: Segments::new(call.segments)
                 .map(|segment| segment.unwrap().to_vec())
@@ -116,36 +164,76 @@ impl Backend for Host {
     }
 }
 
+impl Host {
+    fn export(&mut self, object: SessionObject, share: ShareId) -> Reply<&'static [u8]> {
+        if let Some(refused) = self.share_failure {
+            return Reply::Failed(refused);
+        }
+        if self.shares.insert(share, object).is_some() {
+            return Reply::Failed(Errno::EEXIST);
+        }
+        Reply::Done
+    }
+
+    fn import(&mut self, session: SessionId, share: ShareId) -> Reply<&'static [u8]> {
+        if let Some(refused) = self.share_failure {
+            return Reply::Failed(refused);
+        }
+        if !self.shares.contains_key(&share) {
+            return Reply::Failed(Errno::ENOENT);
+        }
+        if !self.imported.insert((session, share)) {
+            return Reply::Failed(Errno::EEXIST);
+        }
+        let object = ObjectId::new(FIRST_ID + self.objects).unwrap();
+        self.objects += 1;
+        Reply::Imported { object }
+    }
+
+    fn reply(&mut self, id: RequestId, reply: &Reply<&[u8]>) -> Reply<&mut [u8]> {
+        self.reply.clear();
+        reply.encode(id, &mut self.reply).unwrap();
+        Reply::decode(&mut self.reply).unwrap().1
+    }
+}
+
+/// The error number with which the host refuses every watch, which ends a wait at its first one.
+pub(super) const WATCH_REFUSED: Errno = Errno::EBUSY;
+
 impl Waits for Host {
     fn opened(&mut self) -> Result<Option<SessionId>, Errno> {
-        unreachable!("the tests wait for no user fence")
+        Ok(Some(self.session.0))
     }
 
     fn woken(&mut self) -> u64 {
-        unreachable!("the tests wait for no user fence")
+        0
     }
 
     fn sleep(&mut self, _: u64, _: u64) -> Slept {
-        unreachable!("the tests wait for no user fence")
+        unreachable!("a wait ends at its first watch, which the host refuses")
     }
 
-    fn ticks(&mut self, _: i64, _: bool) -> u64 {
-        unreachable!("the tests wait for no user fence")
+    fn ticks(&mut self, timeout: i64, _: bool) -> u64 {
+        timeout.unsigned_abs()
     }
 
-    fn mapped(&mut self, _: u64) -> Option<(SessionObject, u64)> {
-        unreachable!("the tests wait for no user fence")
+    fn mapped(&mut self, addr: u64) -> Option<(SessionObject, u64)> {
+        let (start, object) = self.mapping.as_ref()?;
+        let offset = addr.checked_sub(*start)?;
+        let home = object.homes().home_for(Some(self.session.0), &self.lost)?;
+        Some((home, offset))
     }
 
-    fn watch(&mut self, _: Target) -> Result<WatchId, Errno> {
-        unreachable!("the tests wait for no user fence")
+    fn watch(&mut self, target: Target) -> Result<WatchId, Errno> {
+        self.watched.push(target);
+        Err(WATCH_REFUSED)
     }
 
     fn state(&mut self, _: SessionId, _: WatchId) -> Option<WatchState> {
-        unreachable!("the tests wait for no user fence")
+        unreachable!("the host starts no watch")
     }
 
     fn cancel(&mut self, _: SessionId, _: WatchId) {
-        unreachable!("the tests wait for no user fence")
+        unreachable!("the host starts no watch")
     }
 }

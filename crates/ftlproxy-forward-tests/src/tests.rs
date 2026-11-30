@@ -10,8 +10,8 @@ use ftlproxy_core::rewrite::ClockId;
 use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{
-    Backend, CallerObject, Facts, Fault, File, Submitted, UserMemory, Vm, VmMap, Wait, Waits,
-    forward,
+    Backend, CallerObject, Facts, Fault, File, NewObject, Submitted, UserMemory, Vm, VmMap, Wait,
+    Waits, forward,
 };
 use ftlproxy_vm::{Bindings, Mapping};
 
@@ -270,12 +270,7 @@ impl File for Empty {
         unreachable!("a query names no object")
     }
 
-    fn allocate<B: Buffer>(
-        &mut self,
-        _: u64,
-        _: ftlproxy_core::walk::Residence,
-        _: &mut B,
-    ) -> Result<(), Errno> {
+    fn allocate<B: Buffer>(&mut self, _: NewObject, _: &mut B) -> Result<(), Errno> {
         unreachable!("a query creates no object")
     }
 

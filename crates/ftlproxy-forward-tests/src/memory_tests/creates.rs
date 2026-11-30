@@ -8,7 +8,7 @@ use ftlproxy_xe::nr::GEM_MMAP_OFFSET;
 use ftlproxy_xe::testing::GEM_CREATE;
 
 use super::file::PAGES;
-use super::{FIRST_ID, Setup, gem_create, id};
+use super::{CREATOR, FIRST_ID, Setup, gem_create, id};
 
 #[test]
 fn a_write_back_object_in_system_memory_lives_in_guest_ram_under_a_handle() {
@@ -24,7 +24,7 @@ fn a_write_back_object_in_system_memory_lives_in_guest_ram_under_a_handle() {
     );
     assert_eq!(sent.wait, Wait::Killable);
     let (object, size) = &setup.file.handles[&handle];
-    assert_eq!((object.id, *size), (id(FIRST_ID), 0x3000));
+    assert_eq!((object.id(CREATOR), *size), (Ok(id(FIRST_ID)), 0x3000));
     assert_eq!(setup.file.serialized, 0, "a create changes no VM");
     assert_ne!(
         handle, FIRST_ID,

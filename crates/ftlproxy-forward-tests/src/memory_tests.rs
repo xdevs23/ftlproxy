@@ -5,8 +5,8 @@ use core::num::NonZeroU64;
 use ftlproxy_guest::{UserMemory, forward};
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
-use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{ObjectId, QueueId, VmId};
+use ftlproxy_wire::{Errno, SessionId};
 use ftlproxy_xe::testing::{GEM_CREATE, VM_CREATE};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
@@ -19,18 +19,31 @@ mod creates;
 mod execs;
 mod file;
 mod host;
+mod shares;
 mod userptr;
 
 const FIRST_ID: u32 = 100;
 const VM: u32 = 7;
 const QUEUE: u32 = 9;
 const POINT: u64 = 3;
+const CREATOR: SessionId = SessionId(4);
+const IMPORTER: SessionId = SessionId(5);
 
 struct Setup {
     host: Host,
     file: GuestFile,
+    importer: GuestFile,
+    shares: u64,
     memory: Memory,
     page_size: NonZeroU64,
+}
+
+/// The guest file whose ioctl runs: the one that a setup starts with, or the one of another
+/// session, which imports what the first one shares.
+#[derive(Clone, Copy)]
+enum Caller {
+    Creator,
+    Importer,
 }
 
 impl Setup {
@@ -38,18 +51,36 @@ impl Setup {
         Setup {
             host: Host::default(),
             file: GuestFile::default(),
+            importer: GuestFile::of(IMPORTER),
+            shares: 0,
             memory: Memory(vec![0; 0x1000]),
             page_size: GUEST_PAGE_SIZE,
         }
     }
 
     fn forward<T: IntoBytes + FromBytes>(&mut self, nr: u32, args: &mut T) -> Result<(), Errno> {
+        self.forward_by(Caller::Creator, nr, args)
+    }
+
+    fn forward_by<T: IntoBytes + FromBytes>(
+        &mut self,
+        caller: Caller,
+        nr: u32,
+        args: &mut T,
+    ) -> Result<(), Errno> {
         let Setup {
             host,
             file,
+            importer,
             memory,
             page_size,
+            ..
         } = self;
+        let file = match caller {
+            Caller::Creator => file,
+            Caller::Importer => importer,
+        };
+        host.session = file.session;
         let args = args.as_mut_bytes();
         let mut guest = Guest {
             now: 0,
@@ -87,16 +118,20 @@ impl Setup {
         let mappings = self.file.vms[&VmId::new(vm).unwrap()].bindings.mappings();
         mappings
             .iter()
-            .map(|m| m.object.as_ref().map(|object| object.id))
+            .map(|m| m.object.as_ref().map(|object| object.id(CREATOR).unwrap()))
             .collect()
     }
 
     fn vm(&mut self, flags: u32) -> u32 {
+        self.vm_of(Caller::Creator, flags)
+    }
+
+    fn vm_of(&mut self, caller: Caller, flags: u32) -> u32 {
         let mut create = DrmXeVmCreate {
             flags,
             ..Default::default()
         };
-        self.forward(VM_CREATE, &mut create).unwrap();
+        self.forward_by(caller, VM_CREATE, &mut create).unwrap();
         create.vm_id
     }
 }

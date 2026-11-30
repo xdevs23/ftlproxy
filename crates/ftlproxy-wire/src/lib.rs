@@ -121,6 +121,8 @@ impl Errno {
     pub const EINTR: Errno = Errno::known(linux::EINTR);
     /// I/O error.
     pub const EIO: Errno = Errno::known(linux::EIO);
+    /// Try again: a state that another call is about to change.
+    pub const EAGAIN: Errno = Errno::known(linux::EAGAIN);
     /// Out of memory.
     pub const ENOMEM: Errno = Errno::known(linux::ENOMEM);
     /// Device or resource busy: a watch of that id runs.

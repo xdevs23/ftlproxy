@@ -8,11 +8,11 @@ use core::ops::{Deref, DerefMut};
 
 use ftlproxy_core::driver::DriverState;
 use ftlproxy_core::rewrite::ClockId;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Residence};
+use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{
-    forward, Backend, CallerObject, Facts, Fault, File, Submitted, UserMemory, Vm, VmMap, Wait,
-    Waits,
+    forward, Backend, CallerObject, Facts, Fault, File, NewObject, Submitted, UserMemory, Vm,
+    VmMap, Wait, Waits,
 };
 use ftlproxy_uapi_xe::{DrmXeDeviceQuery, DRM_XE_DEVICE_QUERY_CONFIG};
 use ftlproxy_vendors::Vendor;
@@ -158,12 +158,7 @@ impl File for NoFile {
         None
     }
 
-    fn allocate<B: Buffer>(
-        &mut self,
-        _size: u64,
-        _residence: Residence,
-        _pages: &mut B,
-    ) -> Result<(), Errno> {
+    fn allocate<B: Buffer>(&mut self, _new: NewObject, _pages: &mut B) -> Result<(), Errno> {
         Err(Errno::ENOMEM)
     }
 

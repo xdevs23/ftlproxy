@@ -38,6 +38,19 @@ pub trait Files: Send + Sync + 'static {
     /// Handles the ioctl `nr` of `file`.
     fn ioctl(&self, file: &Self::File, drm_file: DrmFile<'_>, nr: u32, args: &mut [u8]) -> Result;
 
+    /// Readies the object `handle` of `file` to leave it as a dma-buf, which the DRM core makes
+    /// once this returns. An error fails the export.
+    fn exporting(&self, file: &Self::File, drm_file: DrmFile<'_>, handle: u32) -> Result;
+
+    /// Readies `object` for `file`, which gets a handle of it, as the file that created it or as
+    /// another one that imports it. An error fails the handle.
+    fn object_opened(
+        &self,
+        file: &Self::File,
+        drm_file: DrmFile<'_>,
+        object: NonNull<sys::drm_gem_object>,
+    ) -> Result;
+
     /// Ends `file`, which userspace closed.
     fn close(&self, file: &Self::File);
 }
@@ -125,7 +138,7 @@ unsafe fn alloc<F: Files>(
     let allocated = from_err_ptr(unsafe {
         sys::__drm_dev_alloc(
             parent,
-            &raw const (*driver).raw,
+            &raw const (*driver).head.raw,
             size_of::<sys::drm_device>(),
             0,
         )
@@ -171,9 +184,18 @@ unsafe fn alloc<F: Files>(
     Ok(drm)
 }
 
+type ObjectOpened =
+    unsafe fn(*mut sys::drm_device, *mut sys::drm_file, NonNull<sys::drm_gem_object>) -> c_int;
+
+#[repr(C)]
+struct Head {
+    raw: sys::drm_driver,
+    object_opened: ObjectOpened,
+}
+
 #[repr(C)]
 struct Driver<F: Files> {
-    raw: sys::drm_driver,
+    head: Head,
     ioctls: KVec<sys::drm_ioctl_desc>,
     commands: &'static [Ioctl],
     mode_config: sys::drm_mode_config_funcs,
@@ -205,6 +227,7 @@ impl<F: Files> Driver<F> {
             ioctls: ioctls.as_ptr(),
             open: Some(open::<F>),
             postclose: Some(postclose::<F>),
+            prime_handle_to_fd: Some(prime_handle_to_fd::<F>),
             // SAFETY: the shim has no precondition.
             fops: unsafe { sys::ftlproxy_gem_fops() },
             name: name.as_char_ptr().cast_mut(),
@@ -216,7 +239,10 @@ impl<F: Files> Driver<F> {
         };
         Ok(KBox::new(
             Self {
-                raw,
+                head: Head {
+                    raw,
+                    object_opened: object_opened_by::<F>,
+                },
                 ioctls,
                 commands,
                 mode_config: sys::drm_mode_config_funcs {
@@ -257,6 +283,18 @@ impl<F: Files> Driver<F> {
         // SAFETY: the driver of the device is the `raw` part at the start of a `Driver<F>`, which
         // lives as long as the device.
         unsafe { &*(*drm).driver.cast::<Self>() }
+    }
+
+    /// # Safety
+    ///
+    /// `drm` is a valid device that `alloc` allocated with files `F`, and `file` one of its open
+    /// files.
+    unsafe fn file<'a>(
+        drm: *const sys::drm_device,
+        file: *mut sys::drm_file,
+    ) -> (&'a Self, &'a F::File) {
+        // SAFETY: the caller vouches for the device, and for the file, whose state `open` stored.
+        unsafe { (Driver::of(drm), &*(*file).driver_priv.cast::<F::File>()) }
     }
 }
 
@@ -303,12 +341,7 @@ unsafe extern "C" fn call<F: Files, const INDEX: usize>(
     file: *mut sys::drm_file,
 ) -> c_int {
     // SAFETY: the file is open, so `open` stored its state, and its device has the driver.
-    let (driver, state) = unsafe {
-        (
-            Driver::<F>::of(drm),
-            &*(*file).driver_priv.cast::<F::File>(),
-        )
-    };
+    let (driver, state) = unsafe { Driver::<F>::file(drm, file) };
     let ioctl = driver.commands[INDEX];
     // SAFETY: the DRM core copied in at least as many bytes as the command of the table entry
     // encodes, and owns them until the call returns.
@@ -319,6 +352,69 @@ unsafe extern "C" fn call<F: Files, const INDEX: usize>(
         ioctl: PhantomData,
     };
     match driver.files.ioctl(state, drm_file, ioctl.nr, args) {
+        Ok(()) => 0,
+        Err(error) => error.to_errno(),
+    }
+}
+
+unsafe extern "C" fn prime_handle_to_fd<F: Files>(
+    drm: *mut sys::drm_device,
+    file: *mut sys::drm_file,
+    handle: u32,
+    flags: u32,
+    fd: *mut c_int,
+) -> c_int {
+    // SAFETY: the DRM core exports from an open file of a device of the driver.
+    let (driver, state) = unsafe { Driver::<F>::file(drm, file) };
+    let drm_file = DrmFile {
+        drm,
+        file,
+        ioctl: PhantomData,
+    };
+    if let Err(error) = driver.files.exporting(state, drm_file, handle) {
+        return error.to_errno();
+    }
+    // SAFETY: the device and the file are valid while their ioctl runs, and the DRM core passes
+    // the descriptor to fill.
+    unsafe { sys::drm_gem_prime_handle_to_fd(drm, file, handle, flags, fd) }
+}
+
+/// # Safety
+///
+/// `object` is a valid object of a device that `alloc` allocated, and `file` an open file of the
+/// device.
+pub(crate) unsafe extern "C" fn object_opened(
+    object: *mut sys::drm_gem_object,
+    file: *mut sys::drm_file,
+) -> c_int {
+    let Some(object) = NonNull::new(object) else {
+        return EINVAL.to_errno();
+    };
+    // SAFETY: the caller vouches for the object and its device, whose driver is the `head` at the
+    // start of a `Driver`, which lives as long as the device.
+    unsafe {
+        let drm = (*object.as_ptr()).dev;
+        let head = (*drm).driver.cast::<Head>();
+        ((*head).object_opened)(drm, file, object)
+    }
+}
+
+/// # Safety
+///
+/// As for [`object_opened`], with a device that `alloc` allocated with files `F`.
+unsafe fn object_opened_by<F: Files>(
+    drm: *mut sys::drm_device,
+    file: *mut sys::drm_file,
+    object: NonNull<sys::drm_gem_object>,
+) -> c_int {
+    // SAFETY: the caller vouches for the device and the file.
+    let (driver, state) = unsafe { Driver::<F>::file(drm, file) };
+    let drm_file = DrmFile {
+        drm,
+        file,
+        ioctl: PhantomData,
+    };
+    match driver.files.object_opened(state, drm_file, object) {
         Ok(()) => 0,
         Err(error) => error.to_errno(),
     }

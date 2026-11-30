@@ -42,7 +42,7 @@ quiet_cmd_ftlproxy_bindgen = BINDGEN $@
 	--allowlist-function 'arch_io_(reserve|free)_memtype_wc' \
 	--allowlist-function 'wait_for_completion_(interruptible|killable|killable_timeout)|complete_all' \
 	--allowlist-function 'drm_gem_(private_object_init|object_release|object_lookup)' \
-	--allowlist-function 'drm_gem_(handle_create|create_mmap_offset|vm_open|vm_close)' \
+	--allowlist-function 'drm_gem_(handle_create|create_mmap_offset|vm_open|vm_close|prime_handle_to_fd)' \
 	--allowlist-function '__register_virtio_driver|unregister_virtio_driver|virtio_reset_device' \
 	--allowlist-function 'virtio_device_shutdown' \
 	--allowlist-function 'virtqueue_(add_sgs|kick|get_buf|detach_unused_buf)' \

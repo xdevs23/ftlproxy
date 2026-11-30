@@ -99,6 +99,8 @@ pub struct NewObject {
     pub size: u64,
     /// Where its pages are.
     pub residence: Residence,
+    /// The error number with which the driver refuses to export it as a dma-buf, if it refuses.
+    pub export_refused: Option<Errno>,
 }
 
 /// A user fence: the value that a call writes to the address once it succeeded.
@@ -332,13 +334,20 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
         let intents = &mut self.intents;
         match name {
             Name::NewObject {
-                size, residence, ..
+                size,
+                residence,
+                export_refused,
+                ..
             } => {
                 if !size.is_multiple_of(self.page_size.get()) {
                     return Err(Errno::EINVAL);
                 }
                 intents.changes = true;
-                intents.new = Some(New::Object(NewObject { size, residence }));
+                intents.new = Some(New::Object(NewObject {
+                    size,
+                    residence,
+                    export_refused,
+                }));
             }
             Name::Object => *field = self.file.object(*field)?.get(),
             Name::ClosedObject => return Err(Errno::EINVAL),

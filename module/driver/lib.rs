@@ -14,6 +14,7 @@ mod gem;
 mod link;
 pub mod pci_driver;
 mod queue;
+mod share;
 mod sys;
 mod user_pages;
 mod workqueue;

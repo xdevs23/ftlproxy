@@ -11,8 +11,8 @@
 //! the guest and the buffers through the traits here. [`session`] contains the sessions of a link
 //! and of each guest file, [`file`](mod@file) the rest of the state of a guest file, and
 //! [`request`] the state of one request. [`timeline`] tracks the points of the work of a queue up
-//! to the one that completed, and [`wait`] runs the waits for user fences, with their watches on
-//! the host.
+//! to the one that completed, [`wait`] runs the waits for user fences, with their watches on the
+//! host, and [`share`] gives an object that files share a host object in the session of each.
 //!
 //! The vendor crate implements the [`Driver`] of a vendor. [`forward`] reads from the driver which
 //! ioctls to forward, which ioctls the guest handles itself, and how the guest rewrites the data
@@ -50,6 +50,7 @@ mod marshal;
 pub mod request;
 pub mod rewrite;
 pub mod session;
+pub mod share;
 pub mod timeline;
 pub mod wait;
 
@@ -153,7 +154,7 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
     } = marshalled;
     let mut pages = B::default();
     match intents.new {
-        Some(New::Object(new)) => file.allocate(new.size, new.residence, &mut pages)?,
+        Some(New::Object(new)) => file.allocate(new, &mut pages)?,
         Some(New::Queue) => file.reserve_queue()?,
         Some(New::Vm) | None => {}
     }

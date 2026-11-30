@@ -2,6 +2,8 @@
 
 //! Presents a fixed Intel Arc B580 through the ftlproxy driver crate.
 
+use core::ptr::NonNull;
+
 use ftlproxy_driver::drm::{self, DrmFile, Files, Registration};
 use ftlproxy_driver::function::Function;
 use ftlproxy_driver::pci_driver::{Driver, Probe};
@@ -84,6 +86,19 @@ impl Files for Unforwarded {
     }
 
     fn ioctl(&self, _file: &(), _drm_file: DrmFile<'_>, _nr: u32, _args: &mut [u8]) -> Result {
+        Err(EINVAL)
+    }
+
+    fn exporting(&self, _file: &(), _drm_file: DrmFile<'_>, _handle: u32) -> Result {
+        Err(ENOENT)
+    }
+
+    fn object_opened(
+        &self,
+        _file: &(),
+        _drm_file: DrmFile<'_>,
+        _object: NonNull<kernel::bindings::drm_gem_object>,
+    ) -> Result {
         Err(EINVAL)
     }
 

@@ -6,11 +6,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ftlproxy_core::driver::{Driver as _, DriverState};
 use ftlproxy_core::rewrite::ClockId;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Residence};
+use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
 use ftlproxy_guest::session::FileSession;
+use ftlproxy_guest::share;
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{
-    Backend, CallerObject, Facts, Fault, Submitted, UserMemory, Vm, VmMap, Wait, Waits,
+    Backend, CallerObject, Facts, Fault, NewObject, Submitted, UserMemory, Vm, VmMap, Wait, Waits,
 };
 use ftlproxy_vendors::Vendor;
 use ftlproxy_vm::{Bindings, List, Mapping};
@@ -33,6 +34,7 @@ use crate::fence::{classify, FenceRef, ProxyRoom};
 use crate::gem::{CallerObjects, NewCallerObject, ObjectRef};
 use crate::link::{Bytes, Link, QueueRoom, ReplyFrame, Unanswered};
 use crate::pci_driver::Probe;
+use crate::share::ObjectSharing;
 use crate::sys;
 use crate::user_pages::UserPages;
 
@@ -97,11 +99,7 @@ impl drm::Files for Forwarder {
     }
 
     fn ioctl(&self, file: &File, drm_file: DrmFile<'_>, nr: u32, args: &mut [u8]) -> Result {
-        let mut calls = Calls {
-            link: &self.link,
-            file,
-            frame: None,
-        };
+        let mut calls = self.calls(file);
         let mut names = Names {
             forwarder: self,
             file,
@@ -130,9 +128,42 @@ impl drm::Files for Forwarder {
         .map_err(error)
     }
 
+    fn exporting(&self, file: &File, drm_file: DrmFile<'_>, handle: u32) -> Result {
+        // SAFETY: the file is open while its export runs.
+        let object = unsafe { ObjectRef::lookup(drm_file.file(), handle) }.map_err(error)?;
+        object.prepare_mmap()?;
+        let from = file.session.lock().current().ok().flatten();
+        let mut sharing = ObjectSharing::new(self.calls(file), &object);
+        let _share_that_imports_find_on_the_object =
+            share::export(&mut sharing, from).map_err(error)?;
+        Ok(())
+    }
+
+    fn object_opened(
+        &self,
+        file: &File,
+        _drm_file: DrmFile<'_>,
+        object: NonNull<sys::drm_gem_object>,
+    ) -> Result {
+        // SAFETY: the DRM core opens a valid object, which the handle that it makes keeps.
+        let object = unsafe { ObjectRef::opened(object) }.map_err(error)?;
+        let mut sharing = ObjectSharing::new(self.calls(file), &object);
+        share::import(&mut sharing).map_err(error)
+    }
+
     fn close(&self, file: &File) {
         if let Some(session) = file.session.lock().close() {
             self.link.close_session(session);
+        }
+    }
+}
+
+impl Forwarder {
+    fn calls<'a>(&'a self, file: &'a File) -> Calls<'a> {
+        Calls {
+            link: &self.link,
+            file,
+            frame: None,
         }
     }
 }
@@ -220,7 +251,8 @@ impl Waits for Calls<'_> {
     fn mapped(&mut self, addr: u64) -> Option<(SessionObject, u64)> {
         let mapped = ObjectRef::mapped(addr);
         let (object, offset) = mapped.or_else(|| self.file.memory.value_at(addr))?;
-        Some((object.backend()?, offset))
+        let session = self.file.session.lock().current().ok().flatten();
+        Some((object.home_for(session)?, offset))
     }
 
     fn watch(&mut self, target: Target) -> Result<WatchId, Errno> {
@@ -375,19 +407,13 @@ impl ftlproxy_guest::File for Names<'_> {
         held.find(|object| object.id(session) == Ok(id)).cloned()
     }
 
-    fn allocate<B: Buffer>(
-        &mut self,
-        size: u64,
-        residence: Residence,
-        list: &mut B,
-    ) -> Result<(), Errno> {
+    fn allocate<B: Buffer>(&mut self, new: NewObject, list: &mut B) -> Result<(), Errno> {
         let forwarder = self.forwarder;
         // SAFETY: the device of the file is valid while its ioctl runs.
         let object = unsafe {
             ObjectRef::new(
                 self.drm_file.drm(),
-                size,
-                residence,
+                new,
                 forwarder.link.clone(),
                 forwarder.used.clone(),
             )
