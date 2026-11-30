@@ -13,10 +13,10 @@ mod reply;
 mod request;
 
 pub use event::{EVENT_LEN, Event, Loss};
+pub(crate) use reply::failed;
 pub use reply::{
     Called, DeviceIdentity, DrmVersion, HELLO_REPLY_LEN, Identity, REPLY_LEN, Reply, called_len,
 };
-pub(crate) use reply::{failed, object_reply, read_object};
 pub use request::{
     CANCEL_WATCH_LEN, Call, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, Request, SHARE_REQUEST_LEN, call_len,
 };
@@ -137,6 +137,22 @@ struct ObjectBody {
 #[repr(C)]
 pub(crate) struct ObjectIdBody {
     pub(crate) object: u32,
+}
+
+pub(crate) fn encode_object(
+    object: ObjectId,
+    kind: Kind,
+    request: RequestId,
+    out: &mut impl Buffer,
+) -> Result<(), OutOfMemory> {
+    let body = ObjectIdBody {
+        object: object.get(),
+    };
+    encode(out, kind, request, &[body.as_bytes()])
+}
+
+pub(crate) fn read_object(payload: &mut Payload<'_>) -> Result<ObjectId, WireError> {
+    ObjectId::read(payload.head::<ObjectIdBody>()?.object)
 }
 
 pub(crate) fn userspace_errno(value: u32) -> Result<Errno, WireError> {

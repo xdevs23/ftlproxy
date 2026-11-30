@@ -4,7 +4,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::{ChangeList, ExportId, ObjectId, QueueWatch, Range, RangeList, Watch, WatchId};
 use crate::frame::{encode, len32, split};
-use crate::message::{Kind, object_reply, read_object};
+use crate::message::{Kind, encode_object, read_object};
 use crate::{Buffer, OutOfMemory, RequestId, WireError};
 
 /// A request on a session stream.
@@ -135,7 +135,7 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
                 let body = WatchIdBody { watch: watch.0 };
                 encode(out, Kind::CancelWatch, request, &[body.as_bytes()])
             }
-            SessionRequest::Export(object) => object_reply(*object, Kind::Export, request, out),
+            SessionRequest::Export(object) => encode_object(*object, Kind::Export, request, out),
             SessionRequest::Import(export) => {
                 let body = ExportIdBody { export: export.0 };
                 encode(out, Kind::Import, request, &[body.as_bytes()])

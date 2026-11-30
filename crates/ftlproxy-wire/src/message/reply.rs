@@ -4,7 +4,10 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(doc)]
 use super::{Call, Request};
-use super::{ErrnoBody, Kind, ObjectIdBody, SessionBody, longest, userspace_errno};
+use super::{
+    ErrnoBody, Kind, ObjectIdBody, SessionBody, encode_object, longest, read_object,
+    userspace_errno,
+};
 use crate::frame::{HEADER_LEN, Payload, encode, len32, split};
 use crate::session::{EXECUTED_HEAD_LEN, Executed, ObjectId};
 use crate::{Buffer, Errno, OutOfMemory, PciConfigHeader, RequestId, SessionId, WireError};
@@ -270,7 +273,7 @@ impl<B: AsRef<[u8]>> Reply<B> {
             Reply::Released => encode(out, Kind::Released, request, &[]),
             Reply::Done => encode(out, Kind::SessionDone, request, &[]),
             Reply::Held => encode(out, Kind::Held, request, &[]),
-            Reply::Imported { object } => object_reply(*object, Kind::Imported, request, out),
+            Reply::Imported { object } => encode_object(*object, Kind::Imported, request, out),
             Reply::Failed(errno) => failed(*errno, request, out),
             Reply::TooShort { needed } => {
                 let body = LenBody { len: *needed };
@@ -278,22 +281,6 @@ impl<B: AsRef<[u8]>> Reply<B> {
             }
         }
     }
-}
-
-pub(crate) fn object_reply(
-    object: ObjectId,
-    kind: Kind,
-    request: RequestId,
-    out: &mut impl Buffer,
-) -> Result<(), OutOfMemory> {
-    let body = ObjectIdBody {
-        object: object.get(),
-    };
-    encode(out, kind, request, &[body.as_bytes()])
-}
-
-pub(crate) fn read_object(payload: &mut Payload<'_>) -> Result<ObjectId, WireError> {
-    ObjectId::read(payload.head::<ObjectIdBody>()?.object)
 }
 
 pub(crate) fn failed(

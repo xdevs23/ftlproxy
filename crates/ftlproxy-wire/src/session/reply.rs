@@ -6,7 +6,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::{ExportId, ExportIdBody, ObjectId, QueueId, WatchId};
 use crate::frame::{Payload, encode, len32, split};
-use crate::message::{ErrnoBody, Kind, failed, object_reply, read_object, userspace_errno};
+use crate::message::{ErrnoBody, Kind, encode_object, failed, read_object, userspace_errno};
 use crate::{Buffer, Called, Errno, OutOfMemory, RequestId, WireError};
 
 /// The reply to a [`SessionRequest`] that ran.
@@ -207,7 +207,7 @@ impl<B: AsRef<[u8]>> SessionReply<B> {
                 let body = ExportIdBody { export: export.0 };
                 encode(out, Kind::Exported, request, &[body.as_bytes()])
             }
-            SessionReply::Imported(object) => object_reply(*object, Kind::Imported, request, out),
+            SessionReply::Imported(object) => encode_object(*object, Kind::Imported, request, out),
         }
     }
 }
