@@ -235,6 +235,7 @@ impl Error for LaunchError {
             | LaunchError::RunSystemd { error, .. }
             | LaunchError::WriteConfigFile(error)
             | LaunchError::WriteRenderNode(error)
+            | LaunchError::RenderNodeVersionUnread { error, .. }
             | LaunchError::RunRelay { error, .. }
             | LaunchError::ScopeRefused {
                 permission: ScopePermission::NotChecked(error),
@@ -248,7 +249,6 @@ impl Error for LaunchError {
             LaunchError::RenderNodeUnchosen(error) => Some(error),
             LaunchError::RenderNodeRefused(error) => Some(error),
             LaunchError::RenderNodeUnopenable(error) => Some(error),
-            LaunchError::RenderNodeVersionUnread { error, .. } => Some(error),
             LaunchError::RenderNodeDriverUnserved { error, .. } => Some(error),
         }
     }
