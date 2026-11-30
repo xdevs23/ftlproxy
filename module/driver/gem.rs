@@ -862,12 +862,11 @@ unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
     let object = gem.cast::<Object>();
     // SAFETY: the object is an `Object` from `ObjectRef::with_place`, and this is its release. It
     // leaves the registry of its link under each of its homes and the objects of memory of the
-    // caller of its file first. Its parts are read out once each, and its memory is freed without
-    // them.
+    // caller of its file first. Its parts are read out once each, the emptied lock of its homes is
+    // freed, and its memory is freed without them.
     let (size, place, link, homes, share, created, used) = unsafe {
         let empty = Homes::new(HomeVec(KVec::new()), None);
-        let homes = core::mem::replace(&mut *(*object).homes.lock(), empty);
-        let (homes, share) = homes.into_parts();
+        let (homes, share) = core::mem::replace(&mut *(*object).homes.lock(), empty).into_parts();
         for home in homes.iter() {
             (*object).link.unregister(home.object);
         }
@@ -878,14 +877,23 @@ unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
             }
         }
         sys::drm_gem_object_release(gem);
+        let Object {
+            gem: released,
+            place,
+            link,
+            homes: emptied,
+            created,
+            used,
+        } = &*object;
+        drop(ptr::read(emptied));
         let parts = (
-            (*gem).size,
-            ptr::read(&raw const (*object).place),
-            ptr::read(&raw const (*object).link),
+            released.size,
+            ptr::read(place),
+            ptr::read(link),
             homes,
             share,
-            ptr::read(&raw const (*object).created),
-            ptr::read(&raw const (*object).used),
+            ptr::read(created),
+            ptr::read(used),
         );
         drop(KBox::<MaybeUninit<Object>>::from_raw(object.cast()));
         parts
