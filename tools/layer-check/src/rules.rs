@@ -83,19 +83,25 @@ pub(crate) fn check(workspace: &Workspace, layers: &Layers) -> Verdict {
 }
 
 fn vendors_not_listed(workspace: &Workspace, layers: &Layers) -> Vec<Problem> {
-    let listing_crate = layers.listing_crate();
-    let listed: BTreeSet<&str> = workspace
-        .edges
-        .iter()
-        .filter(|edge| edge.dependent == listing_crate && edge.kinds.contains(&Kind::Normal))
-        .filter_map(|edge| layers.vendor_of(&edge.dependency))
-        .collect();
     layers
-        .vendors()
-        .difference(&listed)
-        .map(|vendor| Problem::VendorNotListed {
-            vendor: (*vendor).to_owned(),
-            listing_crate: listing_crate.to_owned(),
+        .listing_crates()
+        .flat_map(|listing_crate| {
+            let listed: BTreeSet<&str> = workspace
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.dependent == listing_crate && edge.kinds.contains(&Kind::Normal)
+                })
+                .filter_map(|edge| layers.vendor_of(&edge.dependency))
+                .collect();
+            layers
+                .vendors()
+                .difference(&listed)
+                .map(|vendor| Problem::VendorNotListed {
+                    vendor: (*vendor).to_owned(),
+                    listing_crate: listing_crate.to_owned(),
+                })
+                .collect::<Vec<_>>()
         })
         .collect()
 }

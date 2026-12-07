@@ -14,12 +14,12 @@ use ftlproxy_uapi_xe::{
 };
 use ftlproxy_wire::session::{Executed, ObjectId, VmId, Watch};
 use ftlproxy_wire::{Call, Errno, Request};
-use ftlproxy_xe::testing::VM_CREATE;
+use ftlproxy_xe::nr::VM_CREATE;
 use zerocopy::IntoBytes;
 
 use super::fake::{FakeExecutor, FakeSession, gated_executor};
 use super::{failed, serve_device};
-use crate::XE;
+use crate::xe_vendor;
 
 impl InProcessExecutor for FakeExecutor {
     fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
@@ -53,9 +53,17 @@ impl InProcess for FakeSession {
 fn a_call_that_the_objects_deny_fails_and_is_logged_as_denied() {
     let executor: Arc<dyn InProcessExecutor> = Arc::new(gated_executor().0);
     let (mut driver, served) = serve_device(move |listener, log| {
-        let residency = Arc::new(Direct::new(XE));
+        let residency = Arc::new(Direct::new(xe_vendor()));
         let hello = Arc::new(Immediate);
-        ftlproxy_backend::serve_in_process(executor, XE, residency, None, listener, log, hello)
+        ftlproxy_backend::serve_in_process(
+            executor,
+            xe_vendor(),
+            residency,
+            None,
+            listener,
+            log,
+            hello,
+        )
     });
     let session = driver.open(1);
     let fault = DrmXeVmCreate {

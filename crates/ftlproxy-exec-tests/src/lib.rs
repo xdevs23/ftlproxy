@@ -10,7 +10,9 @@ mod local;
 mod source;
 
 #[cfg(test)]
-const XE: ftlproxy_vendors::Vendor = ftlproxy_vendors::Vendor::Xe(ftlproxy_xe::Xe);
+fn xe_vendor() -> ftlproxy_vendors_host::Vendor {
+    ftlproxy_vendors_host::Vendor::from_drm_name(ftlproxy_xe::DRIVER_NAME.as_bytes()).unwrap()
+}
 
 #[cfg(test)]
 fn no_extensions() -> Vec<u8> {

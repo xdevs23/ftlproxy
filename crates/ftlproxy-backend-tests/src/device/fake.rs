@@ -11,10 +11,10 @@ use ftlproxy_wire::session::{
 };
 use zerocopy::FromBytes;
 
-use ftlproxy_backend::testing::identity;
+use ftlproxy_backend_test_support::identity;
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
-use ftlproxy_xe::testing::GEM_CREATE;
+use ftlproxy_xe::nr::GEM_CREATE;
 
 pub(super) const ECHO: u32 = 1;
 pub(super) const LOSE: u32 = 2;

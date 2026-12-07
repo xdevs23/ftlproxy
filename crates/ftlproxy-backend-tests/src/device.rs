@@ -10,8 +10,8 @@ use ftlproxy_executor::Executor;
 use ftlproxy_log::{Log, LogFile};
 use ftlproxy_wire::session::Executed;
 
-use ftlproxy_backend::testing::NoIoctls;
 use ftlproxy_backend::{HelloReplies, Immediate};
+use ftlproxy_backend_test_support::NoIoctls;
 use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_wire::{Call, Called, Errno, Reply, Request, RequestId, SessionId};
 

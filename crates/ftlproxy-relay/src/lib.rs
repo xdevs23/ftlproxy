@@ -23,7 +23,7 @@ use ftlproxy_report::{NextStep, print_failure};
 use ftlproxy_residency::ResidencyKind;
 use ftlproxy_residency_direct::Direct;
 use ftlproxy_residency_mirrored::Mirrored;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::Called;
 
 use listener::listener;

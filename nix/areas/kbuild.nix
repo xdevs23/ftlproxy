@@ -33,6 +33,21 @@ let
     [ "tools/lock-closure" ] ++ crates.sources [ "ftlproxy-causes" ]
   );
   lockClosure = cargo.buildRustPackage lockClosureProject { };
+
+  registrationsGenProject = cargo.project "tools/registrations-gen" (
+    [ "tools/registrations-gen" ] ++ crates.sources [ "ftlproxy-build-script" ]
+  );
+  registrationsGen = cargo.buildRustPackage registrationsGenProject { };
+  vendors-registrations =
+    pkgs.runCommand "ftlproxy-vendors-registrations"
+      {
+        src = source.only "ftlproxy-vendors-registrations-source" (crates.sources [ "ftlproxy-vendors" ]);
+        nativeBuildInputs = [ registrationsGen ];
+      }
+      ''
+        mkdir "$out"
+        ftlproxy-registrations-gen "$src/crates/ftlproxy-vendors" > "$out/registrations.rs"
+      '';
   rootDependencies = lib.listToAttrs (
     lib.concatMap (
       root:
@@ -121,6 +136,7 @@ let
     {
       KDIR = ftlproxy.lib.kdir kernel;
       FTLPROXY_UAPI_SRC = "${ftlproxy.uapi-src}";
+      FTLPROXY_VENDORS_GEN = "${vendors-registrations}";
       FTLPROXY_ZEROCOPY_SRC = "${vendor}/zerocopy-${zerocopyVersion}";
       FTLPROXY_ZEROCOPY_VERSION = zerocopyVersion;
       FTLPROXY_ZEROCOPY_DERIVE = "${zerocopyDerive kernel}";
@@ -230,10 +246,13 @@ let
     pkgs.runCommand "ftlproxy-kbuild-crate-licenses" { } ''touch "$out"'';
 in
 {
-  inherit uapi-kbuild;
+  inherit uapi-kbuild vendors-registrations;
   lib = {
     inherit kbuildEnv kbuildModule kernelClippy;
-    cargoProjects.lock-closure = lockClosureProject;
+    cargoProjects = {
+      lock-closure = lockClosureProject;
+      registrations-gen = registrationsGenProject;
+    };
   };
   checks = lib.mapAttrs' (name: lib.nameValuePair "uapi-kbuild-${name}") uapi-kbuild // {
     kbuild-build-failure-message = checkBuildFailureMessage;

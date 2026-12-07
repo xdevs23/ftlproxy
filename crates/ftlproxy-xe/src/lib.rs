@@ -33,10 +33,9 @@ pub mod gem;
 pub mod guest;
 pub mod nr;
 pub mod query;
+pub mod register;
 pub mod rewrite;
 pub mod sync;
-#[cfg(any(test, feature = "testing"))]
-pub mod testing;
 pub mod vm;
 pub mod wait;
 

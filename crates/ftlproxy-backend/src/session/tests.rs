@@ -9,7 +9,7 @@ use ftlproxy_wire::{Errno, SessionId};
 use super::SessionThread;
 use crate::bench::Bench;
 use crate::delivery::Rings;
-use crate::testing::NoIoctls;
+use ftlproxy_backend_test_support::NoIoctls;
 
 impl Bench {
     fn logged_for(&self, session: u32, failure: Failure) -> Vec<LogEvent> {

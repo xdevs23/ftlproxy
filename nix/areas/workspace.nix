@@ -37,6 +37,7 @@ let
   inherit (ftlproxy.lib.cargoProjects)
     uapi-gen
     lock-closure
+    registrations-gen
     sys-lint-clean
     render-support
     orbit-yard
@@ -64,6 +65,7 @@ let
         inherit
           layer-check
           lock-closure
+          registrations-gen
           silencing-attributes
           sys-lint-clean
           orbit-yard

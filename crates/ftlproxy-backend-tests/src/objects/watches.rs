@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use ftlproxy_executor::CallError;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Compare, ObjectId, QueueWatch, SessionEvent, Watch, WatchId};
-use ftlproxy_xe::testing::EXEC_QUEUE_DESTROY;
+use ftlproxy_xe::nr::EXEC_QUEUE_DESTROY;
 use vm_memory::{Bytes, GuestAddress};
 
 use super::recording_session::{RecordedRequest, fired, point, read_changed};

@@ -14,8 +14,8 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use super::bytes::{changes_in, read, read_changed, write_changes};
 use super::{LocalSession, call, create_vm, no_extensions};
-use crate::XE;
 use crate::fake::{FIRST_HANDLE, FakeNode, node_file};
+use crate::xe_vendor;
 
 fn session_on(version: u16) -> (Arc<FakeNode>, LocalSession) {
     session_logging(version, None)
@@ -25,7 +25,7 @@ fn session_logging(version: u16, log: Option<Arc<Log>>) -> (Arc<FakeNode>, Local
     let node = Arc::new(FakeNode::new(move |cmd, args| query(version, cmd, args)));
     let session = LocalSession::new(
         SessionId(1),
-        XE,
+        xe_vendor(),
         node_file(&node),
         discard_events(),
         log,

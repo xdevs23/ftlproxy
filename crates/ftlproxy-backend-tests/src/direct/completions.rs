@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use ftlproxy_uapi_xe::*;
-use ftlproxy_xe::testing::EXEC;
+use ftlproxy_xe::nr::EXEC;
 
 use super::recording_session::RecordedRequest;
 use super::setup::{Setup, run};

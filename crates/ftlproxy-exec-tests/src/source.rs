@@ -5,11 +5,11 @@ use std::cell::RefCell;
 use ftlproxy_exec::{OpenError, Source};
 use ftlproxy_exec_local::{Local, LocalOpenError, WakeSignal};
 use ftlproxy_exec_snapshot::{Origin, Snapshot, SnapshotDrm, SnapshotIdentity};
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::PciConfigHeader;
 use tempfile::NamedTempFile;
 
-use crate::XE;
+use crate::xe_vendor;
 
 fn snapshot_of(driver: &str) -> NamedTempFile {
     let snapshot = Snapshot {
@@ -60,7 +60,7 @@ fn a_snapshot_opens_with_the_vendor_that_the_picker_gives_its_driver() {
     let file = snapshot_of("xe");
     let source = Source::Snapshot(file.path().into());
     let asked = RefCell::default();
-    assert!(source.open(picker(&asked, Some(XE)), None).is_ok());
+    assert!(source.open(picker(&asked, Some(xe_vendor())), None).is_ok());
     assert_eq!(asked.take(), [b"xe".to_vec()]);
 }
 
@@ -79,7 +79,7 @@ fn a_snapshot_cannot_open_in_process_and_asks_no_vendor() {
     let file = snapshot_of("xe");
     let source = Source::Snapshot(file.path().into());
     let asked = RefCell::default();
-    let opened = source.open_in_process(picker(&asked, Some(XE)), None);
+    let opened = source.open_in_process(picker(&asked, Some(xe_vendor())), None);
     assert!(matches!(opened, Err(OpenError::NoDirectResidency(refused)) if refused == source));
     assert_eq!(asked.take(), Vec::<Vec<u8>>::new());
 }
@@ -89,7 +89,7 @@ fn an_emulation_opens_in_process_with_the_vendor_of_its_snapshot() {
     let file = snapshot_of("xe");
     let source = Source::Emulated(file.path().into());
     let asked = RefCell::default();
-    let opened = source.open_in_process(picker(&asked, Some(XE)), None);
+    let opened = source.open_in_process(picker(&asked, Some(xe_vendor())), None);
     assert!(opened.is_ok());
     assert_eq!(asked.take(), [b"xe".to_vec()]);
     let error = source.open(picker(&asked, None), None).err().unwrap();
@@ -102,14 +102,22 @@ fn a_render_node_that_fails_the_version_query_asks_no_vendor() {
     let file = NamedTempFile::new().unwrap();
     let asked = RefCell::default();
     let wake = WakeSignal::install().unwrap();
-    let local = Local::open(file.path().into(), wake, None, picker(&asked, Some(XE)));
+    let local = Local::open(
+        file.path().into(),
+        wake,
+        None,
+        picker(&asked, Some(xe_vendor())),
+    );
     assert!(
         matches!(local, Err(LocalOpenError::VersionUnread(_))),
         "{:?}",
         local.err()
     );
     let source = Source::Node(file.path().into());
-    let error = source.open(picker(&asked, Some(XE)), None).err().unwrap();
+    let error = source
+        .open(picker(&asked, Some(xe_vendor())), None)
+        .err()
+        .unwrap();
     assert!(
         matches!(
             &error,
@@ -129,7 +137,7 @@ fn a_render_node_that_does_not_exist_fails_to_open_without_asking_for_a_vendor()
         dir.path().join("renderD128"),
         wake,
         None,
-        picker(&asked, Some(XE)),
+        picker(&asked, Some(xe_vendor())),
     );
     assert!(
         matches!(local, Err(LocalOpenError::NodeUnopened(_))),
@@ -142,7 +150,7 @@ fn a_render_node_that_does_not_exist_fails_to_open_without_asking_for_a_vendor()
 #[test]
 fn a_missing_snapshot_and_an_unserved_driver_each_have_their_own_next_step() {
     let missing = Source::Snapshot("/nonexistent/device.json".into());
-    let unreadable = missing.open(picker(&RefCell::default(), Some(XE)), None);
+    let unreadable = missing.open(picker(&RefCell::default(), Some(xe_vendor())), None);
     let unreadable = unreadable.err().unwrap();
     assert!(
         matches!(unreadable, OpenError::ReadSnapshot { .. }),

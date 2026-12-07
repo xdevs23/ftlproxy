@@ -8,7 +8,7 @@ use ftlproxy_executor::CallError;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{QueueWatch, SessionEvent, WatchId};
-use ftlproxy_xe::testing::EXEC;
+use ftlproxy_xe::nr::EXEC;
 use vm_memory::{Bytes, GuestAddress};
 
 use super::recording_session::{RecordedRequest, point, read_changed};

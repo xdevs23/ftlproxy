@@ -12,7 +12,7 @@ use ftlproxy_wire::session::{
 use ftlproxy_wire::{Called, Errno, SessionId};
 use zerocopy::FromBytes;
 
-use ftlproxy_xe::testing::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_CREATE};
+use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_CREATE};
 
 use crate::recorded_requests::RecordedRequests;
 

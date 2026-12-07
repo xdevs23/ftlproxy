@@ -10,7 +10,7 @@ use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Compare, ObjectId, SessionEvent, Watch, WatchId};
-use ftlproxy_xe::testing::{EXEC, EXEC_QUEUE_DESTROY, GEM_CREATE, VM_BIND};
+use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_DESTROY, GEM_CREATE, VM_BIND};
 use vm_memory::GuestMemoryMmap;
 
 use super::recording_session::{RecordedRequest, completion, fired, point, read_changed};

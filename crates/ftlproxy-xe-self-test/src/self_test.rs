@@ -13,7 +13,7 @@ use ftlproxy_exec_wrappers::Logged;
 use ftlproxy_executor::{Events, Executor, InProcessExecutor, InProcessSession, io_error};
 use ftlproxy_log::LogFile;
 use ftlproxy_uapi::narrow_usize;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::{SessionEvent, WatchId};
 
 pub(crate) use failure::SelfTestFailed;
@@ -185,7 +185,7 @@ pub(crate) fn run(
 }
 
 fn pick_xe(name: &[u8]) -> Option<Vendor> {
-    Vendor::from_drm_name(name).filter(|vendor| matches!(vendor, Vendor::Xe(_)))
+    Vendor::from_drm_name(name).filter(|vendor| vendor.drm_name() == ftlproxy_xe::DRIVER_NAME)
 }
 
 struct SelfTest<'a> {

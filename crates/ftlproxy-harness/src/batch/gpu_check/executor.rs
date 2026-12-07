@@ -9,7 +9,7 @@ use std::str::FromStr;
 use ftlproxy_exec::Source;
 use ftlproxy_executor::io_error;
 use ftlproxy_plan::Identity;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 
 use super::error::GpuCheckError;
 use crate::batch::sources::BatchSources;

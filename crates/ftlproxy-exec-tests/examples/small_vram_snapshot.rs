@@ -22,7 +22,7 @@ use ftlproxy_uapi_xe::{
 };
 use ftlproxy_wire::{PciConfigHeader, segment};
 use ftlproxy_xe::nr::DEVICE_QUERY;
-use ftlproxy_xe::testing::{counted_data, mem_regions_data, region};
+use ftlproxy_xe_test_support::{counted_data, mem_regions_data, region};
 use zerocopy::IntoBytes;
 
 const INTEL: u16 = 0x8086;

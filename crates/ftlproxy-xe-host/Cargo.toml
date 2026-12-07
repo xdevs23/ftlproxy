@@ -26,4 +26,4 @@ sha2.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
-ftlproxy-xe = { workspace = true, features = ["testing"] }
+ftlproxy-xe-test-support.workspace = true

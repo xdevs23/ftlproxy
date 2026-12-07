@@ -14,8 +14,8 @@ use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryM
 use vmm_sys_util::epoll::EventSet;
 
 use crate::ring::Ring;
-use crate::testing::{NoIoctls, identity};
 use crate::{Device, Immediate};
+use ftlproxy_backend_test_support::{NoIoctls, identity};
 
 const MEMORY: u64 = 0x10_0000;
 const QUEUE_LEN: u16 = 64;

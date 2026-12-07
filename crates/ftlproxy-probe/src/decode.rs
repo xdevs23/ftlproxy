@@ -3,7 +3,7 @@
 use ftlproxy_exec_snapshot::{Snapshot, SnapshotIdentity};
 use ftlproxy_host_driver::sweep::{Recorded, SweepReport};
 use ftlproxy_host_driver::{UnservedDriver, pick_vendor};
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

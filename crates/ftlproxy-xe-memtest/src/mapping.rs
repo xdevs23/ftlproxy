@@ -58,18 +58,27 @@ impl Mapping {
 
     pub(crate) fn write(&self, offset: usize, bytes: &[u8]) {
         assert!(
-            offset + bytes.len() <= self.len,
+            offset
+                .checked_add(bytes.len())
+                .is_some_and(|end| end <= self.len),
             "a write beyond the mapping"
         );
+        // SAFETY: the assertion keeps `offset` within the mapping.
+        let destination = unsafe { self.addr.add(offset) };
         // SAFETY: the bytes are within the mapping, which nothing else in the program refers to.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.addr.add(offset), bytes.len()) };
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len()) };
     }
 
     pub(crate) fn read(&self, offset: usize, len: usize) -> Vec<u8> {
-        assert!(offset + len <= self.len, "a read beyond the mapping");
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.len),
+            "a read beyond the mapping"
+        );
         let mut bytes = vec![0; len];
+        // SAFETY: the assertion keeps `offset` within the mapping.
+        let source = unsafe { self.addr.add(offset) };
         // SAFETY: the bytes are within the mapping, which nothing else in the program refers to.
-        unsafe { ptr::copy_nonoverlapping(self.addr.add(offset), bytes.as_mut_ptr(), len) };
+        unsafe { ptr::copy_nonoverlapping(source, bytes.as_mut_ptr(), len) };
         bytes
     }
 

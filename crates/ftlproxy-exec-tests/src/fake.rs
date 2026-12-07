@@ -181,9 +181,12 @@ impl FakeNode {
     /// `wait` must point to the argument struct of a wait, which others reach as atomics only,
     /// on the bytes of an object or on a user fence that others reach as atomics only.
     unsafe fn wait(&self, wait: *mut DrmXeWaitUserFence) -> Result<(), Errno> {
-        // SAFETY: the caller vouches for the struct.
-        let (args, timeout) =
-            unsafe { (wait.read(), AtomicI64::from_ptr(&raw mut (*wait).timeout)) };
+        // SAFETY: the caller vouches that `wait` points to the argument struct of a wait.
+        let args = unsafe { wait.read() };
+        // SAFETY: the caller vouches for the struct, and taking the address of a field reads nothing.
+        let timeout = unsafe { &raw mut (*wait).timeout };
+        // SAFETY: the caller vouches that others reach the timeout of the struct as atomics only.
+        let timeout = unsafe { AtomicI64::from_ptr(timeout) };
         let mut state = self.state();
         state.waits.push(args.exec_queue_id);
         if !state.wait_fails.is_empty() {
@@ -629,14 +632,12 @@ impl FakeNode {
                 Ok(())
             }),
             DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT => {
-                // SAFETY: the caller vouches for the struct and its pointers.
-                let (handles, points) = unsafe {
-                    let wait = &*arg.cast::<DrmSyncobjTimelineWait>();
-                    (
-                        structs::<u32>(wait.handles, wait.count_handles),
-                        structs::<u64>(wait.points, wait.count_handles),
-                    )
-                };
+                // SAFETY: the caller vouches that the argument is the struct of the command.
+                let wait = unsafe { &*arg.cast::<DrmSyncobjTimelineWait>() };
+                // SAFETY: the caller vouches that the struct points to `count_handles` handles.
+                let handles = unsafe { structs::<u32>(wait.handles, wait.count_handles) };
+                // SAFETY: the caller vouches that the struct points to `count_handles` points.
+                let points = unsafe { structs::<u64>(wait.points, wait.count_handles) };
                 let state = self.state();
                 for (handle, point) in handles.iter().zip(points) {
                     let syncobj = state.syncobjs.get(handle).ok_or(Errno::ENOENT)?;
@@ -704,14 +705,14 @@ impl DeviceFile for FakeNode {
                 self.state().eventfd(unsafe { &*arg.cast() })
             }
             DRM_IOCTL_SYNCOBJ_QUERY => {
-                // SAFETY: the argument is the struct of the command, which points to one handle
-                // and one point.
-                let (handle, point) = unsafe {
-                    let query = &*arg.cast::<DrmSyncobjTimelineArray>();
-                    assert_eq!(query.count_handles, 1);
-                    let handle = *(query.handles as *const u32);
-                    (handle, &mut *(query.points as *mut u64))
-                };
+                // SAFETY: the argument is the struct of the command.
+                let query = unsafe { &*arg.cast::<DrmSyncobjTimelineArray>() };
+                assert_eq!(query.count_handles, 1);
+                // SAFETY: the struct of the command points to its one handle.
+                let handle = unsafe { *(query.handles as *const u32) };
+                // SAFETY: the struct of the command points to its one point, which the caller
+                // reads back once the call returns.
+                let point = unsafe { &mut *(query.points as *mut u64) };
                 let state = self.state();
                 if let Some(errno) = state.query_fails {
                     return Err(errno);

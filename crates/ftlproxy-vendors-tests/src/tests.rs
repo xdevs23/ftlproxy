@@ -9,14 +9,18 @@ use ftlproxy_uapi_xe::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_GEM_MMAP_OFFSET, DRM_IOCTL_XE_VM_BIND,
     DRM_XE_DEVICE_QUERY_GT_LIST, DrmXeDeviceQuery, DrmXeGemMmapOffset, DrmXeVmBind,
 };
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::Errno;
-use ftlproxy_xe::Xe;
+use ftlproxy_xe::DRIVER_NAME;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::node::{FailingNode, Issued};
 
 const FAILURE: Errno = Errno::EIO;
+
+fn xe_vendor() -> Vendor {
+    Vendor::from_drm_name(DRIVER_NAME.as_bytes()).unwrap()
+}
 
 fn gt_list_query() -> Issued {
     let query = DrmXeDeviceQuery {
@@ -32,7 +36,7 @@ fn gt_list_query() -> Issued {
 #[test]
 fn the_host_driver_passes_the_handle_of_an_object_to_its_vendor_for_its_mmap_offset() {
     let node = FailingNode::new(FAILURE);
-    let offset = Vendor::Xe(Xe).mmap_offset(&node, 7);
+    let offset = xe_vendor().mmap_offset(&node, 7);
     assert_eq!(offset, Err(FAILURE));
     let asked = DrmXeGemMmapOffset {
         handle: 7,
@@ -49,7 +53,7 @@ fn the_host_driver_passes_the_handle_of_an_object_to_its_vendor_for_its_mmap_off
 fn the_host_driver_passes_the_node_to_its_vendor_for_a_binder_of_memory() {
     let node = Arc::new(FailingNode::new(FAILURE));
     let shared: Arc<dyn Node> = node.clone();
-    let binder = Vendor::Xe(Xe).memory_binder(&shared);
+    let binder = xe_vendor().memory_binder(&shared);
     assert_eq!(binder.err(), Some(MemoryBindError::DeviceQuery(FAILURE)));
     assert_eq!(node.issued(), [gt_list_query()]);
 }
@@ -57,7 +61,7 @@ fn the_host_driver_passes_the_node_to_its_vendor_for_a_binder_of_memory() {
 #[test]
 fn the_host_driver_passes_an_unbind_to_its_vendor() {
     let node = FailingNode::new(FAILURE);
-    let unbound = Vendor::Xe(Xe).unbind(&node, 5, &[0x1000..0x3000, 0x8000..0x9000]);
+    let unbound = xe_vendor().unbind(&node, 5, &[0x1000..0x3000, 0x8000..0x9000]);
     assert_eq!(unbound, Err(BindError::Refused(FAILURE)));
     let [issued]: [Issued; 1] = node.issued().try_into().unwrap();
     assert_eq!(issued.cmd, DRM_IOCTL_XE_VM_BIND);
@@ -69,7 +73,7 @@ fn the_host_driver_passes_an_unbind_to_its_vendor() {
 fn the_host_driver_passes_the_node_to_its_vendor_for_a_copy_engine() {
     let node = Arc::new(FailingNode::new(FAILURE));
     let shared: Arc<dyn Node> = node.clone();
-    let engine = Vendor::Xe(Xe).copy_engine(&shared);
+    let engine = xe_vendor().copy_engine(&shared);
     let failed = CopyFailure {
         step: "query",
         errno: Some(FAILURE),

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
 use crate::layers::{FoundationRule, Layer, Layers, ListedDirectory, Rule, Rules};
-use crate::metadata::{Crate, Edge, Kind, Workspace};
+use crate::metadata::{Crate, Edge, Kind, Role, Workspace};
 
 const LISTED: [(&str, Layer); 3] = [
     ("worker", Layer::Worker),
@@ -68,8 +68,8 @@ pub(crate) fn open_rules() -> Rules {
     }
 }
 
-pub(crate) fn listing_crate() -> String {
-    LISTING_CRATE.to_owned()
+pub(crate) fn listing_crates() -> BTreeSet<String> {
+    BTreeSet::from([LISTING_CRATE.to_owned()])
 }
 
 pub(crate) fn layers(rules: Rules) -> Layers {
@@ -89,7 +89,7 @@ pub(crate) fn layers_with_directories(rules: Rules, root: &Path, directories: &[
         rules,
         &vendors(),
         &serves(),
-        listing_crate(),
+        listing_crates(),
         directories,
     )
     .expect("the fixtures are consistent")
@@ -106,7 +106,7 @@ pub(crate) fn layers_listing(crates: &[(&str, Layer)]) -> Layers {
         open_rules(),
         &BTreeMap::new(),
         &BTreeMap::new(),
-        listing_crate.to_owned(),
+        BTreeSet::from([listing_crate.to_owned()]),
         BTreeSet::new(),
     )
     .expect("the layers are consistent")
@@ -157,6 +157,7 @@ pub(crate) fn workspace_of(crates: &[&str]) -> Workspace {
         crates,
         path_entries,
         edges: Vec::new(),
+        feature_requests: Vec::new(),
     }
 }
 
@@ -167,6 +168,8 @@ fn crates_without_sources(names: &[&str]) -> BTreeMap<String, Crate> {
             let no_sources = Crate {
                 directory: PathBuf::new(),
                 roots: Vec::new(),
+                role: Role::Shipped,
+                features: BTreeMap::new(),
             };
             (name.to_owned(), no_sources)
         })

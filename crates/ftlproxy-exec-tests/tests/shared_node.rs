@@ -18,13 +18,15 @@ use ftlproxy_uapi::drm::{
     DrmModeCreateDumb, DrmModeMapDumb,
 };
 use ftlproxy_uapi_xe::{DRM_IOCTL_XE_GEM_CREATE, DrmXeGemCreate};
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::{ChangeList, ExportId, ObjectId, Range};
 use ftlproxy_wire::{Errno, SessionId, segment};
 use rustix::mm::{MapFlags, ProtFlags};
 use zerocopy::{FromBytes, IntoBytes};
 
-const XE: Vendor = Vendor::Xe(ftlproxy_xe::Xe);
+fn xe_vendor() -> Vendor {
+    Vendor::from_drm_name(ftlproxy_xe::DRIVER_NAME.as_bytes()).unwrap()
+}
 
 const VGEM: &[u8] = b"vgem";
 
@@ -196,7 +198,7 @@ fn session(path: &PathBuf, id: u32, exports: &Arc<Exports>) -> LocalSession<Vend
     let events = discard_events();
     LocalSession::new(
         SessionId(id),
-        XE,
+        xe_vendor(),
         node,
         events,
         None,

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-backend-test-support"
+description = "Stand-ins that tests of the vhost-user device pass to it: a vendor without ioctls and the identity of a device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.ftlproxy]
+role = "test"
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }

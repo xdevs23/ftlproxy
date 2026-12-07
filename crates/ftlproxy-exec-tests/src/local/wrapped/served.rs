@@ -17,13 +17,17 @@ use zerocopy::IntoBytes;
 
 use super::super::device_query::query;
 use super::fake_xe;
-use crate::XE;
+use crate::xe_vendor;
 
 fn log_of_host_service(test: impl FnOnce(Address)) -> Vec<Event> {
     let dir = tempfile::tempdir().unwrap();
     let file = LogFile::create(dir.path(), "test-host").unwrap();
     let log = file.log();
-    let executor = Logged::new(Policed::new(fake_xe(), XE), log.clone(), XE);
+    let executor = Logged::new(
+        Policed::new(fake_xe(), xe_vendor()),
+        log.clone(),
+        xe_vendor(),
+    );
     let listener = Listener::tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
     let address = listener.address();
     let server = Server::new(Arc::new(executor), 7, log.clone());

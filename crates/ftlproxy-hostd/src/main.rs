@@ -17,7 +17,7 @@ use ftlproxy_host_driver::HostDriver;
 use ftlproxy_log::{Event, Log, LogFile};
 use ftlproxy_render_nodes::KernelDevices;
 use ftlproxy_report::print_failure;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use time::OffsetDateTime;
 
 use endpoint::Endpoint;

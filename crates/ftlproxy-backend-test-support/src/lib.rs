@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+#![forbid(unsafe_code)]
+
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
 use ftlproxy_core::walk::{Feature, Ioctl, Operation, Registry, Visitor};
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, PCI_CONFIG_HEADER_LEN, PciConfigHeader};

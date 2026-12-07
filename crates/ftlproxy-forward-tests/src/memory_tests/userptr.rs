@@ -10,7 +10,7 @@ use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::VmId;
 use ftlproxy_xe::gem::residence;
 use ftlproxy_xe::guest::Compression;
-use ftlproxy_xe::testing::{GEM_CREATE, VM_BIND, VM_DESTROY};
+use ftlproxy_xe::nr::{GEM_CREATE, VM_BIND, VM_DESTROY};
 use zerocopy::FromBytes;
 
 use super::file::{Ref, user_pages};

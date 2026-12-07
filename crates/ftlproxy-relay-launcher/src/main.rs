@@ -19,7 +19,7 @@ use ftlproxy_host_driver::pick_vendor;
 use ftlproxy_qemu::{SocketPath, SocketPathError, TransportDevice};
 use ftlproxy_render_nodes::KernelDevices;
 use ftlproxy_report::print_failure;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use launch_error::{LaunchError, SocketJournal};
 use nix::sys::signal::{SigSet, Signal};
 use relay::RelayProgram;

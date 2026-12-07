@@ -25,7 +25,7 @@ use ftlproxy_wire::{
 };
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
-use ftlproxy_xe::testing::WAIT_USER_FENCE;
+use ftlproxy_xe::nr::WAIT_USER_FENCE;
 use zerocopy::{FromBytes, IntoBytes};
 
 pub(crate) const GUEST_PAGE_SIZE: NonZeroU64 = NonZeroU64::new(0x1000).unwrap();

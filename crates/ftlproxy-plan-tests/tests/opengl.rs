@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use ftlproxy_gltest::plan_contract_report;
+use ftlproxy_gltest::{pci, report};
 use ftlproxy_plan::step::{Captured, check_output};
 use ftlproxy_plan::{Action, Identity, Plan, Value, Values};
 
@@ -51,4 +51,20 @@ fn opengl_reports_satisfy_their_plans() {
         let failures = check_output(&run, Some(&identity), &captured);
         assert!(failures.is_empty(), "{}: {failures:?}", path.display());
     }
+}
+
+fn plan_contract_report(renderer: &str) -> String {
+    let mut report = report::Report::default();
+    report.device = Some(report::Gpu {
+        function: pci::Function {
+            pci_address: "0001:00:00.0".to_owned(),
+            vendor_id: 0x1234,
+            device_id: 0xabcd,
+        },
+        gl: Some(report::Gl {
+            renderer: renderer.to_owned(),
+            version: "4.6 (Core Profile) Mesa 26.2.5".to_owned(),
+        }),
+    });
+    ftlproxy_report::to_json(&report)
 }

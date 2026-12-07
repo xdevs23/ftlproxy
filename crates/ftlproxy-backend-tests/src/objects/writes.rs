@@ -5,7 +5,7 @@ use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::pages::PageRun;
-use ftlproxy_xe::testing::{EXEC, GEM_CREATE, VM_BIND};
+use ftlproxy_xe::nr::{EXEC, GEM_CREATE, VM_BIND};
 use vm_memory::{Bytes, GuestAddress};
 
 use super::recording_session::RecordedRequest;

@@ -136,16 +136,15 @@ fn run(report: &mut Report) -> Result<(), Failed> {
     let _completed_by_the_blocking_write =
         unsafe { queue.enqueue_write_buffer(&mut buffer, CL_BLOCKING, 0, &values, &[]) }
             .map_err(opencl(Step::Write))?;
-    // SAFETY: the arguments are the buffer and a `uint`, as the kernel declares them, and the
-    // work items cover the buffer.
-    let _completed_before_the_finish = unsafe {
-        ExecuteKernel::new(&kernel)
-            .set_arg(&buffer)
-            .set_arg(&SEED)
-            .set_global_work_size(ELEMENTS)
-            .enqueue_nd_range(&queue)
-    }
-    .map_err(opencl(Step::Dispatch))?;
+    let mut dispatch = ExecuteKernel::new(&kernel);
+    // SAFETY: the kernel declares its first argument as the buffer.
+    let with_buffer = unsafe { dispatch.set_arg(&buffer) };
+    // SAFETY: the kernel declares its second argument as a `uint`, the type of `SEED`.
+    let with_seed = unsafe { with_buffer.set_arg(&SEED) };
+    let sized = with_seed.set_global_work_size(ELEMENTS);
+    // SAFETY: both arguments of the kernel are set, and the work items cover the buffer.
+    let _completed_before_the_finish =
+        unsafe { sized.enqueue_nd_range(&queue) }.map_err(opencl(Step::Dispatch))?;
     queue.finish().map_err(opencl(Step::Finish))?;
     // SAFETY: the read blocks until the runtime wrote `values`, which the buffer fits.
     let _completed_by_the_blocking_read =

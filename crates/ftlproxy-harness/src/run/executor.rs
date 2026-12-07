@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use ftlproxy_exec::Source;
 use ftlproxy_executor::io_error;
 use ftlproxy_plan::{Identity, Requirement};
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 
 use super::{CollectError, write_run_file};
 

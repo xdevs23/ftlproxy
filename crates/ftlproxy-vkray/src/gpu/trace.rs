@@ -261,17 +261,18 @@ impl Target<'_> {
             access: vk::AccessFlags2::SHADER_WRITE,
         };
         core.run(path.step, |commands| {
+            // SAFETY: `record_barrier` is an `unsafe fn`. As it requires, the command buffer of
+            // `Device::run` belongs to the device and is recording.
+            unsafe { core.record_barrier(commands, BUILD_WRITE, reading) };
             // SAFETY: ash declares the vkCmd functions only as `unsafe fn`. As they require, the
-            // command buffer of `Device::run` belongs to the device and is recording, the pipeline,
-            // its layout and the descriptor set belong to the device and live as long as the
-            // tracer, and the view fills the push constant range of the layout. `record_barrier`
-            // requires the same command buffer.
-            unsafe {
-                core.record_barrier(commands, BUILD_WRITE, reading);
-                raw.cmd_bind_pipeline(commands, point, pipeline);
-                raw.cmd_bind_descriptor_sets(commands, point, layout, 0, &[self.set], &[]);
-                raw.cmd_push_constants(commands, layout, STAGES, 0, self.view.as_bytes());
-            }
+            // command buffer is recording, and the pipeline belongs to the device and lives as long
+            // as the tracer.
+            unsafe { raw.cmd_bind_pipeline(commands, point, pipeline) };
+            // SAFETY: as for the pipeline, the layout and the descriptor set belong to the device
+            // and live as long as the tracer.
+            unsafe { raw.cmd_bind_descriptor_sets(commands, point, layout, 0, &[self.set], &[]) };
+            // SAFETY: as for the pipeline, and the view fills the push constant range of the layout.
+            unsafe { raw.cmd_push_constants(commands, layout, STAGES, 0, self.view.as_bytes()) };
             launch(commands);
             // SAFETY: `record_barrier` is an `unsafe fn`. As it requires, the command buffer of
             // `Device::run` belongs to the device and is recording.

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use crate::fixtures::{foundation_rule, listed, listing_crate, names, open_rules, serves, vendors};
+use crate::fixtures::{
+    foundation_rule, listed, listing_crates, names, open_rules, serves, vendors,
+};
 
 fn ordered_rules() -> Rules {
     Rules {
@@ -20,7 +22,7 @@ fn layers_of(
         rules,
         vendors,
         &BTreeMap::new(),
-        listing_crate(),
+        listing_crates(),
         BTreeSet::new(),
     )
 }
@@ -204,7 +206,7 @@ fn crate_that_lists_the_vendors_must_have_a_layer() {
         open_rules(),
         &vendors(),
         &BTreeMap::new(),
-        "missing".to_owned(),
+        BTreeSet::from(["missing".to_owned()]),
         BTreeSet::new(),
     )
     .expect_err("the listing crate has no layer");
@@ -227,7 +229,7 @@ fn only_the_layers_without_driver_knowledge_name_no_vendor() {
 
 fn document_with_rules(extra: &str) -> String {
     format!(
-        "vendors_listed_by = \"app\"\n[layers]\napp = \"wiring\"\n[vendors]\n\
+        "vendors_listed_by = [\"app\"]\n[layers]\napp = \"wiring\"\n[vendors]\n\
          [rules.foundation]\nmay_depend_on = []\norder = []\n\
          [rules.tools]\nmay_depend_on = [\"tools\"]\n\
          [rules.worker]\nmay_depend_on = [\"worker\"]\n\
@@ -237,7 +239,7 @@ fn document_with_rules(extra: &str) -> String {
 }
 
 const DOCUMENT: &str = r#"
-    vendors_listed_by = "app"
+    vendors_listed_by = ["app"]
 
     [layers]
     app = "worker"
@@ -291,7 +293,7 @@ fn document_becomes_layers() {
         &HashSet::from([Layer::Foundation])
     );
     assert_eq!(layers.rules().may_depend_on(Layer::Wiring).len(), 5);
-    assert_eq!(layers.listing_crate(), "app");
+    assert_eq!(layers.listing_crates().collect::<Vec<_>>(), ["app"]);
     assert_eq!(
         layers.directories_without_vendor(),
         &BTreeSet::from([ListedDirectory {
@@ -346,7 +348,7 @@ fn document_with_a_wrong_part_is_refused_with_the_part_named() {
         ),
         (
             "a missing crate that lists the vendors",
-            document_with_rules("").replace("vendors_listed_by = \"app\"\n", ""),
+            document_with_rules("").replace("vendors_listed_by = [\"app\"]\n", ""),
             "vendors_listed_by",
         ),
         (
@@ -400,7 +402,7 @@ fn crate_that_serves_a_vendor_is_a_crate_of_the_layers_and_serves_a_listed_vendo
             open_rules(),
             &vendors(),
             serves,
-            listing_crate(),
+            listing_crates(),
             BTreeSet::new(),
         )
     };

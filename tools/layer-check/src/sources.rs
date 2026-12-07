@@ -6,8 +6,8 @@ use std::{fmt, fs, io};
 
 use proc_macro2::{LexError, TokenStream};
 
-use crate::layers::Layers;
-use crate::metadata::Workspace;
+use crate::layers::{Layer, Layers};
+use crate::metadata::{Kind, Workspace};
 use crate::unsafe_code::{self, MissingForbid};
 use crate::vendor_names::{self, FoundIn, VendorMention};
 
@@ -29,11 +29,21 @@ impl SourceFile {
     }
 }
 
+pub(crate) const REGISTER_MODULE: &str = "src/register.rs";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MissingRegistration {
+    pub(crate) listing_crate: String,
+    pub(crate) crate_name: String,
+    pub(crate) path: PathBuf,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Findings {
     pub(crate) missing_forbids: Vec<MissingForbid>,
     pub(crate) vendor_mentions: Vec<VendorMention>,
     pub(crate) missing_directories: Vec<PathBuf>,
+    pub(crate) missing_registrations: Vec<MissingRegistration>,
 }
 
 impl Findings {
@@ -41,6 +51,7 @@ impl Findings {
         !self.missing_forbids.is_empty()
             || !self.vendor_mentions.is_empty()
             || !self.missing_directories.is_empty()
+            || !self.missing_registrations.is_empty()
     }
 }
 
@@ -50,6 +61,7 @@ pub(crate) fn check(workspace: &Workspace, layers: &Layers) -> Result<Findings, 
         missing_forbids: Vec::new(),
         vendor_mentions: Vec::new(),
         missing_directories: Vec::new(),
+        missing_registrations: find_missing_registrations(workspace, layers)?,
     };
     for (name, member) in &workspace.crates {
         findings
@@ -89,6 +101,38 @@ pub(crate) fn check(workspace: &Workspace, layers: &Layers) -> Result<Findings, 
         }
     }
     Ok(findings)
+}
+
+fn find_missing_registrations(
+    workspace: &Workspace,
+    layers: &Layers,
+) -> Result<Vec<MissingRegistration>, Error> {
+    let registered = workspace.edges.iter().filter(|edge| {
+        layers
+            .listing_crates()
+            .any(|listing| listing == edge.dependent)
+            && edge.kinds.contains(&Kind::Normal)
+            && layers.layer_of(&edge.dependency) == Some(Layer::Vendor)
+    });
+    let mut missing = Vec::new();
+    for edge in registered {
+        let Some(member) = workspace.crates.get(&edge.dependency) else {
+            continue;
+        };
+        let path = member.directory.join(REGISTER_MODULE);
+        let exists = path.try_exists().map_err(|source| Error::Read {
+            path: path.clone(),
+            source,
+        })?;
+        if !exists {
+            missing.push(MissingRegistration {
+                listing_crate: edge.dependent.clone(),
+                crate_name: edge.dependency.clone(),
+                path,
+            });
+        }
+    }
+    Ok(missing)
 }
 
 fn read_source(path: &Path) -> Result<Option<String>, Error> {

@@ -32,6 +32,7 @@ pub mod query;
 pub mod queue;
 mod quirk;
 mod region;
+pub mod register;
 mod sweep;
 mod wait;
 

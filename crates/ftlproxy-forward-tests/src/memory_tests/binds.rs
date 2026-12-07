@@ -6,7 +6,7 @@ use ftlproxy_uapi_xe::*;
 use ftlproxy_vm::Mapping;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::VmId;
-use ftlproxy_xe::testing::{VM_BIND, VM_DESTROY};
+use ftlproxy_xe::nr::{VM_BIND, VM_DESTROY};
 use zerocopy::FromBytes;
 
 use super::{FIRST_ID, Setup, bind, bind_op, id, sync};

@@ -12,14 +12,21 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
 unused_results = "deny"
 unreachable_pub = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
-undocumented_unsafe_blocks = "deny"
+allow_attributes = "deny"
+disallowed_methods = "deny"
 let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+multiple_unsafe_ops_per_block = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
 
 [workspace.dependencies]
 ash = "=0.38.0"
@@ -59,7 +66,9 @@ ftlproxy-backend-hello-delay = { path = "crates/ftlproxy-backend-hello-delay" }
 ftlproxy-backend-objects = { path = "crates/ftlproxy-backend-objects" }
 ftlproxy-backend-region = { path = "crates/ftlproxy-backend-region" }
 ftlproxy-backend-region-fake = { path = "crates/ftlproxy-backend-region-fake" }
+ftlproxy-backend-test-support = { path = "crates/ftlproxy-backend-test-support" }
 ftlproxy-backend-tests = { path = "crates/ftlproxy-backend-tests" }
+ftlproxy-build-script = { path = "crates/ftlproxy-build-script" }
 ftlproxy-causes = { path = "crates/ftlproxy-causes" }
 ftlproxy-clcompute = { path = "crates/ftlproxy-clcompute" }
 ftlproxy-compute = { path = "crates/ftlproxy-compute" }
@@ -105,6 +114,7 @@ ftlproxy-thread-join = { path = "crates/ftlproxy-thread-join" }
 ftlproxy-uapi = { path = "crates/ftlproxy-uapi" }
 ftlproxy-uapi-xe = { path = "crates/ftlproxy-uapi-xe" }
 ftlproxy-vendors = { path = "crates/ftlproxy-vendors" }
+ftlproxy-vendors-host = { path = "crates/ftlproxy-vendors-host" }
 ftlproxy-vendors-tests = { path = "crates/ftlproxy-vendors-tests" }
 ftlproxy-vhost-test-frontend = { path = "crates/ftlproxy-vhost-test-frontend" }
 ftlproxy-vkcompute = { path = "crates/ftlproxy-vkcompute" }
@@ -120,5 +130,6 @@ ftlproxy-xe = { path = "crates/ftlproxy-xe" }
 ftlproxy-xe-host = { path = "crates/ftlproxy-xe-host" }
 ftlproxy-xe-memtest = { path = "crates/ftlproxy-xe-memtest" }
 ftlproxy-xe-self-test = { path = "crates/ftlproxy-xe-self-test" }
+ftlproxy-xe-test-support = { path = "crates/ftlproxy-xe-test-support" }
 ftlproxy-zecompute = { path = "crates/ftlproxy-zecompute" }
 zerocopy = { version = "=0.8.63", features = ["derive"] }

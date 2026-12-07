@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
-vendors_listed_by = "ftlproxy-vendors"
+vendors_listed_by = ["ftlproxy-vendors", "ftlproxy-vendors-host"]
 
 [layers]
 ftlproxy-clcompute = "tools"
@@ -27,6 +27,7 @@ ftlproxy-backend-hello-delay = "worker"
 ftlproxy-backend-objects = "worker"
 ftlproxy-backend-region = "worker"
 ftlproxy-backend-region-fake = "worker"
+ftlproxy-backend-test-support = "worker"
 ftlproxy-exec = "worker"
 ftlproxy-exec-emulated = "worker"
 ftlproxy-exec-held = "worker"
@@ -55,11 +56,18 @@ ftlproxy-test-relay = "wiring"
 ftlproxy-xe-self-test = "wiring"
 
 ftlproxy-vendors = "wiring"
+ftlproxy-vendors-host = "wiring"
 
 ftlproxy-vendors-tests = "wiring"
 
 [vendors]
-xe = ["ftlproxy-uapi-xe", "ftlproxy-xe", "ftlproxy-xe-host", "ftlproxy-xe-memtest"]
+xe = [
+  "ftlproxy-uapi-xe",
+  "ftlproxy-xe",
+  "ftlproxy-xe-host",
+  "ftlproxy-xe-memtest",
+  "ftlproxy-xe-test-support",
+]
 
 [serves]
 ftlproxy-backend-tests = "xe"
@@ -77,6 +85,7 @@ order = [
   "ftlproxy-causes",
   "ftlproxy-report",
   "ftlproxy-out-dir",
+  "ftlproxy-build-script",
   "ftlproxy-mutex-lock",
   "ftlproxy-thread-join",
   "ftlproxy-async-fd",

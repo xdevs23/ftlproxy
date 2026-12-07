@@ -27,8 +27,6 @@ mod hello;
 mod ring;
 mod session;
 mod shared;
-#[cfg(any(test, feature = "testing"))]
-pub mod testing;
 
 use device::Device;
 pub use hello::{Answer, HelloReplies, Immediate, Sent};

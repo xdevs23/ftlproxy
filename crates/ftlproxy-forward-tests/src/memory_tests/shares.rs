@@ -6,7 +6,7 @@ use ftlproxy_guest::{Backend, Wait};
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::{Errno, Reply, Request, SessionId, SessionObject, ShareId};
-use ftlproxy_xe::testing::{GEM_CREATE, VM_BIND, WAIT_USER_FENCE};
+use ftlproxy_xe::nr::{GEM_CREATE, VM_BIND, WAIT_USER_FENCE};
 use zerocopy::FromBytes;
 
 use super::file::{HomeVec, Ref};

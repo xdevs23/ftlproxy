@@ -8,7 +8,7 @@ use ftlproxy_executor::CallError;
 use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_wire::session::{ExportId, SessionEvent};
 use ftlproxy_wire::{Errno, SessionId, ShareId};
-use ftlproxy_xe::testing::{EXEC, VM_BIND};
+use ftlproxy_xe::nr::{EXEC, VM_BIND};
 use vm_memory::{Bytes, GuestAddress};
 
 use super::recording_session::{RecordedRequest, point};

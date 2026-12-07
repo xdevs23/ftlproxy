@@ -7,7 +7,7 @@ use ftlproxy_guest::{Submitted, Wait};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::session::Fence;
 use ftlproxy_wire::{Errno, SessionId};
-use ftlproxy_xe::testing::{EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY};
+use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{POINT, QUEUE, Setup, queue_id, sync};

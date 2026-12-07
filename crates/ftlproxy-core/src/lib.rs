@@ -32,6 +32,9 @@
 //! [`DrmName`] is the name that the DRM core reports for a driver. The guest and the host select
 //! the vendor of a device by that name.
 //!
+//! [`registered_vendors!`] defines the type that chooses the vendor of a device among the vendors
+//! that the code wiring them together registers.
+//!
 //! This crate does not refer to a driver.
 
 #![no_std]
@@ -41,6 +44,8 @@ pub mod driver;
 pub mod drm;
 pub mod host;
 pub mod policy;
+#[doc(hidden)]
+pub mod registered;
 pub mod rewrite;
 pub mod walk;
 

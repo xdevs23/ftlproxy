@@ -280,24 +280,32 @@ impl Libva {
     fn load() -> Result<Libva, libloading::Error> {
         // SAFETY: libloading does not have a safe form of loading a library, since the library
         // runs its initializers. Those of libva only set up its own state.
-        let (va, drm) = unsafe { (Library::new(LIBVA)?, Library::new(LIBVA_DRM)?) };
-        // SAFETY: each type is the declaration of the function in `va.h` or `va_drm.h` of libva
-        // 2, and the functions are fields of the value that owns both libraries, so a function
-        // cannot outlive its library.
-        unsafe {
-            Ok(Libva {
-                get_display_drm: function(&drm, c"vaGetDisplayDRM")?,
-                set_info_callback: function(&va, c"vaSetInfoCallback")?,
-                initialize: function(&va, c"vaInitialize")?,
-                terminate: function(&va, c"vaTerminate")?,
-                query_vendor_string: function(&va, c"vaQueryVendorString")?,
-                max_num_profiles: function(&va, c"vaMaxNumProfiles")?,
-                max_num_entrypoints: function(&va, c"vaMaxNumEntrypoints")?,
-                query_config_profiles: function(&va, c"vaQueryConfigProfiles")?,
-                query_config_entrypoints: function(&va, c"vaQueryConfigEntrypoints")?,
-                _libraries: [va, drm],
-            })
-        }
+        let va = unsafe { Library::new(LIBVA)? };
+        // SAFETY: as for libva, whose display for DRM devices this library adds.
+        let drm = unsafe { Library::new(LIBVA_DRM)? };
+        Ok(Libva {
+            // SAFETY: the type is the declaration in `va_drm.h` of libva 2, and the value owns the
+            // library.
+            get_display_drm: unsafe { function(&drm, c"vaGetDisplayDRM") }?,
+            // SAFETY: the type is the declaration in `va.h` of libva 2, and the value owns the
+            // library.
+            set_info_callback: unsafe { function(&va, c"vaSetInfoCallback") }?,
+            // SAFETY: as for `vaSetInfoCallback`.
+            initialize: unsafe { function(&va, c"vaInitialize") }?,
+            // SAFETY: as for `vaSetInfoCallback`.
+            terminate: unsafe { function(&va, c"vaTerminate") }?,
+            // SAFETY: as for `vaSetInfoCallback`.
+            query_vendor_string: unsafe { function(&va, c"vaQueryVendorString") }?,
+            // SAFETY: as for `vaSetInfoCallback`.
+            max_num_profiles: unsafe { function(&va, c"vaMaxNumProfiles") }?,
+            // SAFETY: as for `vaSetInfoCallback`.
+            max_num_entrypoints: unsafe { function(&va, c"vaMaxNumEntrypoints") }?,
+            // SAFETY: as for `vaSetInfoCallback`.
+            query_config_profiles: unsafe { function(&va, c"vaQueryConfigProfiles") }?,
+            // SAFETY: as for `vaSetInfoCallback`.
+            query_config_entrypoints: unsafe { function(&va, c"vaQueryConfigEntrypoints") }?,
+            _libraries: [va, drm],
+        })
     }
 
     fn open_display(&self, fd: c_int) -> Result<InitializedDisplay<'_>, VaError> {
@@ -496,12 +504,14 @@ mod tests {
     #[test]
     fn a_listing_has_the_values_that_libva_counted() {
         let listed = list("f", 3, |values, count| {
-            // SAFETY: `list` passes room for three values and a count that is valid for writes.
-            unsafe {
-                values.write(7);
-                values.add(1).write(17);
-                count.write(2);
-            }
+            // SAFETY: `list` passes room for three values.
+            unsafe { values.write(7) };
+            // SAFETY: the second of the three values is in the room that `list` passes.
+            let second = unsafe { values.add(1) };
+            // SAFETY: `second` points into the room for three values.
+            unsafe { second.write(17) };
+            // SAFETY: `list` passes a count that is valid for writes.
+            unsafe { count.write(2) };
             SUCCESS
         });
         assert_eq!(listed.unwrap(), [7, 17]);

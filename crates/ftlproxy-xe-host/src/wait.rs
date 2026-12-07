@@ -46,9 +46,13 @@ impl Waiting {
     }
 
     fn timeout(&self) -> &AtomicI64 {
+        let args = self.args.get();
+        // SAFETY: `args` points to the struct in the cell of `self`, and taking the address of a
+        // field reads nothing.
+        let timeout = unsafe { &raw mut (*args).timeout };
         // SAFETY: the timeout is an aligned `i64` of the struct, which every thread accesses as an
         // atomic.
-        unsafe { AtomicI64::from_ptr(&raw mut (*self.args.get()).timeout) }
+        unsafe { AtomicI64::from_ptr(timeout) }
     }
 }
 

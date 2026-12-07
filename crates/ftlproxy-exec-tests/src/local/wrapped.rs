@@ -16,19 +16,19 @@ use ftlproxy_host_driver::sweep::{Recorded, Replied};
 use ftlproxy_host_driver::{HostDriver, page_size};
 use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, LogFile};
 use ftlproxy_uapi_xe::*;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::{ExportId, ObjectId, VmId};
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
-use ftlproxy_xe::testing::WAIT_USER_FENCE;
+use ftlproxy_xe::nr::WAIT_USER_FENCE;
 use ftlproxy_xe_host::XeHost;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::device_query::{engine, query, returned, run, xe};
 use super::list;
-use crate::XE;
 use crate::fake::FakeNode;
+use crate::xe_vendor;
 
 struct FakeXe {
     ioctl: fn(u32, &mut [u8]) -> Result<(), Errno>,
@@ -43,7 +43,7 @@ impl FakeXe {
         let file = node.file().clone();
         let node = NodeFile { node, file };
         let exports = self.exports.clone();
-        LocalSession::new(id, XE, node, events, None, page_size(), exports)
+        LocalSession::new(id, xe_vendor(), node, events, None, page_size(), exports)
     }
 }
 
@@ -103,7 +103,9 @@ fn policed(ioctl: fn(u32, &mut [u8]) -> Result<(), Errno>) -> Box<dyn Session> {
         sessions: AtomicU32::new(0),
         exports: Arc::default(),
     };
-    Policed::new(executor, XE).open(discard_events()).unwrap()
+    Policed::new(executor, xe_vendor())
+        .open(discard_events())
+        .unwrap()
 }
 
 #[test]
@@ -285,7 +287,7 @@ fn the_log_records_each_operation_for_a_backend_in_the_process_with_its_result()
     let dir = tempfile::tempdir().unwrap();
     let file = LogFile::create(dir.path(), "test").unwrap();
     let log = file.log();
-    let executor = Logged::new(Policed::new(fake_xe(), XE), log.clone(), Xe);
+    let executor = Logged::new(Policed::new(fake_xe(), xe_vendor()), log.clone(), Xe);
     let mut session = executor.open_in_process(discard_events()).unwrap();
     let vm = VmId(NonZeroU32::new(9).unwrap());
     let bind = MemoryBind {
@@ -381,7 +383,7 @@ mod held {
     use ftlproxy_uapi_xe::DRM_XE_DEVICE_QUERY_CONFIG;
     use ftlproxy_wire::session::{ObjectId, Range, VmId};
     use ftlproxy_xe::nr::DEVICE_QUERY;
-    use ftlproxy_xe::testing::WAIT_USER_FENCE;
+    use ftlproxy_xe::nr::WAIT_USER_FENCE;
     use zerocopy::IntoBytes;
 
     use super::{fake_xe, query};

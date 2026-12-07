@@ -83,9 +83,14 @@ fn describe(instance: &Instance, candidate: &Candidate) -> Result<PhysicalDevice
     })?;
     let has_budget = (extensions.iter())
         .any(|extension| extension.extension_name_as_c_str() == Ok(vk::EXT_MEMORY_BUDGET_NAME));
-    // SAFETY: `budget` is an `unsafe fn`. As it requires, the instance lists the physical
-    // device, which has `VK_EXT_memory_budget`.
-    let budgets = has_budget.then(|| unsafe { [budget(raw, device), budget(raw, device)] });
+    let budgets = has_budget.then(|| {
+        // SAFETY: `budget` is an `unsafe fn`. As it requires, the instance lists the physical
+        // device, which has `VK_EXT_memory_budget`.
+        let first = unsafe { budget(raw, device) };
+        // SAFETY: as for the first reading.
+        let second = unsafe { budget(raw, device) };
+        [first, second]
+    });
     // SAFETY: ash declares vkGetPhysicalDeviceMemoryProperties only as an `unsafe fn`. As the
     // call requires, the instance lists the physical device.
     let memory = unsafe { raw.get_physical_device_memory_properties(device) };

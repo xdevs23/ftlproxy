@@ -14,7 +14,7 @@ use ftlproxy_wire::session::{
     Executed, ExportId, Fence, ObjectId, QueueId, SessionReply, SessionRequest, VmId, Watch,
 };
 use ftlproxy_wire::{Called, Errno, SessionId};
-use ftlproxy_xe::testing::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_CREATE};
+use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_CREATE};
 use rustix::fs::{MemfdFlags, memfd_create};
 use zerocopy::FromBytes;
 

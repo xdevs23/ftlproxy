@@ -8,7 +8,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::query::ENGINE_CYCLES_CLOCKS;
 use crate::rewrite;
-use crate::testing::{mem_regions_data, region};
+use ftlproxy_xe_test_support::{mem_regions_data, region};
 
 #[test]
 fn mem_regions_reports_the_guest_system_memory_and_passes_vram_through() {

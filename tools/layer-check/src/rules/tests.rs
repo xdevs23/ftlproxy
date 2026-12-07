@@ -174,6 +174,34 @@ mod vendors {
     }
 
     #[test]
+    fn every_crate_that_lists_the_vendors_must_depend_on_each_vendor() {
+        let layers = crate::layers::Layers::new(
+            crate::fixtures::listed(),
+            open_rules(),
+            &crate::fixtures::vendors(),
+            &crate::fixtures::serves(),
+            ["program".to_owned(), "worker".to_owned()].into(),
+            BTreeSet::new(),
+        )
+        .expect("the layers are consistent");
+        let edges = vec![
+            depends("program", "driver"),
+            depends("program", "other-driver"),
+            depends("worker", "driver"),
+        ];
+
+        let verdict = check(&workspace_without_vendor_list(edges), &layers);
+
+        assert_eq!(
+            verdict.problems,
+            [Problem::VendorNotListed {
+                vendor: "second".to_owned(),
+                listing_crate: "worker".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
     fn crate_may_not_depend_on_a_layer_that_the_rule_leaves_out() {
         let edge = depends("driver", "worker");
 

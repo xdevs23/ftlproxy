@@ -4,7 +4,7 @@ use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::{
     DRM_XE_MEM_REGION_CLASS_SYSMEM, DRM_XE_MEM_REGION_CLASS_VRAM, DRM_XE_QUERY_GT_TYPE_MEDIA,
 };
-use ftlproxy_xe::testing::{mem_regions_data, region};
+use ftlproxy_xe_test_support::{mem_regions_data, region};
 use zerocopy::IntoBytes;
 
 use super::*;

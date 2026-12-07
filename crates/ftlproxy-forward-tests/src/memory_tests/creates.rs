@@ -4,8 +4,8 @@ use ftlproxy_guest::Wait;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::pages::PageRun;
+use ftlproxy_xe::nr::GEM_CREATE;
 use ftlproxy_xe::nr::GEM_MMAP_OFFSET;
-use ftlproxy_xe::testing::GEM_CREATE;
 
 use super::file::PAGES;
 use super::{CREATOR, FIRST_ID, Setup, gem_create, id};

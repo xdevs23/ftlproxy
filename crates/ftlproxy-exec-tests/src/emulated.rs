@@ -17,7 +17,7 @@ use ftlproxy_wire::session::{ChangeList, ObjectId, Range, VmId};
 use ftlproxy_wire::{Errno, PciConfigHeader};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
-use ftlproxy_xe::testing::{GEM_CREATE, VM_BIND, VM_CREATE, VM_DESTROY};
+use ftlproxy_xe::nr::{GEM_CREATE, VM_BIND, VM_CREATE, VM_DESTROY};
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 

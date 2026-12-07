@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::fixtures::{TestDirectory, layers, layers_with_directories, open_rules};
+use crate::fixtures::{
+    TestDirectory, depends, depends_as, layers, layers_with_directories, open_rules,
+};
 use crate::layers::Layer;
-use crate::metadata::Crate;
+use crate::metadata::{Crate, Role};
 
 #[test]
 fn rust_files_below_the_directory_are_read_in_the_order_of_their_paths() {
@@ -68,6 +70,8 @@ fn check_applies_the_rules_to_the_crates_of_the_workspace_by_their_layers() {
             Crate {
                 directory: directory.path().join(name),
                 roots: vec![directory.path().join(name).join("src/lib.rs")],
+                role: Role::Shipped,
+                features: BTreeMap::new(),
             },
         )
     };
@@ -75,6 +79,7 @@ fn check_applies_the_rules_to_the_crates_of_the_workspace_by_their_layers() {
         crates: ["worker", "program", "driver"].map(member).into(),
         path_entries: BTreeMap::new(),
         edges: Vec::new(),
+        feature_requests: Vec::new(),
     };
     let layers = layers(open_rules());
 
@@ -110,6 +115,7 @@ fn empty_workspace() -> Workspace {
         crates: BTreeMap::new(),
         path_entries: BTreeMap::new(),
         edges: Vec::new(),
+        feature_requests: Vec::new(),
     }
 }
 
@@ -214,7 +220,77 @@ fn findings_do_not_fail_when_there_are_none() {
         missing_forbids: Vec::new(),
         vendor_mentions: Vec::new(),
         missing_directories: Vec::new(),
+        missing_registrations: Vec::new(),
     };
 
     assert!(!findings.failed());
+}
+
+fn crates_in(directory: &TestDirectory, names: &[&str]) -> BTreeMap<String, Crate> {
+    names
+        .iter()
+        .map(|&name| {
+            let member = Crate {
+                directory: directory.path().join(name),
+                roots: Vec::new(),
+                role: Role::Shipped,
+                features: BTreeMap::new(),
+            };
+            (name.to_owned(), member)
+        })
+        .collect()
+}
+
+#[test]
+fn vendor_crate_that_a_listing_crate_depends_on_without_a_register_module_is_missing() {
+    let directory = TestDirectory::with(
+        "registrations",
+        &[
+            (
+                "driver/src/register.rs",
+                "pub type Vendor = crate::Driver;\n",
+            ),
+            ("worker/src/lib.rs", ""),
+        ],
+    );
+    let workspace = Workspace {
+        crates: crates_in(&directory, &["program", "driver", "other-driver", "worker"]),
+        path_entries: BTreeMap::new(),
+        edges: vec![
+            depends("program", "driver"),
+            depends("program", "other-driver"),
+            depends("program", "worker"),
+        ],
+        feature_requests: Vec::new(),
+    };
+
+    let findings = check(&workspace, &layers(open_rules())).expect("the sources are readable");
+
+    assert!(findings.failed());
+    assert_eq!(
+        findings.missing_registrations,
+        [MissingRegistration {
+            listing_crate: "program".to_owned(),
+            crate_name: "other-driver".to_owned(),
+            path: directory.path().join("other-driver/src/register.rs"),
+        }]
+    );
+}
+
+#[test]
+fn vendor_crate_that_only_tests_or_other_crates_depend_on_needs_no_register_module() {
+    let directory = TestDirectory::with("unregistered", &[("worker/src/lib.rs", "")]);
+    let workspace = Workspace {
+        crates: crates_in(&directory, &["program", "worker", "driver"]),
+        path_entries: BTreeMap::new(),
+        edges: vec![
+            depends_as("program", "driver", &[Kind::Dev]),
+            depends("worker", "driver"),
+        ],
+        feature_requests: Vec::new(),
+    };
+
+    let findings = check(&workspace, &layers(open_rules())).expect("the sources are readable");
+
+    assert_eq!(findings.missing_registrations, []);
 }

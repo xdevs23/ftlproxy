@@ -5,7 +5,7 @@ use std::os::unix::fs::FileExt;
 use ftlproxy_backend_objects::{Failure, MapRefusal};
 use ftlproxy_backend_region_fake as fake;
 use ftlproxy_wire::pages;
-use ftlproxy_xe::testing::VM_BIND;
+use ftlproxy_xe::nr::VM_BIND;
 
 use super::recording_session::RecordedRequest;
 use super::setup::{Setup, run};

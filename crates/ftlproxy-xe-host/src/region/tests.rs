@@ -3,7 +3,7 @@
 use ftlproxy_uapi_xe::DRM_XE_MEM_REGION_CLASS_VRAM;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::segment;
-use ftlproxy_xe::testing::{mem_regions_data, region};
+use ftlproxy_xe_test_support::{mem_regions_data, region};
 
 use super::*;
 

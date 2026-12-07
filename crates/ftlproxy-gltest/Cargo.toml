@@ -11,9 +11,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-plan-contract = []
-
 [dependencies]
 clap.workspace = true
 glow.workspace = true

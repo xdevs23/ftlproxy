@@ -8,6 +8,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.ftlproxy]
+role = "test"
+
 [lints]
 workspace = true
 
@@ -15,7 +18,7 @@ workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-uapi.workspace = true
 ftlproxy-uapi-xe.workspace = true
-ftlproxy-vendors = { workspace = true, features = ["host"] }
+ftlproxy-vendors-host.workspace = true
 ftlproxy-wire.workspace = true
 ftlproxy-xe.workspace = true
 zerocopy.workspace = true

@@ -144,9 +144,11 @@ mod tests {
                 *count = 3;
             } else {
                 for index in 0..2 {
+                    // SAFETY: `list` passes room for the count of the first call, which is 3.
+                    let value = unsafe { values.add(index) };
                     // SAFETY: the fake writes through the raw pointer of the C call for which it
-                    // stands, and `list` passes room for the count of the first call, which is 3.
-                    unsafe { values.add(index).write(10 + u32::try_from(index).unwrap()) };
+                    // stands, into the room that `list` passes.
+                    unsafe { value.write(10 + u32::try_from(index).unwrap()) };
                 }
                 *count = 2;
             }

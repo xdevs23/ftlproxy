@@ -9,12 +9,12 @@ use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{QueueWatch, SessionEvent, WatchId};
-use ftlproxy_xe::testing::{EXEC_QUEUE_CREATE, VM_CREATE};
+use ftlproxy_xe::nr::{EXEC_QUEUE_CREATE, VM_CREATE};
 
 use super::recording_session::{QUEUE, fired, point};
 use super::setup::{Setup, run};
 use super::{MAP, PAGE_SIZE, RAM};
-use crate::{XE, unshared};
+use crate::{unshared, xe_vendor};
 
 struct Reset;
 
@@ -32,7 +32,14 @@ impl Guest for Reset {
 fn bytes_come_back_to_a_guest_that_is_held_or_not_at_all() {
     let mut setup = Setup::new();
     let residency = Arc::new(Mirrored);
-    setup.objects = Objects::new(XE, residency, None, None, Box::new(Reset), unshared());
+    setup.objects = Objects::new(
+        xe_vendor(),
+        residency,
+        None,
+        None,
+        Box::new(Reset),
+        unshared(),
+    );
     let object = setup.create(&[run(RAM, 1)]);
     let vm = setup.vm();
     setup.bind(vm, MAP, object, 0, PAGE_SIZE);

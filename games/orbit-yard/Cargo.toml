@@ -29,14 +29,21 @@ ftlproxy-causes = { path = "../../crates/ftlproxy-causes" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
 unused_results = "deny"
 unreachable_pub = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
-undocumented_unsafe_blocks = "deny"
+allow_attributes = "deny"
+disallowed_methods = "deny"
 let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+multiple_unsafe_ops_per_block = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
 
 [package]
 name = "ftlproxy-orbit-yard"

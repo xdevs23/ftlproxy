@@ -10,7 +10,7 @@ use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::pages;
 use ftlproxy_wire::session::ObjectId;
-use ftlproxy_xe::testing::GEM_CREATE;
+use ftlproxy_xe::nr::GEM_CREATE;
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use super::setup::{Setup, run};

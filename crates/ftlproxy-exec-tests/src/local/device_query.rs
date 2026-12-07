@@ -12,8 +12,8 @@ use ftlproxy_xe::nr::DEVICE_QUERY;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{LocalSession, list};
-use crate::XE;
 use crate::fake::{FakeNode, node_file};
+use crate::xe_vendor;
 
 pub(super) const ALL_CONFIG_FLAGS: u64 = 0x3f;
 
@@ -112,7 +112,7 @@ fn run_on(
     let node = Arc::new(FakeNode::new(kernel));
     let mut session = LocalSession::new(
         SessionId(1),
-        XE,
+        xe_vendor(),
         node_file(&node),
         discard_events(),
         None,

@@ -361,6 +361,7 @@ version = "0.1.0"
 dependencies = [
  "ftlproxy-backend-objects",
  "ftlproxy-backend-region",
+ "ftlproxy-backend-test-support",
  "ftlproxy-core",
  "ftlproxy-executor",
  "ftlproxy-host-driver",
@@ -433,6 +434,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ftlproxy-backend-test-support"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-core",
+ "ftlproxy-wire",
+]
+
+[[package]]
 name = "ftlproxy-backend-tests"
 version = "0.1.0"
 dependencies = [
@@ -441,6 +450,7 @@ dependencies = [
  "ftlproxy-backend-objects",
  "ftlproxy-backend-region",
  "ftlproxy-backend-region-fake",
+ "ftlproxy-backend-test-support",
  "ftlproxy-core",
  "ftlproxy-executor",
  "ftlproxy-host-driver",
@@ -451,7 +461,7 @@ dependencies = [
  "ftlproxy-residency-mirrored",
  "ftlproxy-uapi",
  "ftlproxy-uapi-xe",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "ftlproxy-vhost-test-frontend",
  "ftlproxy-wire",
  "ftlproxy-xe",
@@ -464,6 +474,18 @@ dependencies = [
  "vm-memory",
  "vmm-sys-util",
  "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-build-script"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-causes",
+ "ftlproxy-out-dir",
+ "quote",
+ "serde",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -626,11 +648,12 @@ dependencies = [
  "ftlproxy-mutex-lock",
  "ftlproxy-uapi",
  "ftlproxy-uapi-xe",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "ftlproxy-vm",
  "ftlproxy-wire",
  "ftlproxy-xe",
  "ftlproxy-xe-host",
+ "ftlproxy-xe-test-support",
  "libc",
  "rustix",
  "tempfile",
@@ -747,7 +770,7 @@ dependencies = [
  "ftlproxy-render-nodes",
  "ftlproxy-report",
  "ftlproxy-residency",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "ftlproxy-wire",
  "maud",
  "nix",
@@ -788,7 +811,7 @@ dependencies = [
  "ftlproxy-log",
  "ftlproxy-render-nodes",
  "ftlproxy-report",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "rustix",
  "tempfile",
  "time",
@@ -875,6 +898,7 @@ version = "0.1.0"
 dependencies = [
  "ftlproxy-gltest",
  "ftlproxy-plan",
+ "ftlproxy-report",
 ]
 
 [[package]]
@@ -887,7 +911,7 @@ dependencies = [
  "ftlproxy-host-driver",
  "ftlproxy-report",
  "ftlproxy-uapi",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "ftlproxy-wire",
  "ftlproxy-xe",
  "regex",
@@ -923,7 +947,7 @@ dependencies = [
  "ftlproxy-residency",
  "ftlproxy-residency-direct",
  "ftlproxy-residency-mirrored",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "ftlproxy-vhost-test-frontend",
  "ftlproxy-wire",
  "rustix",
@@ -946,7 +970,7 @@ dependencies = [
  "ftlproxy-render-nodes",
  "ftlproxy-report",
  "ftlproxy-residency",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "nix",
  "tempfile",
 ]
@@ -1047,12 +1071,22 @@ dependencies = [
 name = "ftlproxy-vendors"
 version = "0.1.0"
 dependencies = [
+ "ftlproxy-build-script",
+ "ftlproxy-core",
+ "ftlproxy-uapi",
+ "ftlproxy-xe",
+]
+
+[[package]]
+name = "ftlproxy-vendors-host"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-build-script",
  "ftlproxy-core",
  "ftlproxy-host-driver",
  "ftlproxy-log",
  "ftlproxy-uapi",
  "ftlproxy-wire",
- "ftlproxy-xe",
  "ftlproxy-xe-host",
  "serde_json",
 ]
@@ -1064,7 +1098,7 @@ dependencies = [
  "ftlproxy-host-driver",
  "ftlproxy-uapi",
  "ftlproxy-uapi-xe",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "ftlproxy-wire",
  "ftlproxy-xe",
  "zerocopy",
@@ -1197,6 +1231,7 @@ dependencies = [
  "ftlproxy-uapi-xe",
  "ftlproxy-walk",
  "ftlproxy-wire",
+ "ftlproxy-xe-test-support",
  "zerocopy",
 ]
 
@@ -1211,6 +1246,7 @@ dependencies = [
  "ftlproxy-uapi-xe",
  "ftlproxy-wire",
  "ftlproxy-xe",
+ "ftlproxy-xe-test-support",
  "rustix",
  "serde",
  "serde_json",
@@ -1252,12 +1288,20 @@ dependencies = [
  "ftlproxy-report",
  "ftlproxy-uapi",
  "ftlproxy-uapi-xe",
- "ftlproxy-vendors",
+ "ftlproxy-vendors-host",
  "ftlproxy-wire",
  "ftlproxy-xe",
  "ftlproxy-xe-host",
  "rustix",
  "vm-memory",
+ "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-xe-test-support"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-uapi-xe",
  "zerocopy",
 ]
 

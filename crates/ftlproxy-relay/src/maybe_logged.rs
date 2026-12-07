@@ -2,7 +2,7 @@
 
 use ftlproxy_exec_wrappers::Logged;
 use ftlproxy_executor::{Events, Executor, InProcessExecutor, InProcessSession, Session};
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{DeviceIdentity, Errno, Health};
 

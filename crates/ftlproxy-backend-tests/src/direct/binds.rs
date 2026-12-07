@@ -5,7 +5,7 @@ use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::pages;
 use ftlproxy_wire::session::{ObjectId, VmId};
-use ftlproxy_xe::testing::VM_BIND;
+use ftlproxy_xe::nr::VM_BIND;
 
 use super::recording_session::RecordedRequest;
 use super::setup::{Setup, run};

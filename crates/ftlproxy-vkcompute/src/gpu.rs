@@ -81,15 +81,11 @@ impl<'d> ComputePipeline<'d> {
             .stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let set_layout = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: ash declares vkCreateDescriptorSetLayout only as an `unsafe fn`. As the call
-        // requires, the info and what it points to are valid until the call returns. `own` is an
-        // `unsafe fn` too. As it requires, the device creates the layout, and only the owner
-        // destroys it.
-        let set_layout = unsafe {
-            device.own(
-                Step::Pipeline,
-                raw.create_descriptor_set_layout(&set_layout, None),
-            )
-        }?;
+        // requires, the info and what it points to are valid until the call returns.
+        let created = unsafe { raw.create_descriptor_set_layout(&set_layout, None) };
+        // SAFETY: `own` is an `unsafe fn`. As it requires, the device created the layout, and only
+        // the owner destroys it.
+        let set_layout = unsafe { device.own(Step::Pipeline, created) }?;
         let set_layouts = [set_layout.handle()];
         let seed = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -99,10 +95,11 @@ impl<'d> ComputePipeline<'d> {
             .push_constant_ranges(&seed);
         // SAFETY: ash declares vkCreatePipelineLayout only as an `unsafe fn`. As the call
         // requires, the set layout belongs to the device, and the info and what it points to are
-        // valid until the call returns. `own` is an `unsafe fn` too. As it requires, the device
-        // creates the layout, and only the owner destroys it.
-        let layout =
-            unsafe { device.own(Step::Pipeline, raw.create_pipeline_layout(&layout, None)) }?;
+        // valid until the call returns.
+        let created = unsafe { raw.create_pipeline_layout(&layout, None) };
+        // SAFETY: `own` is an `unsafe fn`. As it requires, the device created the layout, and only
+        // the owner destroys it.
+        let layout = unsafe { device.own(Step::Pipeline, created) }?;
         let local_size = [vk::SpecializationMapEntry::default()
             .constant_id(0)
             .size(size_of::<u32>())];
@@ -150,11 +147,11 @@ impl<'d> ComputePipeline<'d> {
             .max_sets(1)
             .pool_sizes(&sizes);
         // SAFETY: ash declares vkCreateDescriptorPool only as an `unsafe fn`. As the call
-        // requires, the info and what it points to are valid until the call returns. `own` is an
-        // `unsafe fn` too. As it requires, the device creates the pool, and only the owner
-        // destroys it.
-        let descriptors =
-            unsafe { device.own(Step::Descriptors, raw.create_descriptor_pool(&pool, None)) }?;
+        // requires, the info and what it points to are valid until the call returns.
+        let created = unsafe { raw.create_descriptor_pool(&pool, None) };
+        // SAFETY: `own` is an `unsafe fn`. As it requires, the device created the pool, and only
+        // the owner destroys it.
+        let descriptors = unsafe { device.own(Step::Descriptors, created) }?;
         let set_layouts = [self.set_layout.handle()];
         let allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptors.handle())
@@ -186,19 +183,20 @@ impl<'d> ComputePipeline<'d> {
             let point = vk::PipelineBindPoint::COMPUTE;
             let layout = self.layout.handle();
             // SAFETY: ash declares the vkCmd functions only as `unsafe fn`. As they require, the
-            // command buffer of `Device::run` is recording, and the pipeline, its layout and the
-            // set belong to the device and outlive the run, which waits until the work completed.
-            // The seed is the push constant range of the layout, every device takes the
-            // workgroups, see `GROUPS`, and `record_barrier` requires a command buffer of the
-            // device that is recording.
-            unsafe {
-                raw.cmd_bind_pipeline(commands, point, self.pipeline.handle());
-                raw.cmd_bind_descriptor_sets(commands, point, layout, 0, &[set], &[]);
-                let stages = vk::ShaderStageFlags::COMPUTE;
-                raw.cmd_push_constants(commands, layout, stages, 0, &seed.to_ne_bytes());
-                raw.cmd_dispatch(commands, groups, 1, 1);
-                device.record_barrier(commands, written, Access::HOST_READ);
-            }
+            // command buffer of `Device::run` is recording, and the pipeline belongs to the device
+            // and outlives the run, which waits until the work completed.
+            unsafe { raw.cmd_bind_pipeline(commands, point, self.pipeline.handle()) };
+            // SAFETY: as for the pipeline, the layout and the set belong to the device and outlive
+            // the run, and the set matches the set layout of the layout.
+            unsafe { raw.cmd_bind_descriptor_sets(commands, point, layout, 0, &[set], &[]) };
+            let stages = vk::ShaderStageFlags::COMPUTE;
+            // SAFETY: as for the pipeline, and the seed is the push constant range of the layout.
+            unsafe { raw.cmd_push_constants(commands, layout, stages, 0, &seed.to_ne_bytes()) };
+            // SAFETY: as for the pipeline, and every device takes the workgroups, see `GROUPS`.
+            unsafe { raw.cmd_dispatch(commands, groups, 1, 1) };
+            // SAFETY: `record_barrier` requires a command buffer of the device that is recording,
+            // which the one of `Device::run` is.
+            unsafe { device.record_barrier(commands, written, Access::HOST_READ) };
         })
     }
 }

@@ -11,9 +11,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-testing = []
-
 [dependencies]
 vhost = { workspace = true, features = ["vhost-user-backend"] }
 vhost-user-backend.workspace = true
@@ -34,5 +31,6 @@ ftlproxy-wire = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+ftlproxy-backend-test-support.workspace = true
 ftlproxy-residency-mirrored.workspace = true
 virtio-queue = { workspace = true, features = ["test-utils"] }

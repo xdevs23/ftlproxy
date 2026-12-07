@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-xe-test-support"
+description = "The data of xe queries that tests build: memory regions and counted lists"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.ftlproxy]
+role = "test"
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-uapi-xe.workspace = true
+zerocopy.workspace = true

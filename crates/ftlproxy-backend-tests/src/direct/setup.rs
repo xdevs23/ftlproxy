@@ -18,7 +18,7 @@ use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::pages::{self, PageRun};
 use ftlproxy_wire::session::{Compare, Fence, ObjectId, Watch, WatchId};
 use ftlproxy_wire::{Errno, SessionId, ShareId};
-use ftlproxy_xe::testing::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_BIND, VM_CREATE};
+use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_BIND, VM_CREATE};
 use ftlproxy_xe_host::XeHost;
 use tempfile::TempDir;
 use vm_memory::{GuestAddress, GuestMemoryMmap};
@@ -27,7 +27,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use super::recording_session::{RecordedRequest, RecordingSession};
 use super::{PAGE, RAM};
 use crate::recorded_requests::RecordedRequests;
-use crate::{HOST_PAGE, XE, no_extensions, unshared};
+use crate::{HOST_PAGE, no_extensions, unshared, xe_vendor};
 
 const GEM_CLOSE: u32 = ioc_nr(DRM_IOCTL_GEM_CLOSE);
 
@@ -49,17 +49,17 @@ pub(super) struct Counting(&'static AtomicUsize);
 impl Registry for Counting {
     fn ioctl<V: Visitor>(&self, nr: u32) -> Option<Ioctl<V>> {
         let _earlier_walks_read_from_the_total = self.0.fetch_add(1, Ordering::Relaxed);
-        XE.ioctl(nr)
+        xe_vendor().ioctl(nr)
     }
 }
 
 impl Policy for Counting {
     fn check_use(&self, used: &dyn Feature) -> Result<(), UseDenied> {
-        XE.check_use(used)
+        xe_vendor().check_use(used)
     }
 
     fn host_rewrite(&self, operation: Operation) -> Option<HostRewrite> {
-        XE.host_rewrite(operation)
+        xe_vendor().host_rewrite(operation)
     }
 }
 

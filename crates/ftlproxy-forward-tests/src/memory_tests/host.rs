@@ -12,7 +12,7 @@ use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{Executed, Fence, ObjectId, WatchId};
 use ftlproxy_wire::{Called, Errno, Reply, Request, RequestId, SessionId, SessionObject, ShareId};
 use ftlproxy_xe::nr::GEM_MMAP_OFFSET;
-use ftlproxy_xe::testing::{
+use ftlproxy_xe::nr::{
     EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, GEM_CREATE, VM_BIND, VM_CREATE, VM_DESTROY,
 };
 use zerocopy::FromBytes;

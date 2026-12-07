@@ -17,7 +17,7 @@ use super::backend_channel::Shmem;
 use super::driver::Driver;
 use super::fake::{BLOCK, ECHO, gated_executor};
 use super::{call, echoed, failed, reply, serve, serve_with};
-use crate::XE;
+use crate::xe_vendor;
 
 impl Driver {
     pub(super) fn map(&mut self, shmem: &Receiver<Shmem>, id: u64, object: SessionObject) -> u64 {
@@ -49,7 +49,7 @@ fn unmapped_offset(message: Shmem) -> u64 {
 fn a_host_object_maps_into_the_region_and_is_released_for_another() {
     let (mut driver, _served) = serve_with(
         gated_executor().0,
-        XE,
+        xe_vendor(),
         NonZeroU64::new(2 * page_size().get()),
         Arc::new(Immediate),
     );
@@ -82,7 +82,7 @@ fn a_host_object_maps_into_the_region_and_is_released_for_another() {
 fn a_stop_and_continue_keeps_the_mappings_of_the_region() {
     let (mut driver, _served) = serve_with(
         gated_executor().0,
-        XE,
+        xe_vendor(),
         NonZeroU64::new(2 * page_size().get()),
         Arc::new(Immediate),
     );
@@ -105,7 +105,7 @@ fn a_map_that_the_device_takes_while_stopped_completes_once_it_continues() {
     let (executor, gate) = gated_executor();
     let (mut driver, _served) = serve_with(
         executor,
-        XE,
+        xe_vendor(),
         NonZeroU64::new(2 * page_size().get()),
         Arc::new(Immediate),
     );
@@ -132,7 +132,7 @@ fn a_map_that_the_device_takes_while_stopped_completes_once_it_continues() {
 fn a_reset_frees_the_range_of_a_mapping_once_the_frontend_no_longer_maps_it() {
     let (mut driver, _served) = serve_with(
         gated_executor().0,
-        XE,
+        xe_vendor(),
         Some(page_size()),
         Arc::new(Immediate),
     );
@@ -166,7 +166,7 @@ fn a_reset_frees_the_range_of_a_mapping_once_the_frontend_no_longer_maps_it() {
 fn a_release_of_the_region_ends_the_sessions_and_replies_once_every_mapping_is_unmapped() {
     let (mut driver, _served) = serve_with(
         gated_executor().0,
-        XE,
+        xe_vendor(),
         NonZeroU64::new(2 * page_size().get()),
         Arc::new(Immediate),
     );
@@ -215,7 +215,7 @@ fn a_device_offers_the_channel_of_the_backend_and_the_shared_memory_only_with_a_
     assert_eq!(without.frontend.get_protocol_features().unwrap(), base);
     let (mut with, _served) = serve_with(
         gated_executor().0,
-        XE,
+        xe_vendor(),
         NonZeroU64::new(2 * page_size().get()),
         Arc::new(Immediate),
     );

@@ -125,7 +125,7 @@ struct Document {
     vendors: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     serves: BTreeMap<String, String>,
-    vendors_listed_by: String,
+    vendors_listed_by: BTreeSet<String>,
     #[serde(default)]
     sources_without_vendor: SourcesWithoutVendor,
 }
@@ -147,7 +147,7 @@ pub(crate) struct Layers {
     of_crate: BTreeMap<String, Layer>,
     rules: Rules,
     vendor_of: HashMap<String, String>,
-    listing_crate: String,
+    listing_crates: BTreeSet<String>,
     directories_without_vendor: BTreeSet<ListedDirectory>,
 }
 
@@ -183,23 +183,19 @@ impl Layers {
         rules: Rules,
         vendors: &BTreeMap<String, Vec<String>>,
         serves: &BTreeMap<String, String>,
-        listing_crate: String,
+        listing_crates: BTreeSet<String>,
         directories_without_vendor: BTreeSet<ListedDirectory>,
     ) -> Result<Self, Error> {
         check_vendors(vendors)?;
         check_serving_crates(serves, &listed, vendors)?;
         let of_crate = assign_layers(listed, &rules, vendors)?;
-        if !of_crate.contains_key(&listing_crate) {
-            return Err(Error::ListingCrateWithoutLayer {
-                name: listing_crate,
-            });
-        }
+        check_listing_crates(&listing_crates, &of_crate)?;
         let vendor_of = map_crates_to_vendors(vendors, serves);
         Ok(Self {
             of_crate,
             rules,
             vendor_of,
-            listing_crate,
+            listing_crates,
             directories_without_vendor,
         })
     }
@@ -224,8 +220,8 @@ impl Layers {
         self.vendor_of.values().map(String::as_str).collect()
     }
 
-    pub(crate) fn listing_crate(&self) -> &str {
-        &self.listing_crate
+    pub(crate) fn listing_crates(&self) -> impl Iterator<Item = &str> {
+        self.listing_crates.iter().map(String::as_str)
     }
 
     pub(crate) fn directories_without_vendor(&self) -> &BTreeSet<ListedDirectory> {
@@ -246,6 +242,22 @@ fn check_vendors(vendors: &BTreeMap<String, Vec<String>>) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+fn check_listing_crates(
+    listing_crates: &BTreeSet<String>,
+    of_crate: &BTreeMap<String, Layer>,
+) -> Result<(), Error> {
+    if listing_crates.is_empty() {
+        return Err(Error::NoListingCrate);
+    }
+    match listing_crates
+        .iter()
+        .find(|name| !of_crate.contains_key(*name))
+    {
+        Some(name) => Err(Error::ListingCrateWithoutLayer { name: name.clone() }),
+        None => Ok(()),
+    }
 }
 
 fn check_serving_crates(
@@ -310,6 +322,7 @@ pub(crate) enum Error {
     ListedTwice { name: String },
     ServingCrateNotInLayers { name: String },
     ServedVendorUnknown { name: String, vendor: String },
+    NoListingCrate,
     ListingCrateWithoutLayer { name: String },
 }
 
@@ -349,10 +362,13 @@ impl fmt::Display for Error {
                 "[serves] gives {name} the vendor {vendor}, which [vendors] does not list. Write \
                  the name of a vendor of [vendors]."
             ),
+            Self::NoListingCrate => formatter.write_str(
+                "vendors_listed_by lists no crate. List each crate that registers the vendors.",
+            ),
             Self::ListingCrateWithoutLayer { name } => write!(
                 formatter,
-                "vendors_listed_by is {name}, which the file gives no layer. Set it to the crate \
-                 that lists the vendors, or give {name} a layer."
+                "vendors_listed_by lists {name}, which the file gives no layer. List only crates \
+                 that register the vendors, or give {name} a layer."
             ),
         }
     }
@@ -368,6 +384,7 @@ impl StdError for Error {
             | Self::ListedTwice { .. }
             | Self::ServingCrateNotInLayers { .. }
             | Self::ServedVendorUnknown { .. }
+            | Self::NoListingCrate
             | Self::ListingCrateWithoutLayer { .. } => None,
         }
     }

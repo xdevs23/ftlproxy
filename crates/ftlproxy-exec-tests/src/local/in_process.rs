@@ -20,7 +20,7 @@ use ftlproxy_uapi_xe::{
 };
 use ftlproxy_wire::session::{Compare, Executed, ObjectId, SessionEvent, VmId, Watch, WatchId};
 use ftlproxy_wire::{Errno, SessionId};
-use ftlproxy_xe::testing::{VM_BIND, WAIT_USER_FENCE};
+use ftlproxy_xe::nr::{VM_BIND, WAIT_USER_FENCE};
 use vm_memory::{FileOffset, MmapRegion};
 
 use super::{

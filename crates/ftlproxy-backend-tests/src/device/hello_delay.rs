@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use ftlproxy_backend::testing::NoIoctls;
 use ftlproxy_backend_hello_delay::HelloDelay;
+use ftlproxy_backend_test_support::NoIoctls;
 use ftlproxy_wire::{Reply, Request, RequestId};
 
 use super::driver::Driver;

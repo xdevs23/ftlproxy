@@ -5,7 +5,7 @@ use ftlproxy_executor::Denied;
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
-use ftlproxy_xe::testing::{GEM_CREATE, VM_CREATE};
+use ftlproxy_xe::nr::{GEM_CREATE, VM_CREATE};
 
 use super::setup::Setup;
 use crate::no_extensions;

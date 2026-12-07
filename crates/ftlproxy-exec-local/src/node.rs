@@ -108,13 +108,15 @@ impl WakeSignal {
     /// Fails when the kernel rejects the handler.
     pub fn install() -> io::Result<WakeSignal> {
         extern "C" fn wake(_: libc::c_int) {}
-        // SAFETY: a zeroed sigaction is a valid one, and the handler does nothing.
-        let installed = unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = wake as *const () as libc::sighandler_t;
-            let _cannot_fail_on_a_valid_set = libc::sigemptyset(&raw mut action.sa_mask);
-            libc::sigaction(libc::SIGUSR1, &raw const action, ptr::null_mut())
-        };
+        // SAFETY: a zeroed sigaction is a valid one: no flags, an empty mask and no handler.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = wake as *const () as libc::sighandler_t;
+        // SAFETY: the mask is a field of the live `action`, which sigemptyset only writes.
+        let _cannot_fail_on_a_valid_set = unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
+        // SAFETY: `action` is a valid sigaction whose handler does nothing, and no old action is
+        // asked for.
+        let installed =
+            unsafe { libc::sigaction(libc::SIGUSR1, &raw const action, ptr::null_mut()) };
         if installed != 0 {
             return Err(io::Error::last_os_error());
         }

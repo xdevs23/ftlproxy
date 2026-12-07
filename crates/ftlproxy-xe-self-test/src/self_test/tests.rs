@@ -15,7 +15,7 @@ use super::*;
 #[test]
 fn the_self_test_serves_a_node_of_xe() {
     let picked = pick_xe(DRIVER_NAME.as_bytes());
-    assert!(matches!(picked, Some(Vendor::Xe(_))), "{picked:?}");
+    assert_eq!(picked.map(|vendor| vendor.drm_name()), Some(DRIVER_NAME));
 }
 
 #[test]

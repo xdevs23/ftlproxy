@@ -20,7 +20,7 @@ ftlproxy-qemu.workspace = true
 ftlproxy-render-nodes.workspace = true
 ftlproxy-report.workspace = true
 ftlproxy-residency.workspace = true
-ftlproxy-vendors.workspace = true
+ftlproxy-vendors-host.workspace = true
 nix = { workspace = true, features = ["fs", "signal", "user"] }
 
 [dev-dependencies]

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-#![deny(clippy::multiple_unsafe_ops_per_block)]
 #![forbid(unsafe_code)]
 
 use std::fs;

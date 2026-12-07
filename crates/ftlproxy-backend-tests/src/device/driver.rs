@@ -16,7 +16,7 @@ use ftlproxy_uapi_xe::{DRM_XE_GEM_CPU_CACHING_WC, DrmXeGemCreate};
 use ftlproxy_vhost_test_frontend::{self as vhost_frontend, SplitQueue};
 use ftlproxy_wire::session::{Executed, ObjectId};
 use ftlproxy_wire::{Call, Called, Reply, Request, RequestId, SessionId};
-use ftlproxy_xe::testing::GEM_CREATE;
+use ftlproxy_xe::nr::GEM_CREATE;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::backend_channel::BackendRequests;

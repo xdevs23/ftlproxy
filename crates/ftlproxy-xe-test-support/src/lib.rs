@@ -1,16 +1,9 @@
-// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 
-extern crate alloc;
-
-use alloc::vec::Vec;
+#![forbid(unsafe_code)]
 
 use ftlproxy_uapi_xe::DrmXeMemRegion;
 use zerocopy::{Immutable, IntoBytes};
-
-pub use crate::nr::{
-    EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, GEM_CREATE, VM_BIND, VM_CREATE, VM_DESTROY,
-    WAIT_USER_FENCE,
-};
 
 /// # Panics
 ///

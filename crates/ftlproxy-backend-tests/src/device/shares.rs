@@ -11,14 +11,14 @@ use ftlproxy_wire::{Errno, Reply, Request, SessionId, SessionObject, ShareId};
 use super::driver::Driver;
 use super::fake::{GateControl, Ledgered, gated_executor};
 use super::{Served, failed, identity_of, reply, serve_with};
-use crate::XE;
+use crate::xe_vendor;
 
 const SHARE: ShareId = ShareId(0x5eed);
 
 fn serve_shares() -> (Driver, Served, GateControl) {
     let (executor, gate) = gated_executor();
     let region = NonZeroU64::new(page_size().get());
-    let (driver, served) = serve_with(executor, XE, region, Arc::new(Immediate));
+    let (driver, served) = serve_with(executor, xe_vendor(), region, Arc::new(Immediate));
     (driver, served, gate)
 }
 

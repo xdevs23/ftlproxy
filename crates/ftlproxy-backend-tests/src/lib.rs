@@ -12,7 +12,9 @@ mod objects;
 mod recorded_requests;
 
 #[cfg(test)]
-const XE: ftlproxy_vendors::Vendor = ftlproxy_vendors::Vendor::Xe(ftlproxy_xe::Xe);
+fn xe_vendor() -> ftlproxy_vendors_host::Vendor {
+    ftlproxy_vendors_host::Vendor::from_drm_name(ftlproxy_xe::DRIVER_NAME.as_bytes()).unwrap()
+}
 
 #[cfg(test)]
 const HOST_PAGE: std::num::NonZeroU64 = std::num::NonZeroU64::new(4096).unwrap();

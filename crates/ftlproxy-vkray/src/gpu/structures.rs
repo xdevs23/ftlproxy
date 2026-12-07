@@ -79,19 +79,18 @@ impl<'d> Structures<'d> {
         let top = Unbuilt::new(device, TOP_LEVEL, geometry, count)?;
 
         device.core.run(Step::Build, |commands| {
-            // SAFETY: `Unbuilt::record` and `record_barrier` are `unsafe fn`. As they require, the
-            // command buffer of `Device::run` belongs to the device and is recording, and the run
-            // waits until its work completed, while the structures, their scratch memory and the
-            // buffers read by their builds live.
-            unsafe {
-                for bottom in &bottoms {
-                    bottom.record(device, commands);
-                }
-                device
-                    .core
-                    .record_barrier(commands, BUILD_WRITE, BUILD_READ);
-                top.record(device, commands);
+            for bottom in &bottoms {
+                // SAFETY: `Unbuilt::record` is an `unsafe fn`. As it requires, the command buffer of
+                // `Device::run` belongs to the device and is recording, and the run waits until its
+                // work completed, while the structure, its scratch memory and the buffers read by
+                // its build live.
+                unsafe { bottom.record(device, commands) };
             }
+            // SAFETY: `record_barrier` is an `unsafe fn`. As it requires, the command buffer of
+            // `Device::run` belongs to the device and is recording.
+            unsafe { (device.core).record_barrier(commands, BUILD_WRITE, BUILD_READ) };
+            // SAFETY: as for each bottom level structure.
+            unsafe { top.record(device, commands) };
         })?;
         let (bottoms, bottom_levels) = bottoms.into_iter().map(Unbuilt::finish).unzip();
         let (top, top_level) = top.finish();

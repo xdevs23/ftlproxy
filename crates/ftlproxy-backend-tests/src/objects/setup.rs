@@ -22,15 +22,15 @@ use tempfile::TempDir;
 use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, Shares};
 use ftlproxy_residency::Residency;
 use ftlproxy_residency_mirrored::Mirrored;
-use ftlproxy_vendors::Vendor;
-use ftlproxy_xe::testing::{
+use ftlproxy_vendors_host::Vendor;
+use ftlproxy_xe::nr::{
     EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, GEM_CREATE, VM_BIND, VM_CREATE,
 };
 
 use super::recording_session::{RecordedRequest, RecordingSession};
 use super::{GEM_CLOSE, MAP, PAGE_SIZE, RAM, RAM_LEN};
 use crate::recorded_requests::RecordedRequests;
-use crate::{HOST_PAGE, XE, no_extensions, unshared};
+use crate::{HOST_PAGE, no_extensions, unshared, xe_vendor};
 
 struct Held {
     memory: GuestMemoryMmap,
@@ -117,7 +117,14 @@ impl Device {
             seen: executor.seen.clone(),
         };
         Setup {
-            objects: Objects::new(XE, residency, None, Some(region), Box::new(guest), shares),
+            objects: Objects::new(
+                xe_vendor(),
+                residency,
+                None,
+                Some(region),
+                Box::new(guest),
+                shares,
+            ),
             executor,
             memory: self.memory.clone(),
             frontend: self.frontend.clone(),
@@ -143,7 +150,14 @@ impl Setup {
             seen: self.executor.seen.clone(),
         };
         let residency = Arc::new(Mirrored);
-        self.objects = Objects::new(XE, residency, None, None, Box::new(guest), unshared());
+        self.objects = Objects::new(
+            xe_vendor(),
+            residency,
+            None,
+            None,
+            Box::new(guest),
+            unshared(),
+        );
     }
 
     fn forward(

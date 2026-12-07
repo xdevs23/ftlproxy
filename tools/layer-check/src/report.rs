@@ -3,9 +3,11 @@
 use std::fmt::Display;
 use std::path::Path;
 
+use crate::metadata::FeatureOf;
 use crate::path_entries::PathEntryProblem;
+use crate::roles::{RoleProblem, TestFeatureEvidence};
 use crate::rules::{Cause, Problem, RuleResult, Verdict, Violation};
-use crate::sources::Findings;
+use crate::sources::{Findings, MissingRegistration};
 use crate::unsafe_code::MissingForbid;
 use crate::vendor_names::{FoundIn, VendorMention};
 
@@ -40,10 +42,19 @@ pub(crate) fn describe_sources(findings: &Findings, layer_file: &Path) -> Vec<St
         .missing_directories
         .iter()
         .map(|directory| describe_missing_directory(directory, &layer_file));
+    let missing_registrations = findings
+        .missing_registrations
+        .iter()
+        .map(describe_missing_registration);
     missing_forbids
         .chain(vendor_mentions)
         .chain(missing_directories)
+        .chain(missing_registrations)
         .collect()
+}
+
+pub(crate) fn describe_roles(problems: &[RoleProblem]) -> Vec<String> {
+    problems.iter().map(describe_role_problem).collect()
 }
 
 pub(crate) fn describe_failure(layer_file: &Path) -> String {
@@ -71,8 +82,8 @@ fn describe_problem(problem: &Problem, layer_file: &impl Display) -> String {
             listing_crate,
         } => format!(
             "[vendors] in {layer_file} lists {vendor}, and {listing_crate} depends on none of its \
-             crates. Add the crates of {vendor} to the dependencies of {listing_crate} and the \
-             vendor to its list, or remove {vendor} from [vendors]."
+             crates. Add the crate of {vendor} that registers it to the dependencies of \
+             {listing_crate}, or remove {vendor} from [vendors]."
         ),
     }
 }
@@ -151,6 +162,52 @@ fn describe_missing_directory(directory: &Path, layer_file: &impl Display) -> St
          Correct the path, or remove the entry.",
         directory.display()
     )
+}
+
+fn describe_missing_registration(missing: &MissingRegistration) -> String {
+    format!(
+        "{} registers {}, which has no register module {}. Add the module with the types that \
+         {} registers, or remove the dependency.",
+        missing.listing_crate,
+        missing.crate_name,
+        missing.path.display(),
+        missing.listing_crate
+    )
+}
+
+fn describe_role_problem(problem: &RoleProblem) -> String {
+    match problem {
+        RoleProblem::TestCrateShipped {
+            dependent,
+            dependency,
+            kinds,
+        } => format!(
+            "{dependent} ships the test crate {dependency} [{}]. List {dependency} only under \
+             [dev-dependencies] of {dependent}.",
+            sorted_names(kinds.iter())
+        ),
+        RoleProblem::TestFeatureShipped { feature, evidence } => {
+            let FeatureOf {
+                crate_name,
+                feature,
+            } = feature;
+            let reason = match evidence {
+                TestFeatureEvidence::NamedForTests => {
+                    format!("has the feature {feature}, the name of a feature for tests")
+                }
+                TestFeatureEvidence::TurnedOnOnlyForTests { turned_on_by } => format!(
+                    "has the feature {feature}, which only test crates and [dev-dependencies] \
+                     turn on [{}]",
+                    sorted_names(turned_on_by.iter())
+                ),
+            };
+            format!(
+                "{crate_name} ships and {reason}. Move the code of the feature into a crate with \
+                 role = \"test\" in [package.metadata.ftlproxy], and list that crate under \
+                 [dev-dependencies]."
+            )
+        }
+    }
 }
 
 fn sorted_names<T: Display>(items: impl Iterator<Item = T>) -> String {

@@ -5,7 +5,7 @@ use std::fs;
 use ftlproxy_core::driver::Driver;
 use ftlproxy_host_driver::pick_vendor;
 use ftlproxy_plan::{Plan, Record, Requirement, Step};
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 
 use super::{CollectError, Run};
 use crate::console::Skipped;

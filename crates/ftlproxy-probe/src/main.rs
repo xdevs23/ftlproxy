@@ -15,7 +15,7 @@ use ftlproxy_exec::Source;
 use ftlproxy_exec_snapshot::{Origin, Snapshot};
 use ftlproxy_host_driver::HostDriver;
 use ftlproxy_report::print_failure;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use time::OffsetDateTime;
 
 use crate::error::ProbeUnfinished;

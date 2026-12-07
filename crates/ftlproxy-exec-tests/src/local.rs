@@ -7,15 +7,15 @@ use ftlproxy_exec_local::Exports;
 use ftlproxy_executor::{CallError, Session};
 use ftlproxy_host_driver::page_size;
 use ftlproxy_uapi_xe::*;
-use ftlproxy_vendors::Vendor;
+use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::segment;
 use ftlproxy_wire::session::{Fence, QueueId, SessionEvent};
 use ftlproxy_wire::{Errno, SessionId};
-use ftlproxy_xe::testing::EXEC;
+use ftlproxy_xe::nr::EXEC;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::fake::{FakeNode, node_file};
-use crate::{XE, no_extensions};
+use crate::{no_extensions, xe_vendor};
 
 mod busy_cycles;
 mod bytes;
@@ -57,7 +57,7 @@ fn session_sharing_exports(
     let (sender, events) = mpsc::channel();
     let session = LocalSession::new(
         id,
-        XE,
+        xe_vendor(),
         node_file(node),
         Arc::new(move |event| sender.send(event).unwrap()),
         None,

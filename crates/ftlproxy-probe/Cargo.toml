@@ -22,7 +22,7 @@ ftlproxy-exec-snapshot.workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-report.workspace = true
 ftlproxy-uapi.workspace = true
-ftlproxy-vendors = { workspace = true, features = ["host"] }
+ftlproxy-vendors-host.workspace = true
 ftlproxy-wire = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]

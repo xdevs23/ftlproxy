@@ -8,6 +8,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.ftlproxy]
+role = "test"
+
 [lints]
 workspace = true
 
@@ -20,7 +23,8 @@ virtio-queue.workspace = true
 vm-memory = { workspace = true, features = ["backend-mmap"] }
 vmm-sys-util.workspace = true
 zerocopy.workspace = true
-ftlproxy-backend = { workspace = true, features = ["testing"] }
+ftlproxy-backend.workspace = true
+ftlproxy-backend-test-support.workspace = true
 ftlproxy-backend-hello-delay.workspace = true
 ftlproxy-backend-objects.workspace = true
 ftlproxy-backend-region.workspace = true
@@ -35,8 +39,8 @@ ftlproxy-residency-direct.workspace = true
 ftlproxy-residency-mirrored.workspace = true
 ftlproxy-uapi.workspace = true
 ftlproxy-uapi-xe.workspace = true
-ftlproxy-vendors = { workspace = true, features = ["host"] }
+ftlproxy-vendors-host.workspace = true
 ftlproxy-vhost-test-frontend.workspace = true
 ftlproxy-wire = { workspace = true, features = ["alloc"] }
-ftlproxy-xe = { workspace = true, features = ["testing"] }
+ftlproxy-xe.workspace = true
 ftlproxy-xe-host.workspace = true

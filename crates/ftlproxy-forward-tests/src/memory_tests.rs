@@ -7,7 +7,7 @@ use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::session::{ObjectId, QueueId, VmId};
 use ftlproxy_wire::{Errno, SessionId};
-use ftlproxy_xe::testing::{GEM_CREATE, VM_CREATE};
+use ftlproxy_xe::nr::{GEM_CREATE, VM_CREATE};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use self::file::GuestFile;

@@ -10,7 +10,9 @@ use crate::fixtures::{
 use crate::layers::{Layer, Rules};
 use crate::metadata::{Edge, Kind, Workspace};
 use crate::path_entries::PathEntryProblem;
+use crate::roles::RoleProblem;
 use crate::rules::check;
+use crate::sources::MissingRegistration;
 use crate::unsafe_code::MissingForbid;
 use crate::vendor_names::{FoundIn, VendorMention};
 
@@ -148,8 +150,8 @@ fn vendor_that_the_crate_that_lists_the_vendors_leaves_out_names_its_fix() {
     assert_eq!(
         lines[0],
         "[vendors] in layers.toml lists second, and program depends on none of its crates. Add \
-         the crates of second to the dependencies of program and the vendor to its list, or \
-         remove second from [vendors]."
+         the crate of second that registers it to the dependencies of program, or remove second \
+         from [vendors]."
     );
 }
 
@@ -210,6 +212,11 @@ fn root_without_a_forbid_line_with_a_vendor_name_and_missing_directory_name_thei
             },
         ],
         missing_directories: vec!["module/gone".into()],
+        missing_registrations: vec![MissingRegistration {
+            listing_crate: "program".to_owned(),
+            crate_name: "driver".to_owned(),
+            path: "crates/driver/src/register.rs".into(),
+        }],
     };
 
     assert_eq!(
@@ -224,6 +231,44 @@ fn root_without_a_forbid_line_with_a_vendor_name_and_missing_directory_name_thei
              directory.",
             "[sources_without_vendor] in other-layers.toml lists the directory module/gone, which \
              does not exist. Correct the path, or remove the entry.",
+            "program registers driver, which has no register module crates/driver/src/register.rs. \
+             Add the module with the types that program registers, or remove the dependency.",
+        ]
+    );
+}
+
+#[test]
+fn shipped_test_crate_and_shipped_test_feature_name_their_fix() {
+    let problems = [
+        RoleProblem::TestCrateShipped {
+            dependent: "program".to_owned(),
+            dependency: "support".to_owned(),
+            kinds: [Kind::Normal, Kind::Build].into(),
+        },
+        RoleProblem::TestFeatureShipped {
+            feature: FeatureOf::new("worker", "testing"),
+            evidence: TestFeatureEvidence::NamedForTests,
+        },
+        RoleProblem::TestFeatureShipped {
+            feature: FeatureOf::new("worker", "plan-contract"),
+            evidence: TestFeatureEvidence::TurnedOnOnlyForTests {
+                turned_on_by: ["support".to_owned(), "program".to_owned()].into(),
+            },
+        },
+    ];
+
+    assert_eq!(
+        describe_roles(&problems),
+        [
+            "program ships the test crate support [build, normal]. List support only under \
+             [dev-dependencies] of program.",
+            "worker ships and has the feature testing, the name of a feature for tests. Move the \
+             code of the feature into a crate with role = \"test\" in [package.metadata.ftlproxy], \
+             and list that crate under [dev-dependencies].",
+            "worker ships and has the feature plan-contract, which only test crates and \
+             [dev-dependencies] turn on [program, support]. Move the code of the feature into a \
+             crate with role = \"test\" in [package.metadata.ftlproxy], and list that crate under \
+             [dev-dependencies].",
         ]
     );
 }

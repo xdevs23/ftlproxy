@@ -12,9 +12,9 @@ const DRM_CLASS: &str = "/sys/class/drm";
 
 #[derive(Serialize)]
 pub struct Function {
-    pub(crate) pci_address: String,
-    pub(crate) vendor_id: u16,
-    pub(crate) device_id: u16,
+    pub pci_address: String,
+    pub vendor_id: u16,
+    pub device_id: u16,
 }
 
 /// # Errors

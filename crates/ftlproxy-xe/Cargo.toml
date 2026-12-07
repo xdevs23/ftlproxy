@@ -11,9 +11,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-testing = []
-
 [dependencies]
 ftlproxy-core.workspace = true
 ftlproxy-uapi.workspace = true
@@ -23,3 +20,4 @@ zerocopy.workspace = true
 
 [dev-dependencies]
 ftlproxy-walk.workspace = true
+ftlproxy-xe-test-support.workspace = true

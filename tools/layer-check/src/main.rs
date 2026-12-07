@@ -7,6 +7,7 @@ mod metadata;
 mod module_tree;
 mod path_entries;
 mod report;
+mod roles;
 mod rules;
 mod sources;
 mod unsafe_code;
@@ -50,14 +51,20 @@ fn main() -> ExitCode {
     };
     let verdict = rules::check(&workspace, &layers);
     let path_entry_problems = path_entries::check(&workspace);
+    let role_problems = roles::check(&workspace);
     for line in report::describe(&verdict, &layer_file)
         .into_iter()
         .chain(report::describe_path_entries(&path_entry_problems))
         .chain(report::describe_sources(&findings, &layer_file))
+        .chain(report::describe_roles(&role_problems))
     {
         println!("{line}");
     }
-    if verdict.failed() || !path_entry_problems.is_empty() || findings.failed() {
+    if verdict.failed()
+        || !path_entry_problems.is_empty()
+        || findings.failed()
+        || !role_problems.is_empty()
+    {
         eprintln!("{}", report::describe_failure(&layer_file));
         return ExitCode::FAILURE;
     }

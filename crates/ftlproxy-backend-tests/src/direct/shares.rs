@@ -6,7 +6,7 @@ use ftlproxy_backend_objects::Shares;
 use ftlproxy_uapi_xe::DRM_XE_VM_BIND_OP_MAP;
 use ftlproxy_wire::session::{ExportId, ObjectId, VmId};
 use ftlproxy_wire::{SessionId, ShareId};
-use ftlproxy_xe::testing::VM_BIND;
+use ftlproxy_xe::nr::VM_BIND;
 
 use super::recording_session::RecordedRequest;
 use super::setup::{Device, Setup, run};

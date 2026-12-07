@@ -24,7 +24,7 @@ ftlproxy-host-driver.workspace = true
 ftlproxy-log.workspace = true
 ftlproxy-render-nodes.workspace = true
 ftlproxy-report.workspace = true
-ftlproxy-vendors = { workspace = true, features = ["host"] }
+ftlproxy-vendors-host.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

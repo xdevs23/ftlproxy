@@ -50,7 +50,7 @@ ftlproxy_rust_files = $(filter %.rs,$(wildcard $(1)/*)) \
 	$(foreach subdirectory,$(wildcard $(1)/*/),$(call ftlproxy_rust_files,$(patsubst %/,%,$(subdirectory))))
 
 define ftlproxy_workspace_crate
-$$(obj)/$(1).o: private ftlproxy_crate_flags = --edition=2024 \
+$$(obj)/$(1).o: private ftlproxy_crate_flags = --edition=2024 --cfg ftlproxy_kbuild \
 	$$(foreach dep,$$(FTLPROXY_DEPS_$(1)),$$(call ftlproxy_extern,$$(dep)))
 $$(obj)/$(1).o: $(ftlproxy_root)/crates/$(subst _,-,$(1))/src/lib.rs \
 	$(call ftlproxy_rust_files,$(ftlproxy_root)/crates/$(subst _,-,$(1))/src) \
@@ -58,6 +58,8 @@ $$(obj)/$(1).o: $(ftlproxy_root)/crates/$(subst _,-,$(1))/src/lib.rs \
 	$$(call if_changed,ftlproxy_crate)
 endef
 $(foreach crate,$(ftlproxy_crates),$(eval $(call ftlproxy_workspace_crate,$(crate))))
+
+$(obj)/ftlproxy_vendors.o: $(FTLPROXY_VENDORS_GEN)/registrations.rs
 
 targets += $(ftlproxy-crate-objs)
 clean-files += $(foreach crate,$(basename $(ftlproxy-crate-objs)),lib$(crate).rlib lib$(crate).rmeta)
