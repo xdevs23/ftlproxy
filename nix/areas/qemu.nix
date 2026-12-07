@@ -7,6 +7,7 @@ let
     patches = (old.patches or [ ]) ++ [
       ../patches/qemu-vhost-user-remove-regions-after-reset.patch
       ../patches/qemu-vhost-user-refuse-shmem-while-stopped.patch
+      ../patches/qemu-vhost-user-commit-shmem-before-reply.patch
     ];
   });
 in

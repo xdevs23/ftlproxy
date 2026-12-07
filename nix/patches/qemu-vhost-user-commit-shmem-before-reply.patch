@@ -1,0 +1,77 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Skip VirtioSharedMemoryMapping regions in vhost_section and commit SHMEM_MAP and SHMEM_UNMAP
+changes before replying to the backend, in QEMU 11.1.2.
+
+When a backend maps a file descriptor into a VIRTIO shared memory BAR through
+VHOST_USER_BACKEND_SHMEM_MAP, QEMU adds a RAM subregion owned by a VirtioSharedMemoryMapping.
+Because vhost_section accepted that subregion as guest RAM, QEMU forwarded the mapping to every
+vhost device in the guest (via VHOST_USER_ADD_MEM_REG for vhost-user devices and into kernel vhost
+memory tables). Unrelated vhost-user backends then received device-private file descriptors such as
+character device nodes, and the owning backend received an echo of its own mapping.
+
+Because vhost_section previously triggered vhost-user memory updates during commit, the map and
+unmap handlers replied before committing or deleting the subregion to avoid deadlocking the backend
+channel. That left a window where the guest could touch the old mapping after a successful reply.
+Filtering VirtioSharedMemoryMapping out of vhost_section stops vhost listeners from observing BAR
+subregion changes, so both handlers can commit or delete the mapping before sending the reply.
+
+Not in QEMU master or stable-11.1 (checked on 2026-12-07).
+
+--- a/hw/virtio/vhost.c
++++ b/hw/virtio/vhost.c
+@@ -636,6 +636,12 @@
+ {
+     MemoryRegion *mr = section->mr;
+ 
++    if (object_dynamic_cast(memory_region_owner(mr),
++                            TYPE_VIRTIO_SHARED_MEMORY_MAPPING)) {
++        trace_vhost_reject_section(mr->name, 4);
++        return false;
++    }
++
+     if (memory_region_is_ram(mr) && !memory_region_is_rom(mr)) {
+         uint8_t dirty_mask = memory_region_get_dirty_log_mask(mr);
+         uint8_t handled_dirty;
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -2003,18 +2003,7 @@
+     }
+ 
+ send_reply_commit:
+-    /* Send reply and commit after transaction started */
+-    if (hdr->flags & VHOST_USER_NEED_REPLY_MASK) {
+-        payload->u64 = !!ret;
+-        hdr->size = sizeof(payload->u64);
+-        if (!vhost_user_send_resp(ioc, hdr, payload, &local_err)) {
+-            error_report_err(local_err);
+-            memory_region_transaction_commit();
+-            return -EFAULT;
+-        }
+-    }
+     memory_region_transaction_commit();
+-    return 0;
+ 
+ send_reply:
+     if (hdr->flags & VHOST_USER_NEED_REPLY_MASK) {
+@@ -2094,6 +2083,8 @@
+         goto send_reply;
+     }
+ 
++    virtio_del_shmem_map(shmem, vu_mmap->shm_offset, vu_mmap->len);
++
+ send_reply:
+     if (hdr->flags & VHOST_USER_NEED_REPLY_MASK) {
+         payload->u64 = !!ret;
+@@ -2104,11 +2095,6 @@
+         }
+     }
+ 
+-    if (!ret && shmem && mmap) {
+-        /* Free the MemoryRegion only after reply */
+-        virtio_del_shmem_map(shmem, vu_mmap->shm_offset, vu_mmap->len);
+-    }
+-
+     return 0;
+ }
+ 
