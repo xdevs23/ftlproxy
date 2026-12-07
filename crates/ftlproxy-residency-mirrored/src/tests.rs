@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::io;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
@@ -9,6 +10,7 @@ use ftlproxy_residency::{New, Residency, Resident, WriteBack};
 use ftlproxy_wire::SessionId;
 use ftlproxy_wire::pages::{PAGE_SIZE, PageRun};
 use ftlproxy_wire::session::{ObjectId, SessionReply, SessionRequest, push_change};
+use rustix::fs::{SealFlags, fcntl_get_seals};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::Mirrored;
@@ -224,4 +226,25 @@ fn a_change_of_the_gpu_reaches_the_copy_that_every_session_maps() {
         [],
         "the bytes of the GPU are no change of the guest"
     );
+}
+
+#[test]
+fn the_copy_that_a_session_maps_refuses_to_shrink() {
+    let memory = guest_ram();
+    let mut resident = Mirrored
+        .resident(New::Host { size: SIZE }, &memory)
+        .unwrap();
+    let mut host = HostObject::new(EXPORTER, vec![0; PAGE_SIZE]);
+    let source = resident
+        .mappable()
+        .unwrap()
+        .source(&mut host, EXPORTER)
+        .unwrap();
+    let seals = fcntl_get_seals(&*source.file).unwrap();
+    assert!(seals.contains(SealFlags::SHRINK), "sealed with {seals:?}");
+    assert_eq!(
+        source.file.set_len(0).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(source.file.metadata().unwrap().len(), SIZE);
 }

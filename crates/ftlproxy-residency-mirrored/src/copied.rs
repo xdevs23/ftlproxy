@@ -10,7 +10,7 @@ use ftlproxy_residency::written::{GuestBytes, Written};
 use ftlproxy_residency::{Changed, ExecutorForm, Mappable, Resident, Source, Synced, WriteBack};
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::ObjectId;
-use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use vm_memory::{FileOffset, GuestMemoryMmap, MmapRegion, VolatileMemory};
 
 /// An object on the host whose bytes the CPU of the guest reaches through a copy in a memfd, made
@@ -136,9 +136,11 @@ impl MemfdCopy {
         size: u64,
     ) -> Result<MemfdCopy, CallError> {
         let failed = |error: io::Error| errno(&error);
-        let file = memfd_create("ftlproxy-object", MemfdFlags::CLOEXEC);
+        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+        let file = memfd_create("ftlproxy-object", flags);
         let file = File::from(file.map_err(|error| failed(error.into()))?);
         file.set_len(size).map_err(failed)?;
+        fcntl_add_seals(&file, SealFlags::SHRINK).map_err(|error| failed(error.into()))?;
         let len = usize::try_from(size).map_err(|_| Errno::ENOMEM)?;
         let offset = FileOffset::new(file.try_clone().map_err(failed)?, 0);
         let memory = MmapRegion::from_file(offset, len).map_err(|_| Errno::ENOMEM)?;

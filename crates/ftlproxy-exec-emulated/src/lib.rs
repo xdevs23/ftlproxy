@@ -28,7 +28,7 @@ use ftlproxy_wire::session::{
     Executed, ExportId, ObjectId, SessionReply, SessionRequest, VmId, Watch,
 };
 use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
-use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 
 use exports::{Export, Exports};
 
@@ -239,10 +239,11 @@ impl State {
         if let Some(file) = self.files.get(&object) {
             return Ok(file.clone());
         }
-        let fd =
-            memfd_create("ftlproxy-emulated-object", MemfdFlags::CLOEXEC).map_err(wire_errno)?;
+        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+        let fd = memfd_create("ftlproxy-emulated-object", flags).map_err(wire_errno)?;
         let file = Arc::new(File::from(fd));
         file.set_len(len).map_err(|error| errno(&error))?;
+        fcntl_add_seals(&*file, SealFlags::SHRINK).map_err(wire_errno)?;
         let _none_for_a_new_object = self.files.insert(object, file.clone());
         Ok(file)
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::io;
 use std::num::NonZeroU64;
 
 use ftlproxy_core::drm::GemCloseArgs;
@@ -17,6 +18,7 @@ use ftlproxy_wire::{Errno, PciConfigHeader};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
 use ftlproxy_xe::testing::{GEM_CREATE, VM_BIND, VM_CREATE, VM_DESTROY};
+use rustix::fs::{SealFlags, fcntl_get_seals};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::no_extensions;
@@ -263,6 +265,20 @@ fn an_object_takes_whole_pages_of_a_host_with_pages_of_16_kib() {
     let mut session = session_with_page(NonZeroU64::new(16 * 1024).unwrap());
     assert_eq!(create(&mut *session, PAGE), Err(Errno::EINVAL));
     assert!(create(&mut *session, 4 * PAGE).is_ok());
+}
+
+#[test]
+fn the_file_of_an_object_refuses_to_shrink() {
+    let mut session = session();
+    let object = ObjectId::new(create(&mut *session, PAGE).unwrap()).unwrap();
+    let file = session.object_file(object).unwrap().file;
+    let seals = fcntl_get_seals(&*file).unwrap();
+    assert!(seals.contains(SealFlags::SHRINK), "sealed with {seals:?}");
+    assert_eq!(
+        file.set_len(0).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(file.metadata().unwrap().len(), PAGE);
 }
 
 #[test]
