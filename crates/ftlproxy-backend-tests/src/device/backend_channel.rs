@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::fs::{File, OpenOptions};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -19,13 +18,24 @@ use ftlproxy_mutex_lock::lock;
 
 use super::driver::Driver;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Shmem {
-    Map { offset: u64, len: u64, file: File },
+    Map { offset: u64, len: u64 },
     Unmap { offset: u64, len: u64 },
 }
 
-struct Messages(Mutex<Sender<Shmem>>);
+struct Messages {
+    sent: Mutex<Sender<Shmem>>,
+    held_unmap_replies: Option<Mutex<Receiver<()>>>,
+}
+
+pub(super) struct HeldUnmapReplies(Sender<()>);
+
+impl HeldUnmapReplies {
+    pub(super) fn release_one(&self) {
+        self.0.send(()).unwrap();
+    }
+}
 
 pub(super) struct BackendRequests {
     socket: UnixStream,
@@ -54,27 +64,42 @@ impl BackendRequests {
 }
 
 impl VhostUserFrontendReqHandler for Messages {
-    fn shmem_map(&self, request: &VhostUserMMap, fd: &dyn AsRawFd) -> HandlerResult<u64> {
-        let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+    fn shmem_map(&self, request: &VhostUserMMap, _: &dyn AsRawFd) -> HandlerResult<u64> {
         let (offset, len) = (request.shm_offset, request.len);
-        lock(&self.0)
-            .send(Shmem::Map { offset, len, file })
-            .unwrap();
+        lock(&self.sent).send(Shmem::Map { offset, len }).unwrap();
         Ok(0)
     }
 
     fn shmem_unmap(&self, request: &VhostUserMMap) -> HandlerResult<u64> {
         let (offset, len) = (request.shm_offset, request.len);
-        lock(&self.0).send(Shmem::Unmap { offset, len }).unwrap();
+        lock(&self.sent).send(Shmem::Unmap { offset, len }).unwrap();
+        if let Some(held) = &self.held_unmap_replies {
+            lock(held).recv().unwrap();
+        }
         Ok(0)
     }
 }
 
 impl Driver {
     pub(super) fn backend_channel(&mut self) -> Receiver<Shmem> {
+        self.open_backend_channel(None)
+    }
+
+    pub(super) fn backend_channel_holding_unmaps(&mut self) -> (Receiver<Shmem>, HeldUnmapReplies) {
+        let (release, held) = mpsc::channel();
+        let shmem = self.open_backend_channel(Some(Mutex::new(held)));
+        (shmem, HeldUnmapReplies(release))
+    }
+
+    fn open_backend_channel(
+        &mut self,
+        held_unmap_replies: Option<Mutex<Receiver<()>>>,
+    ) -> Receiver<Shmem> {
         let (sender, receiver) = mpsc::channel();
-        let messages = Arc::new(Messages(Mutex::new(sender)));
+        let messages = Arc::new(Messages {
+            sent: Mutex::new(sender),
+            held_unmap_replies,
+        });
         let mut handler = FrontendReqHandler::new(messages).unwrap();
         handler.set_reply_ack_flag(true);
         self.frontend

@@ -18,6 +18,7 @@ mod map;
 mod map_error;
 mod ranges;
 mod removal;
+mod reset;
 mod session;
 mod state;
 mod table;
@@ -25,6 +26,7 @@ mod table;
 pub use frontend::Frontend;
 use guarded::Guarded;
 pub use kernel_vhost::{HostKernelVhost, KernelVhost, MaxMemRegionsError};
+pub use reset::Reset;
 pub use session::{SessionIds, SessionRegion};
 use state::State;
 use table::source_of;
@@ -104,8 +106,10 @@ impl Region {
         ram
     }
 
-    pub fn reset(&self, generation: u64) {
-        self.state.lock().change(|state| state.reset(generation));
+    pub fn reset(&self, generation: u64, reset: Reset) {
+        self.state
+            .lock()
+            .change(|state| state.reset(generation, reset));
     }
 
     fn log_step(&self, executor: SessionId, object: SessionObject, step: RegionStep) {
@@ -124,3 +128,5 @@ extern crate self as ftlproxy_backend_region;
 pub mod fake;
 #[cfg(test)]
 mod setup;
+#[cfg(test)]
+mod tests;

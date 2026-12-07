@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use ftlproxy_backend_objects::{Bind, Objects, ObjectsConfig, ReleaseExport, Shares};
-use ftlproxy_backend_region::{Region, SessionIds};
+use ftlproxy_backend_region::{Region, Reset, SessionIds};
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::{Events, Executor, Session as _};
 use ftlproxy_log::Log;
@@ -197,7 +197,7 @@ where
             return generation;
         }
         let ended = !lock(&self.shared.sessions).open.is_empty();
-        let restart = ended.then(|| self.restart(&mut waiting));
+        let restart = ended.then(|| self.restart(&mut waiting, Reset::DeviceRunning));
         drop(waiting);
         let generation = restart.map_or(generation, Restart::finish);
         let identity = self.identity.clone();
@@ -215,7 +215,7 @@ where
         if generation != self.shared.generation() {
             return generation;
         }
-        let restart = self.restart(&mut waiting);
+        let restart = self.restart(&mut waiting, Reset::DeviceRunning);
         drop(waiting);
         let generation = restart.finish();
         let queues = SessionQueues {
@@ -346,11 +346,11 @@ where
 
     /// Starts a new generation. The caller finishes the restart once it no longer holds
     /// `waiting`, since releasing the exports of the ended shares can wait on the executor.
-    fn restart(&self, waiting: &mut MutexGuard<'_, Vec<Outgoing>>) -> Restart {
+    fn restart(&self, waiting: &mut MutexGuard<'_, Vec<Outgoing>>, reset: Reset) -> Restart {
         let mut sessions = lock(&self.shared.sessions);
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(region) = &self.region {
-            region.reset(generation);
+            region.reset(generation, reset);
         }
         sessions.open.clear();
         let fresh = Arc::new(Shares::new(self.release.clone()));
@@ -371,7 +371,7 @@ where
         let mut restart = None;
         if let Some(resumption) = resumption {
             if resumption == Resumption::Reset {
-                restart = Some(self.restart(&mut waiting));
+                restart = Some(self.restart(&mut waiting, Reset::DeviceReset));
             }
             for (queue, start) in rings.all().into_iter().zip(starts) {
                 if let Some(stop) = start.stop() {

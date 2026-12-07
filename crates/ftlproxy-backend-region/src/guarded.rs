@@ -59,14 +59,6 @@ impl<'a> Locked<'a> {
             guarded: self.guarded,
         }
     }
-
-    pub(crate) fn wait_while(self, mut waiting: impl FnMut(&State) -> bool) -> Locked<'a> {
-        let state = (self.guarded.changed).wait_while(self.state, |state| waiting(state));
-        Locked {
-            state: state.unwrap_or_else(PoisonError::into_inner),
-            guarded: self.guarded,
-        }
-    }
 }
 
 impl Deref for Locked<'_> {

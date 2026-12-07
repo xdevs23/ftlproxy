@@ -6,7 +6,7 @@ use ftlproxy_wire::{Errno, SessionObject};
 
 use crate::frontend::Sent;
 use crate::guarded::Locked;
-use crate::state::{Mapping, RefusedUnmap, ReleaseConfirmation, RoomStep, UnmapSent, UnmapStep};
+use crate::state::{Mapping, RefusedUnmap, ReleaseConfirmation, RoomStep, UnmapStep};
 use crate::{Queues, Region};
 
 impl Region {
@@ -87,17 +87,16 @@ impl Region {
         mapping: Mapping,
         queues: &dyn Queues,
     ) -> Locked<'a> {
-        let generation = state.generation();
         state.change(|state| state.start_removal(object));
         drop(state);
         let sent = self.send(queues, |frontend| {
             frontend.unmap(mapping.offset, mapping.len)
         });
         let mut state = self.state.lock();
-        let unmap = match sent {
+        match sent {
             Sent::Done => {
+                state.change(|state| state.free_mapping(object));
                 self.log_unmap(object, &mapping, RegionUnmapOutcome::Removed);
-                UnmapSent::Taken
             }
             Sent::Refused(error) => {
                 let range = match state.change(|state| state.refuse_unmap(object)) {
@@ -107,14 +106,9 @@ impl Region {
                 let error = causes(&error);
                 let refused = RegionUnmapOutcome::Refused { error, range };
                 self.log_unmap(object, &mapping, refused);
-                return state;
             }
-            Sent::Cancelled => UnmapSent::Cancelled,
-        };
-        state = state.wait_while(|state| {
-            state.generation() == generation && state.table_maps(mapping.source)
-        });
-        state.change(|state| state.finish_removal(object, unmap));
+            Sent::Cancelled => state.change(|state| state.cancel_removal(object)),
+        }
         state
     }
 

@@ -40,15 +40,31 @@ pub struct Fake {
 #[derive(Default)]
 struct State {
     seen: Vec<Seen>,
+    table: TableContent,
     memory: Arc<GuestMemoryMmap>,
     mapped: BTreeMap<u64, File>,
     ram: u64,
     refuse: usize,
-    hold: bool,
-    held_map_answer: Option<Receiver<()>>,
+    held_map_answer: Option<Hold>,
+    held_unmap_answer: Option<Hold>,
 }
 
-pub struct HeldAnswer(SyncSender<()>);
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TableContent {
+    #[default]
+    Ram,
+    RamAndMappings,
+}
+
+pub struct HeldAnswer {
+    reached: Receiver<()>,
+    release: SyncSender<()>,
+}
+
+struct Hold {
+    reached: SyncSender<()>,
+    release: Receiver<()>,
+}
 
 #[derive(Default)]
 pub struct FakeKernelVhost(Mutex<KernelVhostState>);
@@ -60,22 +76,20 @@ struct KernelVhostState {
 }
 
 impl Fake {
-    pub fn commit(&self) {
-        let mut state = self.lock();
-        state.hold = false;
-        let memory = state.memory.clone();
-        drop(state);
-        let _ram = self.region().update(memory);
-    }
-
-    pub fn hold_table(&self) {
-        self.lock().hold = true;
+    pub fn list_mappings_in_memory_table(&self) {
+        self.lock().table = TableContent::RamAndMappings;
     }
 
     pub fn hold_next_map_answer(&self) -> HeldAnswer {
-        let (release, released) = mpsc::sync_channel(0);
-        self.lock().held_map_answer = Some(released);
-        HeldAnswer(release)
+        let (answer, hold) = HeldAnswer::new();
+        self.lock().held_map_answer = Some(hold);
+        answer
+    }
+
+    pub fn hold_next_unmap_answer(&self) -> HeldAnswer {
+        let (answer, hold) = HeldAnswer::new();
+        self.lock().held_unmap_answer = Some(hold);
+        answer
     }
 
     pub fn refuse_next(&self, count: usize) {
@@ -84,16 +98,18 @@ impl Fake {
 
     /// # Panics
     ///
-    /// Panics if a mapping of the fake is not in its memory table.
+    /// Panics if the fake lists its mappings in its memory table and a mapping is missing from it.
     pub fn drop_mappings(&self) {
         let mut state = self.lock();
-        let mut memory = (*state.memory).clone();
-        for &offset in state.mapped.keys() {
-            let base = GuestAddress(BASE + offset);
-            let len = memory.find_region(base).unwrap().len();
-            memory = memory.remove_region(base, len).unwrap().0;
+        if state.lists_mappings() {
+            let mut memory = (*state.memory).clone();
+            for &offset in state.mapped.keys() {
+                let base = GuestAddress(BASE + offset);
+                let len = memory.find_region(base).unwrap().len();
+                memory = memory.remove_region(base, len).unwrap().0;
+            }
+            state.memory = Arc::new(memory);
         }
-        state.memory = Arc::new(memory);
         state.mapped.clear();
         drop(state);
         self.changed_table();
@@ -146,9 +162,60 @@ impl Fake {
         self.changed.notify_all();
     }
 
+    fn commit(&self) {
+        let memory = self.lock().memory.clone();
+        let _ram = self.region().update(memory);
+    }
+
     fn changed_table(&self) {
-        if !self.lock().hold {
+        if self.lock().lists_mappings() {
             self.commit();
+        }
+    }
+
+    fn add_mapping(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
+        let mut state = self.lock();
+        state.refused()?;
+        if state.lists_mappings() {
+            let file = FileOffset::new(source.file.try_clone()?, source.offset);
+            let range = GuestRegionMmap::from_range(
+                GuestAddress(BASE + offset),
+                usize::try_from(len).unwrap(),
+                Some(file),
+            )
+            .map_err(io::Error::other)?;
+            state.memory = Arc::new(state.memory.insert_region(Arc::new(range)).unwrap());
+        }
+        let _none_mapped_there = state.mapped.insert(offset, source.file.try_clone()?);
+        drop(state);
+        self.saw(Seen::Map(offset, len));
+        self.changed_table();
+        Ok(())
+    }
+
+    fn remove_mapping(&self, offset: u64, len: u64) -> io::Result<()> {
+        let mut state = self.lock();
+        state.refused()?;
+        if state.mapped.remove(&offset).is_none() {
+            return Err(io::Error::other("nothing is mapped there"));
+        }
+        if state.lists_mappings() {
+            let (memory, _) = state
+                .memory
+                .remove_region(GuestAddress(BASE + offset), len)
+                .map_err(io::Error::other)?;
+            state.memory = Arc::new(memory);
+        }
+        drop(state);
+        self.saw(Seen::Unmap(offset, len));
+        self.changed_table();
+        Ok(())
+    }
+
+    fn hold(&self, take: impl FnOnce(&mut State) -> Option<Hold>) {
+        let held = take(&mut self.lock());
+        if let Some(hold) = held {
+            hold.wait();
         }
     }
 
@@ -163,51 +230,54 @@ impl Fake {
 
 impl Frontend for Fake {
     fn map(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
-        let mut state = self.lock();
-        state.refused()?;
-        let file = FileOffset::new(source.file.try_clone()?, source.offset);
-        let range = GuestRegionMmap::from_range(
-            GuestAddress(BASE + offset),
-            usize::try_from(len).unwrap(),
-            Some(file),
-        )
-        .map_err(io::Error::other)?;
-        state.memory = Arc::new(state.memory.insert_region(Arc::new(range)).unwrap());
-        let _none_mapped_there = state.mapped.insert(offset, source.file.try_clone()?);
-        drop(state);
-        self.saw(Seen::Map(offset, len));
-        self.changed_table();
-        let held = self.lock().held_map_answer.take();
-        if let Some(released) = held {
-            let _released_or_dropped = released.recv();
-        }
-        Ok(())
+        let mapped = self.add_mapping(offset, len, source);
+        self.hold(|state| state.held_map_answer.take());
+        mapped
     }
 
     fn unmap(&self, offset: u64, len: u64) -> io::Result<()> {
-        let mut state = self.lock();
-        state.refused()?;
-        let (memory, _) = state
-            .memory
-            .remove_region(GuestAddress(BASE + offset), len)
-            .map_err(io::Error::other)?;
-        state.memory = Arc::new(memory);
-        drop(state.mapped.remove(&offset));
-        drop(state);
-        self.saw(Seen::Unmap(offset, len));
-        self.changed_table();
-        Ok(())
+        let unmapped = self.remove_mapping(offset, len);
+        self.hold(|state| state.held_unmap_answer.take());
+        unmapped
     }
 }
 
 impl HeldAnswer {
+    fn new() -> (HeldAnswer, Hold) {
+        let (reach, reached) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(0);
+        let answer = HeldAnswer { reached, release };
+        let hold = Hold {
+            reached: reach,
+            release: released,
+        };
+        (answer, hold)
+    }
+
+    /// # Panics
+    ///
+    /// Panics if the fake is gone before it held the answer.
+    pub fn wait_reached(&self) {
+        self.reached
+            .recv()
+            .expect("the fake holds the answer of its next message");
+    }
+
     /// # Panics
     ///
     /// Panics if the fake is gone before it took the hold.
     pub fn release(self) {
-        self.0
+        self.release
             .send(())
-            .expect("the fake takes the hold of its next map");
+            .expect("the fake takes the hold of its next message");
+    }
+}
+
+impl Hold {
+    fn wait(self) {
+        if self.reached.send(()).is_ok() {
+            self.release.recv().unwrap_or(());
+        }
     }
 }
 
@@ -244,6 +314,10 @@ impl<F: Fn(SessionObject) + Send> Queues for Running<F> {
 }
 
 impl State {
+    fn lists_mappings(&self) -> bool {
+        self.table == TableContent::RamAndMappings
+    }
+
     fn refused(&mut self) -> io::Result<()> {
         if self.refuse == 0 {
             return Ok(());

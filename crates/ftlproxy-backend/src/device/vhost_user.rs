@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
-use ftlproxy_backend_region::Region;
+use ftlproxy_backend_region::{Region, Reset};
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::{QUEUE_SIZE, Queue};
@@ -91,7 +91,7 @@ where
     }
 
     fn reset_device(&self) {
-        let restart = self.restart(&mut lock(&self.shared.waiting_replies));
+        let restart = self.restart(&mut lock(&self.shared.waiting_replies), Reset::DeviceReset);
         let _generation_unused_after_a_reset = restart.finish();
     }
 

@@ -11,6 +11,7 @@ use ftlproxy_log::{
 use ftlproxy_wire::Errno;
 
 use super::SLOTS;
+use crate::Reset;
 use crate::fake::{Running, Seen};
 use crate::setup::{EXECUTOR, PAGE, Setup, files, never, object, source};
 use crate::state::Phase;
@@ -18,10 +19,10 @@ use crate::state::Phase;
 const LARGE: NonZeroU64 = NonZeroU64::new(16 * 1024).unwrap();
 
 #[test]
-fn a_mapping_completes_once_the_memory_table_has_its_source() {
+fn a_mapping_completes_once_the_frontend_answers_without_a_memory_table_update() {
     let setup = Setup::new(16 * PAGE.get());
-    setup.fake.hold_table();
     let [file] = files();
+    let answer = setup.fake.hold_next_map_answer();
     thread::scope(|scope| {
         let mapping = scope.spawn(|| {
             setup.region.map(
@@ -32,15 +33,15 @@ fn a_mapping_completes_once_the_memory_table_has_its_source() {
                 &Running(never),
             )
         });
-        setup.fake.wait_seen(1);
+        answer.wait_reached();
         assert_eq!(
             setup.fake.seen(),
             [Seen::Map(0, 2 * PAGE.get())],
             "whole pages"
         );
         let phase = setup.region.state.lock().phase(object(1, 1));
-        assert_eq!(phase, Some(Phase::Sending), "the table has no update yet");
-        setup.fake.commit();
+        assert_eq!(phase, Some(Phase::Sending), "the frontend has not answered");
+        answer.release();
         assert_eq!(mapping.join().unwrap(), Ok(0));
     });
     let again = setup.region.map(
@@ -105,6 +106,38 @@ fn a_refused_mapping_fails_frees_its_range_and_is_logged() {
 #[test]
 fn a_mapping_needs_a_free_memory_slot() {
     assert_mappings_fill_slots(&Setup::new(16 * PAGE.get()), SLOTS);
+}
+
+#[test]
+fn a_mapping_that_the_memory_table_lists_takes_one_slot() {
+    let setup = Setup::new(16 * PAGE.get());
+    setup.fake.list_mappings_in_memory_table();
+    assert_mappings_fill_slots(&setup, SLOTS);
+}
+
+#[test]
+fn a_mapping_whose_unmap_the_frontend_refused_keeps_its_slot() {
+    let setup = Setup::new(16 * PAGE.get());
+    setup.kernel_vhost.load(2);
+    let files: [File; 3] = files();
+    let _offset = setup.map(object(1, 1), &files[0], PAGE.get()).unwrap();
+    setup.fake.refuse_next(1);
+    setup.region.unmap(0, object(1, 1), &Running(never));
+    assert_eq!(
+        setup.map(object(1, 2), &files[1], PAGE.get()),
+        Ok(PAGE.get())
+    );
+    let _seen_before = setup.fake.seen();
+    assert_eq!(
+        setup.map(object(1, 3), &files[2], PAGE.get()),
+        Ok(PAGE.get())
+    );
+    let order = [
+        Seen::Release(object(1, 2)),
+        Seen::Unmap(PAGE.get(), PAGE.get()),
+        Seen::Map(PAGE.get(), PAGE.get()),
+    ];
+    assert_eq!(setup.fake.seen(), order);
 }
 
 #[test]
@@ -239,39 +272,32 @@ fn a_mapping_that_fits_nowhere_fails() {
 }
 
 #[test]
-fn maps_of_two_sessions_complete_together() {
+fn a_map_of_another_session_completes_while_the_frontend_holds_the_answer_to_one() {
     let setup = &Setup::new(2 * PAGE.get());
-    setup.fake.hold_table();
     let files: [File; 2] = files();
+    let answer = setup.fake.hold_next_map_answer();
     thread::scope(|scope| {
-        let mappings = [(1, &files[0]), (2, &files[1])].map(|(id, file)| {
-            scope.spawn(move || {
-                setup.region.map(
-                    0,
-                    EXECUTOR,
-                    object(id, id),
-                    &source(file, PAGE.get()),
-                    &Running(never),
-                )
-            })
-        });
-        setup.fake.wait_seen(2);
-        setup.fake.commit();
-        let mut offsets = mappings.map(|mapping| mapping.join().unwrap().unwrap());
-        offsets.sort_unstable();
-        assert_eq!(offsets, [0, PAGE.get()]);
+        let held = scope.spawn(|| setup.map(object(1, 1), &files[0], PAGE.get()));
+        answer.wait_reached();
+        assert_eq!(
+            setup.map(object(2, 2), &files[1], PAGE.get()),
+            Ok(PAGE.get())
+        );
+        answer.release();
+        assert_eq!(held.join().unwrap(), Ok(0));
     });
 }
 
 #[test]
-fn a_reset_ends_the_wait_for_a_mapping_and_leaves_it_to_the_next_mapping() {
+fn a_reset_while_the_frontend_maps_cancels_the_mapping_and_leaves_it_to_the_next_mapping() {
     let setup = Setup::new(PAGE.get());
-    setup.fake.hold_table();
     let files: [File; 2] = files();
+    let answer = setup.fake.hold_next_map_answer();
     thread::scope(|scope| {
         let mapping = scope.spawn(|| setup.map(object(1, 1), &files[0], PAGE.get()));
-        setup.fake.wait_seen(1);
-        setup.region.reset(1);
+        answer.wait_reached();
+        setup.region.reset(1, Reset::DeviceReset);
+        answer.release();
         assert_eq!(mapping.join().unwrap(), Err(Errno::ECANCELED));
     });
     assert_eq!(
@@ -279,7 +305,6 @@ fn a_reset_ends_the_wait_for_a_mapping_and_leaves_it_to_the_next_mapping() {
         &BTreeMap::new(),
         "the frontend still maps the range"
     );
-    setup.fake.commit();
     let _seen_before = setup.fake.seen();
     assert_eq!(
         setup.map(object(1, 1), &files[0], PAGE.get()),
@@ -290,6 +315,37 @@ fn a_reset_ends_the_wait_for_a_mapping_and_leaves_it_to_the_next_mapping() {
     assert_eq!(
         setup.fake.seen(),
         [Seen::Unmap(0, PAGE.get()), Seen::Map(0, PAGE.get())]
+    );
+}
+
+#[test]
+fn a_mapping_answered_after_resets_is_abandoned_as_dropped_once_one_reset_the_device() {
+    let abandoned = |resets: &[Reset]| {
+        let setup = Setup::new(PAGE.get());
+        let [file]: [File; 1] = files();
+        let answer = setup.fake.hold_next_map_answer();
+        thread::scope(|scope| {
+            let mapping = scope.spawn(|| setup.map(object(1, 1), &file, PAGE.get()));
+            answer.wait_reached();
+            for (generation, &reset) in (1..).zip(resets) {
+                setup.region.reset(generation, reset);
+            }
+            answer.release();
+            assert_eq!(mapping.join().unwrap(), Err(Errno::ECANCELED));
+        });
+        setup.region.state.lock().phase(object(1, 1))
+    };
+    let dropped = Some(Phase::Abandoned(Reset::DeviceReset));
+    let kept = Some(Phase::Abandoned(Reset::DeviceRunning));
+    assert_eq!(abandoned(&[Reset::DeviceReset]), dropped);
+    assert_eq!(abandoned(&[Reset::DeviceRunning]), kept);
+    assert_eq!(
+        abandoned(&[Reset::DeviceReset, Reset::DeviceRunning]),
+        dropped
+    );
+    assert_eq!(
+        abandoned(&[Reset::DeviceRunning, Reset::DeviceReset]),
+        dropped
     );
 }
 

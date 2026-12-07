@@ -7,15 +7,17 @@ use std::sync::Arc;
 use ftlproxy_wire::{SessionId, SessionObject};
 use vm_memory::GuestMemoryMmap;
 
-use crate::SessionIds;
 use crate::map_error::{Cancelled, NoRoom};
 use crate::ranges::FreeRanges;
 use crate::table::{SourceId, Table};
+use crate::{Reset, SessionIds};
 
 pub(crate) struct State {
     generation: u64,
+    device_reset_generation: u64,
     free: FreeRanges,
     mappings: HashMap<SessionObject, Mapping>,
+    retained: Vec<Retained>,
     sessions: HashMap<SessionId, SessionId>,
     table: Table,
     completed: u64,
@@ -35,9 +37,14 @@ pub(crate) enum Phase {
     Sending,
     Mapped { age: u64 },
     Asked,
-    Abandoned,
-    Removing,
-    Unmapped,
+    Abandoned(Reset),
+    Removing(Reset),
+}
+
+struct Retained {
+    offset: u64,
+    len: u64,
+    source: SourceId,
 }
 
 pub(crate) enum MapStep {
@@ -70,12 +77,6 @@ pub(crate) enum ReleaseConfirmation {
     NoMapping { executor: Option<SessionId> },
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum UnmapSent {
-    Taken,
-    Cancelled,
-}
-
 pub(crate) enum RefusedUnmap {
     RangeKept,
     RangeFreed,
@@ -93,10 +94,7 @@ impl Mapping {
     }
 
     fn changing(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Sending | Phase::Removing | Phase::Unmapped
-        )
+        matches!(self.phase, Phase::Sending | Phase::Removing(_))
     }
 }
 
@@ -104,14 +102,26 @@ impl Phase {
     fn mapped_by_guest(self) -> bool {
         matches!(self, Phase::Mapped { .. } | Phase::Asked)
     }
+
+    fn after(self, reset: Reset) -> Phase {
+        match (self, reset) {
+            (Phase::Mapped { .. } | Phase::Asked, _)
+            | (Phase::Abandoned(_), Reset::DeviceReset) => Phase::Abandoned(reset),
+            (Phase::Removing(_), Reset::DeviceReset) => Phase::Removing(reset),
+            (Phase::Sending, _)
+            | (Phase::Abandoned(_) | Phase::Removing(_), Reset::DeviceRunning) => self,
+        }
+    }
 }
 
 impl State {
     pub(crate) fn new(size: u64) -> State {
         State {
             generation: 0,
+            device_reset_generation: 0,
             free: FreeRanges::new(size),
             mappings: HashMap::new(),
+            retained: Vec::new(),
             sessions: HashMap::new(),
             table: Table::default(),
             completed: 0,
@@ -130,12 +140,16 @@ impl State {
         }
     }
 
-    pub(crate) fn reset(&mut self, generation: u64) {
+    pub(crate) fn reset(&mut self, generation: u64, reset: Reset) {
         self.generation = generation;
-        for mapping in self.mappings.values_mut() {
-            if mapping.phase.mapped_by_guest() {
-                mapping.phase = Phase::Abandoned;
+        if reset == Reset::DeviceReset {
+            self.device_reset_generation = generation;
+            for retained in self.retained.drain(..) {
+                self.free.release(retained.offset, retained.len);
             }
+        }
+        for mapping in self.mappings.values_mut() {
+            mapping.phase = mapping.phase.after(reset);
         }
     }
 
@@ -148,15 +162,13 @@ impl State {
     }
 
     pub(crate) fn mapped_sources(&self) -> HashSet<SourceId> {
-        self.mappings
-            .values()
-            .map(|mapping| mapping.source)
-            .collect()
+        self.sources().collect()
     }
 
     pub(crate) fn abandoned_mapping(&self) -> Option<(SessionObject, Mapping)> {
         let mappings = self.mappings.iter();
-        let abandoned = mappings.filter(|(_, mapping)| mapping.phase == Phase::Abandoned);
+        let abandoned =
+            mappings.filter(|(_, mapping)| matches!(mapping.phase, Phase::Abandoned(_)));
         let (&object, &mapping) = abandoned.min_by_key(|(object, _)| **object)?;
         Some((object, mapping))
     }
@@ -169,13 +181,8 @@ impl State {
         self.free.all_free()
     }
 
-    pub(crate) fn table_maps(&self, source: SourceId) -> bool {
-        self.table.contains(source)
-    }
-
     pub(crate) fn replace_table(&mut self, memory: Arc<GuestMemoryMmap>) {
         self.table = self.table.next(memory);
-        self.free_unmapped();
     }
 
     pub(crate) fn next_map_step(
@@ -195,7 +202,7 @@ impl State {
             Some(_) => return MapStep::Wait,
             None => {}
         }
-        if self.table.contains(source) {
+        if self.sources().any(|known| known == source) || self.table.contains(source) {
             return MapStep::StillMapped;
         }
         match self.free_range(len, slots) {
@@ -224,7 +231,7 @@ impl State {
                 age: self.completed,
             }
         } else {
-            Phase::Abandoned
+            Phase::Abandoned(self.abandonment_since(generation))
         };
         let ours = self
             .mappings
@@ -265,7 +272,7 @@ impl State {
     pub(crate) fn confirm_release(&mut self, object: SessionObject) -> ReleaseConfirmation {
         match self.mappings.get_mut(&object) {
             Some(mapping) if mapping.phase == Phase::Asked => {
-                mapping.phase = Phase::Abandoned;
+                mapping.phase = Phase::Abandoned(Reset::DeviceRunning);
                 ReleaseConfirmation::Abandoned {
                     executor: mapping.executor,
                 }
@@ -284,9 +291,8 @@ impl State {
             return UnmapStep::Done;
         };
         match mapping.phase {
-            Phase::Unmapped => UnmapStep::Done,
-            Phase::Sending | Phase::Removing => UnmapStep::Wait,
-            Phase::Mapped { .. } | Phase::Asked | Phase::Abandoned => UnmapStep::Remove(mapping),
+            Phase::Sending | Phase::Removing(_) => UnmapStep::Wait,
+            Phase::Mapped { .. } | Phase::Asked | Phase::Abandoned(_) => UnmapStep::Remove(mapping),
         }
     }
 
@@ -296,13 +302,23 @@ impl State {
             .get_mut(&object)
             .expect("a removal starts for a mapping");
         mapping.phase = match mapping.phase {
-            Phase::Mapped { .. } | Phase::Asked | Phase::Abandoned => Phase::Removing,
-            Phase::Sending | Phase::Removing | Phase::Unmapped => {
-                panic!(
-                    "a mapping that a thread sends or removes, or that is unmapped, is not removed"
-                )
+            Phase::Mapped { .. } | Phase::Asked => Phase::Removing(Reset::DeviceRunning),
+            Phase::Abandoned(reset) => Phase::Removing(reset),
+            Phase::Sending | Phase::Removing(_) => {
+                panic!("a mapping that a thread sends or removes is not removed")
             }
         };
+    }
+
+    pub(crate) fn cancel_removal(&mut self, object: SessionObject) {
+        let mapping = self
+            .mappings
+            .get_mut(&object)
+            .expect("only the thread that removes a mapping takes it out");
+        let Phase::Removing(reset) = mapping.phase else {
+            panic!("only a removal that a thread sends is cancelled");
+        };
+        mapping.phase = Phase::Abandoned(reset);
     }
 
     pub(crate) fn refuse_unmap(&mut self, object: SessionObject) -> RefusedUnmap {
@@ -310,26 +326,17 @@ impl State {
             .mappings
             .remove(&object)
             .expect("only the thread that removes a mapping takes it out");
-        if self.table.contains(mapping.source) {
-            RefusedUnmap::RangeKept
-        } else {
+        let dropped_at_reset = mapping.phase == Phase::Removing(Reset::DeviceReset);
+        if dropped_at_reset && !self.table.contains(mapping.source) {
             self.free.release(mapping.offset, mapping.len);
             RefusedUnmap::RangeFreed
-        }
-    }
-
-    pub(crate) fn finish_removal(&mut self, object: SessionObject, sent: UnmapSent) {
-        let mapping = self
-            .mappings
-            .get_mut(&object)
-            .expect("only the thread that removes a mapping takes it out");
-        if self.table.contains(mapping.source) {
-            mapping.phase = match sent {
-                UnmapSent::Taken => Phase::Unmapped,
-                UnmapSent::Cancelled => Phase::Abandoned,
-            };
         } else {
-            self.free_mapping(object);
+            self.retained.push(Retained {
+                offset: mapping.offset,
+                len: mapping.len,
+                source: mapping.source,
+            });
+            RefusedUnmap::RangeKept
         }
     }
 
@@ -342,29 +349,26 @@ impl State {
     }
 
     fn free_range(&self, len: u64, slots: usize) -> Result<u64, NoRoom> {
-        let in_flight = self
-            .mappings
-            .values()
-            .filter(|mapping| mapping.phase == Phase::Sending)
-            .count();
-        let used = self.table.ranges() + in_flight;
+        let sources = self.sources();
+        let unlisted = sources.filter(|&source| !self.table.contains(source));
+        let used = self.table.ranges() + unlisted.count();
         if used >= slots {
             return Err(NoRoom::NoSlot { used, slots });
         }
         self.free.first_fit(len).ok_or(NoRoom::NoFreeRange { len })
     }
 
-    fn free_unmapped(&mut self) {
-        let table = &self.table;
-        let gone: Vec<Mapping> = self
-            .mappings
-            .extract_if(|_, mapping| {
-                mapping.phase == Phase::Unmapped && !table.contains(mapping.source)
-            })
-            .map(|(_, mapping)| mapping)
-            .collect();
-        for mapping in gone {
-            self.free.release(mapping.offset, mapping.len);
+    fn sources(&self) -> impl Iterator<Item = SourceId> {
+        let mapped = self.mappings.values().map(|mapping| mapping.source);
+        let retained = self.retained.iter().map(|retained| retained.source);
+        mapped.chain(retained)
+    }
+
+    fn abandonment_since(&self, generation: u64) -> Reset {
+        if self.device_reset_generation > generation {
+            Reset::DeviceReset
+        } else {
+            Reset::DeviceRunning
         }
     }
 

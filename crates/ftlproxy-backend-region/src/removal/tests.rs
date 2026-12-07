@@ -4,13 +4,16 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::thread;
 
-use ftlproxy_log::{Event, RangeAfterRefusal, RegionStep, RegionUnmapOutcome, ReleaseAckOutcome};
-use ftlproxy_wire::{Errno, SessionId};
+use ftlproxy_log::{
+    Event, RangeAfterRefusal, RegionMapFailure, RegionMapOutcome, RegionStep, RegionUnmapOutcome,
+    ReleaseAckOutcome,
+};
+use ftlproxy_wire::{Errno, SessionId, SessionObject};
 
-use crate::SessionIds;
 use crate::fake::{Running, Seen};
 use crate::setup::{EXECUTOR, PAGE, Setup, files, never, object, source};
 use crate::state::Phase;
+use crate::{Reset, SessionIds};
 
 #[test]
 fn each_confirmation_of_a_release_is_logged_with_what_it_found() {
@@ -138,12 +141,22 @@ fn an_unmapped_object_frees_its_range() {
 }
 
 #[test]
-fn a_mapping_that_the_frontend_dropped_at_a_reset_is_free_again() {
+fn a_mapping_that_the_frontend_dropped_at_a_device_reset_is_free_again() {
+    assert_dropped_mapping_is_free_again(&Setup::new(PAGE.get()));
+}
+
+#[test]
+fn a_mapping_that_the_frontend_dropped_from_its_memory_table_at_a_device_reset_is_free_again() {
     let setup = Setup::new(PAGE.get());
+    setup.fake.list_mappings_in_memory_table();
+    assert_dropped_mapping_is_free_again(&setup);
+}
+
+fn assert_dropped_mapping_is_free_again(setup: &Setup) {
     let files: [File; 2] = files();
     let _offset = setup.map(object(1, 1), &files[0], PAGE.get()).unwrap();
     setup.fake.drop_mappings();
-    setup.region.reset(1);
+    setup.region.reset(1, Reset::DeviceReset);
     let _seen_before = setup.fake.seen();
     assert_eq!(setup.map_in(1, object(2, 2), &files[1], PAGE.get()), Ok(0));
     assert_eq!(
@@ -152,47 +165,62 @@ fn a_mapping_that_the_frontend_dropped_at_a_reset_is_free_again() {
         "the unmap failed"
     );
     assert_eq!(setup.failures(), 0);
-    let dropped = |event: &Event| {
-        matches!(
-            event,
-            Event::Region {
-                step: RegionStep::Unmap {
-                    outcome: RegionUnmapOutcome::Refused {
-                        range: RangeAfterRefusal::DroppedByFrontend,
-                        ..
-                    },
-                    ..
-                },
-                ..
-            }
-        )
-    };
-    assert!(
-        setup.events().iter().any(dropped),
+    assert_eq!(
+        refusals(setup),
+        [RangeAfterRefusal::DroppedByFrontend],
         "the log shows the failed unmap"
     );
 }
 
 #[test]
-fn removing_all_unmaps_each_abandoned_mapping_once_the_memory_table_dropped_the_one_before() {
-    let setup = &Setup::new(2 * PAGE.get());
+fn an_unmap_refused_after_a_device_reset_meanwhile_frees_the_range() {
+    let setup = &Setup::new(PAGE.get());
+    let files: [File; 2] = files();
+    refuse_unmap_through_reset(setup, &files[0], Reset::DeviceReset);
+    assert_eq!(setup.failures(), 0);
+    assert_eq!(refusals(setup), [RangeAfterRefusal::DroppedByFrontend]);
+    assert_eq!(setup.region.remove_all(1, &Running(never)), Ok(()));
+    assert_eq!(setup.map_in(1, object(1, 2), &files[1], PAGE.get()), Ok(0));
+}
+
+#[test]
+fn an_unmap_refused_after_a_release_of_the_region_meanwhile_keeps_the_range() {
+    let setup = &Setup::new(PAGE.get());
+    let files: [File; 1] = files();
+    refuse_unmap_through_reset(setup, &files[0], Reset::DeviceRunning);
+    assert_eq!(setup.failures(), 1);
+    assert_eq!(refusals(setup), [RangeAfterRefusal::StillAllocated]);
+    assert_eq!(setup.region.remove_all(1, &Running(never)), Err(Errno::EIO));
+    assert_still_mapped(setup, 1, object(1, 1), &files[0]);
+}
+
+fn refuse_unmap_through_reset(setup: &Setup, file: &File, reset: Reset) {
+    let mapped = object(1, 1);
+    let _offset = setup.map(mapped, file, PAGE.get()).unwrap();
+    setup.fake.refuse_next(1);
+    let answer = setup.fake.hold_next_unmap_answer();
+    thread::scope(|scope| {
+        let unmap = scope.spawn(|| setup.region.unmap(0, mapped, &Running(never)));
+        answer.wait_reached();
+        setup.region.reset(1, reset);
+        answer.release();
+        unmap.join().unwrap();
+    });
+    assert_eq!(setup.region.state.lock().phase(mapped), None);
+}
+
+#[test]
+fn removing_all_unmaps_every_abandoned_mapping_without_a_memory_table_update() {
+    let setup = Setup::new(2 * PAGE.get());
     let files: [File; 2] = files();
     let _offset = setup.map(object(1, 1), &files[0], PAGE.get()).unwrap();
     let _offset = setup.map(object(1, 2), &files[1], PAGE.get()).unwrap();
     let _seen_before = setup.fake.seen();
-    setup.region.reset(1);
-    setup.fake.hold_table();
-    let seen = thread::scope(|scope| {
-        let removal = scope.spawn(|| setup.region.remove_all(1, &Running(never)));
-        setup.fake.wait_seen(1);
-        let mut seen = setup.fake.seen();
-        assert_eq!(seen.len(), 1, "the memory table still has the first");
-        setup.fake.commit();
-        assert_eq!(removal.join().unwrap(), Ok(()));
-        seen.extend(setup.fake.seen());
-        seen
-    });
-    let mut unmapped: Vec<u64> = seen
+    setup.region.reset(1, Reset::DeviceRunning);
+    assert_eq!(setup.region.remove_all(1, &Running(never)), Ok(()));
+    let mut unmapped: Vec<u64> = setup
+        .fake
+        .seen()
         .into_iter()
         .map(|seen| match seen {
             Seen::Unmap(offset, len) if len == PAGE.get() => offset,
@@ -208,29 +236,22 @@ fn removing_all_unmaps_each_abandoned_mapping_once_the_memory_table_dropped_the_
 }
 
 #[test]
-fn an_unmap_that_the_frontend_took_before_a_reset_goes_once_and_frees_with_the_next_table() {
+fn an_unmap_that_the_frontend_takes_during_a_reset_goes_once_and_frees_its_range() {
     let setup = &Setup::new(PAGE.get());
     let [file]: [File; 1] = files();
     let mapped = object(1, 1);
     let offset = setup.map(mapped, &file, PAGE.get()).unwrap();
     let _seen_before = setup.fake.seen();
-    setup.fake.hold_table();
+    let answer = setup.fake.hold_next_unmap_answer();
     thread::scope(|scope| {
         let unmap = scope.spawn(|| setup.region.unmap(0, mapped, &Running(never)));
-        setup.fake.wait_seen(1);
-        setup.region.reset(1);
+        answer.wait_reached();
+        setup.region.reset(1, Reset::DeviceReset);
+        answer.release();
         unmap.join().unwrap();
     });
-    assert_eq!(
-        setup.region.state.lock().phase(mapped),
-        Some(Phase::Unmapped)
-    );
-    let removed = thread::scope(|scope| {
-        let removal = scope.spawn(|| setup.region.remove_all(1, &Running(never)));
-        setup.fake.commit();
-        removal.join().unwrap()
-    });
-    assert_eq!(removed, Ok(()));
+    assert_eq!(setup.region.state.lock().phase(mapped), None);
+    assert_eq!(setup.region.remove_all(1, &Running(never)), Ok(()));
     assert_eq!(setup.fake.seen(), [Seen::Unmap(offset, PAGE.get())]);
     assert_eq!(
         setup.region.state.lock().free_ranges(),
@@ -270,7 +291,7 @@ fn an_unmap_of_a_mapping_being_sent_waits_until_the_mapping_completes() {
 fn completing_a_mapping_wakes_the_removal_of_every_mapping_that_waits_for_it() {
     let setup = &Setup::new(PAGE.get());
     let [file]: [File; 1] = files();
-    setup.region.reset(1);
+    setup.region.reset(1, Reset::DeviceRunning);
     let answer = setup.fake.hold_next_map_answer();
     thread::scope(|scope| {
         let mapping = scope.spawn(|| setup.map_in(1, object(1, 1), &file, PAGE.get()));
@@ -294,27 +315,30 @@ fn a_reset_ends_the_removal_of_every_mapping() {
     let setup = &Setup::new(PAGE.get());
     let [file]: [File; 1] = files();
     let _offset = setup.map(object(1, 1), &file, PAGE.get()).unwrap();
-    let _seen_before = setup.fake.seen();
-    setup.region.reset(1);
-    setup.fake.hold_table();
+    setup.region.reset(1, Reset::DeviceRunning);
+    let answer = setup.fake.hold_next_unmap_answer();
     let removed = thread::scope(|scope| {
         let removal = scope.spawn(|| setup.region.remove_all(1, &Running(never)));
-        setup.fake.wait_seen(1);
-        setup.region.reset(2);
+        answer.wait_reached();
+        setup.region.reset(2, Reset::DeviceReset);
+        answer.release();
         removal.join().unwrap()
     });
     assert_eq!(removed, Err(Errno::ECANCELED));
 }
 
 #[test]
-fn a_removal_of_every_mapping_whose_unmap_the_frontend_fails_fails() {
+fn a_release_of_the_region_whose_unmap_the_frontend_refuses_fails_and_keeps_the_range() {
     let setup = Setup::new(PAGE.get());
     let [file]: [File; 1] = files();
     let _offset = setup.map(object(1, 1), &file, PAGE.get()).unwrap();
-    setup.region.reset(1);
+    setup.region.reset(1, Reset::DeviceRunning);
     setup.fake.refuse_next(1);
     assert_eq!(setup.region.remove_all(1, &Running(never)), Err(Errno::EIO));
     assert_eq!(setup.failures(), 1);
+    assert_eq!(refusals(&setup), [RangeAfterRefusal::StillAllocated]);
+    assert_eq!(setup.region.remove_all(1, &Running(never)), Err(Errno::EIO));
+    assert_still_mapped(&setup, 1, object(1, 1), &file);
 }
 
 #[test]
@@ -325,10 +349,61 @@ fn a_failed_unmap_leaves_the_range_allocated_and_is_logged() {
     setup.fake.refuse_next(1);
     setup.region.unmap(0, object(1, 1), &Running(never));
     assert_eq!(setup.failures(), 1);
+    assert_eq!(refusals(&setup), [RangeAfterRefusal::StillAllocated]);
     assert_eq!(
         setup.map(object(1, 2), &files[1], PAGE.get()),
         Ok(PAGE.get())
     );
-    let again = setup.map(object(1, 1), &files[0], PAGE.get());
+    assert_still_mapped(&setup, 0, object(1, 1), &files[0]);
+}
+
+#[test]
+fn a_range_kept_after_a_refused_unmap_is_free_again_after_a_device_reset() {
+    let setup = Setup::new(PAGE.get());
+    let [file]: [File; 1] = files();
+    let mapped = object(1, 1);
+    let _offset = setup.map(mapped, &file, PAGE.get()).unwrap();
+    setup.fake.refuse_next(1);
+    setup.region.unmap(0, mapped, &Running(never));
+    assert_eq!(refusals(&setup), [RangeAfterRefusal::StillAllocated]);
+    assert_still_mapped(&setup, 0, mapped, &file);
+    assert_eq!(setup.region.state.lock().free_ranges(), &BTreeMap::new());
+    setup.fake.drop_mappings();
+    setup.region.reset(1, Reset::DeviceReset);
+    assert_eq!(
+        setup.region.state.lock().free_ranges(),
+        &BTreeMap::from([(0, PAGE.get())])
+    );
+    assert_eq!(setup.map_in(1, mapped, &file, PAGE.get()), Ok(0));
+}
+
+fn refusals(setup: &Setup) -> Vec<RangeAfterRefusal> {
+    let refusal = |event: Event| {
+        let Event::Region {
+            step: RegionStep::Unmap { outcome, .. },
+            ..
+        } = event
+        else {
+            return None;
+        };
+        match outcome {
+            RegionUnmapOutcome::Refused { range, .. } => Some(range),
+            RegionUnmapOutcome::Removed => None,
+        }
+    };
+    setup.events().into_iter().filter_map(refusal).collect()
+}
+
+fn assert_still_mapped(setup: &Setup, generation: u64, mapped: SessionObject, file: &File) {
+    let again = setup.map_in(generation, mapped, file, PAGE.get());
     assert_eq!(again, Err(Errno::EIO), "the frontend still maps the bytes");
+    let failed = Event::Region {
+        session: EXECUTOR.0,
+        object: mapped.object.get(),
+        step: RegionStep::Map(RegionMapOutcome::Failed {
+            errno: Errno::EIO.get(),
+            cause: RegionMapFailure::StillMapped,
+        }),
+    };
+    assert_eq!(setup.events().last(), Some(&failed));
 }

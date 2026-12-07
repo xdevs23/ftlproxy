@@ -11,7 +11,7 @@ use ftlproxy_wire::{Errno, SessionObject};
 
 use crate::fake::Seen;
 use crate::setup::{EXECUTOR, PAGE, Setup, files, never, object, source};
-use crate::{Queues, Region, Run};
+use crate::{Queues, Region, Reset, Run};
 
 #[derive(Default)]
 struct Restarting(AtomicU64);
@@ -124,7 +124,7 @@ impl Queues for Resetting<'_> {
     }
 
     fn wait_running(&self) -> Result<Run, Errno> {
-        self.0.reset(self.1);
+        self.0.reset(self.1, Reset::DeviceReset);
         Err(Errno::ECANCELED)
     }
 }

@@ -79,7 +79,7 @@ fn an_object_of_a_closed_exporter_is_imported_and_mapped_by_another_session() {
     assert!(done(&mut driver.export(&gate, 4, shared, SHARE), 4));
     driver.close(5, exporter);
     let received = driver.import(6, importer, SHARE).unwrap();
-    let (offset, _) = driver.map(
+    let offset = driver.map(
         &shmem,
         7,
         SessionObject {
@@ -148,7 +148,7 @@ fn a_release_of_a_share_whose_exporter_closed_ends_the_share_and_keeps_its_impor
         session: importer,
         object: received,
     };
-    assert_eq!(driver.map(&shmem, 10, received).0, 0);
+    assert_eq!(driver.map(&shmem, 10, received), 0);
 }
 
 #[test]

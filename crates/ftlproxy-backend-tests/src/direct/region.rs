@@ -20,6 +20,7 @@ use crate::no_extensions;
 #[test]
 fn shared_region_ranges_are_not_guest_ram_for_objects_binds_or_watches() {
     let mut setup = Setup::new();
+    setup.frontend.list_mappings_in_memory_table();
     setup.memory =
         GuestMemoryMmap::from_ranges(&[(GuestAddress(fake::BASE), 16 * pages::PAGE_SIZE)]).unwrap();
     let object = setup.create(&[run(fake::BASE, 1)]);

@@ -122,30 +122,28 @@ impl Region {
     ) -> Result<(), MapError> {
         let mut state = self.state.lock();
         match sent {
-            Sent::Done => {}
+            Sent::Done => {
+                state.change(|state| state.complete(object, generation))?;
+                let added = RegionMapOutcome::Added {
+                    offset: mapping.offset,
+                    len: mapping.len,
+                };
+                self.log_step(mapping.executor, object, RegionStep::Map(added));
+                Ok(())
+            }
             Sent::Refused(error) => {
                 state.change(|state| state.free_mapping(object));
-                return Err(MapError::Refused {
+                Err(MapError::Refused {
                     offset: mapping.offset,
                     len: mapping.len,
                     error,
-                });
+                })
             }
             Sent::Cancelled => {
                 state.change(|state| state.free_mapping(object));
-                return Err(MapError::Cancelled);
+                Err(MapError::Cancelled)
             }
         }
-        state = state.wait_while(|state| {
-            state.generation() == generation && !state.table_maps(mapping.source)
-        });
-        state.change(|state| state.complete(object, generation))?;
-        let added = RegionMapOutcome::Added {
-            offset: mapping.offset,
-            len: mapping.len,
-        };
-        self.log_step(mapping.executor, object, RegionStep::Map(added));
-        Ok(())
     }
 }
 
