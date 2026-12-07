@@ -27,6 +27,7 @@ let
       }
       // crateEnv.${name} or { };
       doCheck = false;
+      meta.mainProgram = name;
     };
   workspaceBinary = workspaceBinaryWith pkgs.rustPlatform;
   staticWorkspaceBinary = workspaceBinaryWith buildPlatforms.staticMusl.rustPlatform;

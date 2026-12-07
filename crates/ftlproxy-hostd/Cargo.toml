@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+rustix = { workspace = true, features = ["system"] }
 time.workspace = true
 ftlproxy-exec.workspace = true
 ftlproxy-exec-local.workspace = true
@@ -21,6 +22,7 @@ ftlproxy-exec-transport.workspace = true
 ftlproxy-exec-wrappers.workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-log.workspace = true
+ftlproxy-render-nodes.workspace = true
 ftlproxy-report.workspace = true
 ftlproxy-vendors = { workspace = true, features = ["host"] }
 

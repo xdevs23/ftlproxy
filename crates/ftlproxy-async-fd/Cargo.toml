@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-async-fd"
+description = "Registering an owned file descriptor with the reactor of the Tokio runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

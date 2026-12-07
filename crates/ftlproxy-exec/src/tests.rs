@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::Source;
+use ftlproxy_exec_transport::Transport;
+
+use crate::{Source, SourceKind};
 
 #[test]
 fn sources_read_as_they_print() {
     for text in [
         "vsock:2:22598",
         "tcp:127.0.0.1:5000",
+        "tcp:[::1]:5000",
+        "tcp:gpu-box:5000",
+        "unix:/run/ftlproxy/hostd.sock",
         "snapshot:tests/a.json",
         "node:/dev/dri/renderD128",
     ] {
@@ -18,11 +23,29 @@ fn sources_read_as_they_print() {
         "vsock:2",
         "vsock:x:1",
         "tcp:5000",
-        "tcp:host:5000",
+        "tcp::5000",
+        "tcp:::1:5000",
+        "tcp:host:70000",
+        "unix:",
         "file:a",
     ] {
         assert!(text.parse::<Source>().is_err(), "{text}");
     }
+}
+
+#[test]
+fn each_remote_address_has_its_own_kind() {
+    let kind = |text: &str| source(text).kind();
+    assert_eq!(kind("vsock:2:22598"), SourceKind::Remote(Transport::Vsock));
+    assert_eq!(kind("tcp:[::1]:5000"), SourceKind::Remote(Transport::Tcp));
+    assert_eq!(kind("tcp:gpu-box:5000"), SourceKind::Remote(Transport::Tcp));
+    assert_eq!(
+        kind("unix:/run/hostd.sock"),
+        SourceKind::Remote(Transport::Unix)
+    );
+    assert_eq!(kind("node:/dev/dri/renderD128"), SourceKind::Node);
+    assert_eq!(kind("snapshot:a.json"), SourceKind::Snapshot);
+    assert!(source("unix:/run/hostd.sock").is_remote());
 }
 
 #[test]

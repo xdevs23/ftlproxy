@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
+use std::slice;
 use std::sync::Arc;
 use std::thread;
 
-use ftlproxy_exec_transport::{Address, Listener, Remote, Server};
+use ftlproxy_exec_transport::{Address, Listener, Remote, Server, Shutdown};
 use ftlproxy_exec_wrappers::{Logged, Policed};
 use ftlproxy_executor::{CallError, Executor, discard_events};
 use ftlproxy_log::{Event, Log, LogFile};
 use ftlproxy_uapi_xe::DRM_XE_DEVICE_QUERY_CONFIG;
 use ftlproxy_wire::Errno;
 use ftlproxy_xe::nr::DEVICE_QUERY;
-use rustix::io::Errno as OsErrno;
-use rustix::net::Shutdown;
 use zerocopy::IntoBytes;
 
 use super::super::device_query::query;
@@ -24,19 +24,16 @@ fn log_of_host_service(test: impl FnOnce(Address)) -> Vec<Event> {
     let file = LogFile::create(dir.path(), "test-host").unwrap();
     let log = file.log();
     let executor = Logged::new(Policed::new(fake_xe(), XE), log.clone(), XE);
-    let listener = Listener::loopback_tcp(0).unwrap();
-    let address = Address::Tcp(listener.tcp().local_addr().unwrap());
+    let listener = Listener::tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let address = listener.address();
     let server = Server::new(Arc::new(executor), 7, log.clone());
+    let (shutdown, handle) = Shutdown::on_request();
     thread::scope(|scope| {
-        let serving = scope.spawn(|| server.serve(&listener));
+        let listening = server.listen(slice::from_ref(&listener)).unwrap();
+        let serving = scope.spawn(move || listening.serve(shutdown));
         let tested = panic::catch_unwind(AssertUnwindSafe(|| test(address)));
-        rustix::net::shutdown(listener.tcp(), Shutdown::Read).unwrap();
-        let broken = serving.join().unwrap();
-        assert_eq!(
-            broken.raw_os_error(),
-            Some(OsErrno::INVAL.raw_os_error()),
-            "serving ends with the listener"
-        );
+        handle.request();
+        serving.join().unwrap().unwrap();
         tested.unwrap_or_else(|panic| panic::resume_unwind(panic));
     });
     Log::read(file.path())

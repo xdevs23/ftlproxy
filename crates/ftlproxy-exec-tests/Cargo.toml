@@ -13,7 +13,7 @@ workspace = true
 
 [dev-dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["fs", "mm", "net"] }
+rustix = { workspace = true, features = ["fs", "mm"] }
 tempfile.workspace = true
 vm-memory = { workspace = true, features = ["backend-mmap"] }
 zerocopy.workspace = true
@@ -24,7 +24,7 @@ ftlproxy-exec-held.workspace = true
 ftlproxy-exec-local.workspace = true
 ftlproxy-exec-objects.workspace = true
 ftlproxy-exec-snapshot.workspace = true
-ftlproxy-exec-transport = { workspace = true, features = ["testing"] }
+ftlproxy-exec-transport.workspace = true
 ftlproxy-exec-wrappers.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-host-driver.workspace = true

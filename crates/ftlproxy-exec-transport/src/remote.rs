@@ -1,27 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::io;
-use std::sync::Mutex;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
 
-use ftlproxy_executor::{CallError, Events, Executor, Session};
-use ftlproxy_mutex_lock::lock;
-use ftlproxy_thread_join::join;
-use ftlproxy_wire::session::{
-    ExportId, FromHost, SessionEvent, SessionOpen, SessionReply, SessionRequest,
-};
+use ftlproxy_executor::{Events, Executor, Session};
+use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{
     ClientToken, ControlReply, ControlRequest, DeviceIdentity, EXECUTOR_PROTOCOL_VERSION, Errno,
-    Health, Reply, RequestId, SessionId, Status,
+    Health, Status, frame_request,
 };
 
 use crate::ConnectError;
-use crate::link::{Address, Link, unanswered};
+use crate::address::Address;
+use crate::runtime::{SharedRuntime, runtime_with_unbounded_blocking_pool};
+use crate::stream::{Reading, read_frame};
 
+mod requests;
+mod session;
+
+use requests::{Requests, Waiting};
+use session::RemoteSession;
+
+/// An executor on a host service, reached over its own runtime. Connecting, dropping it, and
+/// running requests on or dropping its sessions block on that runtime, so none of them may run on
+/// a worker thread of a Tokio runtime.
 pub struct Remote {
+    runtime: Arc<SharedRuntime>,
     address: Address,
-    control: Mutex<Link>,
+    control: Requests<Vec<u8>>,
     client: ClientToken,
     device: DeviceIdentity<Vec<u8>>,
 }
@@ -31,12 +37,27 @@ impl Remote {
     ///
     /// Fails with [`ConnectError`].
     pub fn connect(address: Address) -> Result<Remote, ConnectError> {
-        let control = Mutex::new(address.connect().map_err(ConnectError::Connect)?);
-        let (client, device) = say_hello(&control).map_err(|errno| match errno {
+        let runtime = runtime_with_unbounded_blocking_pool().map_err(ConnectError::Runtime)?;
+        let runtime = SharedRuntime::new(runtime);
+        let mut control = runtime
+            .block_on(async {
+                let connection = address.connect().await?;
+                io::Result::Ok(Requests::start(connection, read_control))
+            })
+            .map_err(ConnectError::Connect)?;
+        let hello = say_hello(&control).map_err(|errno| match errno {
             Errno::EPROTO => ConnectError::OtherProtocolVersion,
             errno => ConnectError::Hello(errno),
-        })?;
+        });
+        let (client, device) = match hello {
+            Ok(hello) => hello,
+            Err(error) => {
+                control.end(&runtime);
+                return Err(error);
+            }
+        };
         Ok(Remote {
+            runtime: Arc::new(runtime),
             address,
             control,
             client,
@@ -59,27 +80,40 @@ impl Remote {
     }
 }
 
+async fn read_control(mut reading: Reading, waiting: Arc<Waiting<Vec<u8>>>) {
+    while let Ok(Some(frame)) = read_frame(&mut reading).await {
+        let Ok(id) = frame_request(&frame) else {
+            break;
+        };
+        if waiting.answer(id, frame).is_err() {
+            break;
+        }
+    }
+    waiting.end();
+}
+
 fn control<T>(
-    link: &Mutex<Link>,
+    requests: &Requests<Vec<u8>>,
     request: &ControlRequest,
     read: impl FnOnce(ControlReply<&mut [u8]>) -> Option<T>,
 ) -> Result<T, Errno> {
-    let mut link = lock(link);
-    let (id, mut frame) = link
+    let mut frame = requests
         .request(|id, frame| request.encode(id, frame))
         .map_err(|_| Errno::ECANCELED)?;
     match ControlReply::decode(&mut frame) {
-        Ok((answered, ControlReply::Failed(errno))) if answered == id => Err(errno),
-        Ok((answered, reply)) if answered == id => read(reply).ok_or(Errno::EIO),
-        _ => Err(Errno::EIO),
+        Ok((_, ControlReply::Failed(errno))) => Err(errno),
+        Ok((_, reply)) => read(reply).ok_or(Errno::EIO),
+        Err(_) => Err(Errno::EIO),
     }
 }
 
-fn say_hello(link: &Mutex<Link>) -> Result<(ClientToken, DeviceIdentity<Vec<u8>>), Errno> {
+fn say_hello(
+    requests: &Requests<Vec<u8>>,
+) -> Result<(ClientToken, DeviceIdentity<Vec<u8>>), Errno> {
     let hello = ControlRequest::Hello {
         version: EXECUTOR_PROTOCOL_VERSION,
     };
-    control(link, &hello, |reply| match reply {
+    control(requests, &hello, |reply| match reply {
         ControlReply::Device { client, device } => Some((client, device.into_owned())),
         _ => None,
     })
@@ -91,33 +125,9 @@ impl Executor for Remote {
     }
 
     fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        let mut link = self.address.connect().map_err(|_| Errno::ECANCELED)?;
-        let open = SessionOpen {
-            client: self.client,
-        };
-        let id = match request(&mut link, open).map_err(|_| Errno::ECANCELED)? {
-            Reply::SessionOpened { session } => session,
-            Reply::Failed(errno) => return Err(errno),
-            _ => return Err(Errno::EIO),
-        };
-        let reading = link.try_clone().map_err(|_| Errno::ECANCELED)?;
-        let (replies, answers) = mpsc::channel();
-        let (sent, received) = mpsc::channel();
-        let handler = thread::Builder::new()
-            .name(format!("session {} events", id.0))
-            .spawn(move || received.into_iter().for_each(|event| events(event)))
-            .map_err(|_| Errno::ENOMEM)?;
-        let reader = thread::Builder::new()
-            .name(format!("session {} reader", id.0))
-            .spawn(move || read_session(reading, &replies, &sent))
-            .map_err(|_| Errno::ENOMEM)?;
-        Ok(Box::new(RemoteSession {
-            id,
-            link,
-            answers,
-            threads: vec![reader, handler],
-            lost: false,
-        }))
+        let session =
+            RemoteSession::open(self.runtime.clone(), &self.address, self.client, events)?;
+        Ok(Box::new(session))
     }
 
     fn health(&self) -> Health {
@@ -141,71 +151,8 @@ impl Executor for Remote {
     }
 }
 
-fn request(link: &mut Link, open: SessionOpen) -> io::Result<Reply<Vec<u8>>> {
-    let (id, mut frame) = link.request(|id, frame| open.encode(id, frame))?;
-    match Reply::decode(&mut frame) {
-        Ok((answered, reply)) if answered == id => Ok(reply.into_owned()),
-        _ => Err(unanswered()),
-    }
-}
-
-type Answer = (RequestId, Result<SessionReply<Vec<u8>>, Errno>);
-
-fn read_session(mut link: Link, replies: &Sender<Answer>, events: &Sender<SessionEvent>) {
-    while let Ok(Some(mut frame)) = link.receive() {
-        match FromHost::decode(&mut frame) {
-            Ok(FromHost::Reply(id, reply)) => {
-                if replies
-                    .send((id, reply.map(SessionReply::into_owned)))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Ok(FromHost::Event(event)) => {
-                if events.send(event).is_err() {
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
-    }
-}
-
-struct RemoteSession {
-    id: SessionId,
-    link: Link,
-    answers: Receiver<Answer>,
-    threads: Vec<JoinHandle<()>>,
-    lost: bool,
-}
-
-impl Session for RemoteSession {
-    fn id(&self) -> SessionId {
-        self.id
-    }
-
-    fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
-        if !self.lost {
-            let sent = self
-                .link
-                .send_request(|id, frame| request.encode(id, frame));
-            if let Ok(id) = sent
-                && let Ok((answered, reply)) = self.answers.recv()
-                && answered == id
-            {
-                return reply.map_err(CallError::Refused);
-            }
-            self.lost = true;
-            let _shut_already = self.link.shutdown();
-        }
-        Err(CallError::Lost)
-    }
-}
-
-impl Drop for RemoteSession {
+impl Drop for Remote {
     fn drop(&mut self) {
-        let _shut_already = self.link.finish_sending();
-        self.threads.drain(..).for_each(join);
+        self.control.end(&self.runtime);
     }
 }

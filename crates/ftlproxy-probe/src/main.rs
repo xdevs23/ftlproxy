@@ -32,15 +32,15 @@ enum Command {
     /// Prints the identity of the device and the report of its vendor on the calls of a snapshot
     /// as JSON.
     Queries {
-        /// The executor: node:<render node>, vsock:<cid>:<port>, tcp:<ip>:<port> or
-        /// snapshot:<file>.
+        /// The executor: node:<render node>, vsock:<cid>:<port>, tcp:<host or ip>:<port>,
+        /// unix:<path> or snapshot:<file>.
         #[arg(long)]
         executor: Source,
     },
     /// Writes a snapshot of the device to a file.
     Capture {
-        /// The executor: node:<render node>, vsock:<cid>:<port>, tcp:<ip>:<port> or
-        /// snapshot:<file>.
+        /// The executor: node:<render node>, vsock:<cid>:<port>, tcp:<host or ip>:<port>,
+        /// unix:<path> or snapshot:<file>.
         #[arg(long)]
         executor: Source,
         /// The snapshot file.

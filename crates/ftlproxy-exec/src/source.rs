@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ftlproxy_exec_emulated::Emulated;
 use ftlproxy_exec_local::WakeSignal;
 use ftlproxy_exec_snapshot::{Replay, Snapshot};
-use ftlproxy_exec_transport::{Address, ParseAddressError, Remote};
+use ftlproxy_exec_transport::{Address, ParseAddressError, Remote, Transport};
 use ftlproxy_executor::{Executor, InProcessExecutor};
 use ftlproxy_host_driver::{HostVendorDriver, pick_vendor};
 use ftlproxy_log::Log;
@@ -29,8 +29,7 @@ pub enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     Node,
-    Vsock,
-    Tcp,
+    Remote(Transport),
     Snapshot,
     #[cfg(feature = "emulated")]
     Emulated,
@@ -155,8 +154,7 @@ impl Source {
     pub fn kind(&self) -> SourceKind {
         match self {
             Source::Node(_) => SourceKind::Node,
-            Source::Remote(Address::Vsock { .. }) => SourceKind::Vsock,
-            Source::Remote(Address::Tcp(_)) => SourceKind::Tcp,
+            Source::Remote(address) => SourceKind::Remote(address.transport()),
             Source::Snapshot(_) => SourceKind::Snapshot,
             #[cfg(feature = "emulated")]
             Source::Emulated(_) => SourceKind::Emulated,
@@ -201,14 +199,13 @@ impl Source {
 
 impl fmt::Display for SourceKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            SourceKind::Node => "node",
-            SourceKind::Vsock => "vsock",
-            SourceKind::Tcp => "tcp",
-            SourceKind::Snapshot => "snapshot",
+        match self {
+            SourceKind::Node => f.write_str("node"),
+            SourceKind::Remote(transport) => transport.fmt(f),
+            SourceKind::Snapshot => f.write_str("snapshot"),
             #[cfg(feature = "emulated")]
-            SourceKind::Emulated => "emulated",
-        })
+            SourceKind::Emulated => f.write_str("emulated"),
+        }
     }
 }
 

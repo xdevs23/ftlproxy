@@ -2,7 +2,7 @@
 
 [package]
 name = "ftlproxy-exec-transport"
-description = "The executor protocol over vsock and TCP: the executor on the host service, and the server of the host service"
+description = "The executor protocol over vsock, TCP and Unix sockets: the executor on the host service, and the server of the host service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,19 +11,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-testing = []
-
 [dependencies]
-rustix = { workspace = true, features = ["rand"] }
+rustix = { workspace = true, features = ["fs", "net", "rand"] }
+tokio.workspace = true
 vsock.workspace = true
+ftlproxy-async-fd.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-log.workspace = true
 ftlproxy-mutex-lock.workspace = true
 ftlproxy-thread-join.workspace = true
-ftlproxy-uapi.workspace = true
 ftlproxy-wire = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
-rustix = { workspace = true, features = ["net"] }
 tempfile.workspace = true

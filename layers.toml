@@ -79,6 +79,7 @@ order = [
   "ftlproxy-out-dir",
   "ftlproxy-mutex-lock",
   "ftlproxy-thread-join",
+  "ftlproxy-async-fd",
   "ftlproxy-uapi",
   "ftlproxy-wire",
   "ftlproxy-qemu",

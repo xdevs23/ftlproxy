@@ -18,8 +18,8 @@ pub(crate) struct Setup {
     #[arg(long, default_value_t = ResidencyKind::Mirrored)]
     pub residency: ResidencyKind,
     /// The executor of the calls of the module: snapshot:<file>, emulated:<snapshot file>,
-    /// vsock:<cid>:<port>, tcp:<ip>:<port> or node:<render node>. Without one, the guest has no
-    /// transport device.
+    /// vsock:<cid>:<port>, tcp:<host or ip>:<port>, unix:<path> or node:<render node>. Without one,
+    /// the guest has no transport device.
     #[arg(long)]
     pub executor: Option<Source>,
     #[command(flatten)]

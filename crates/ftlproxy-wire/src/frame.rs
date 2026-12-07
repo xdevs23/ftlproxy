@@ -27,6 +27,14 @@ pub fn frame_len(header: &[u8]) -> Result<usize, WireError> {
     Ok(HEADER_LEN + header.length as usize)
 }
 
+/// # Errors
+///
+/// Fails when `header` is shorter than a frame header.
+pub fn frame_request(header: &[u8]) -> Result<RequestId, WireError> {
+    let (header, _) = Header::read_from_prefix(header).map_err(|_| WireError::Truncated)?;
+    Ok(RequestId(header.request))
+}
+
 pub(crate) fn encode(
     out: &mut impl Buffer,
     kind: Kind,

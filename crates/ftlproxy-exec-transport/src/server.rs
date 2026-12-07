@@ -1,102 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, TcpListener};
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::Arc;
 
-use ftlproxy_executor::{CallError, Events, Executor};
+use ftlproxy_executor::Executor;
 use ftlproxy_log::{Event, Log};
-use ftlproxy_mutex_lock::lock;
-use ftlproxy_uapi::linux;
-use ftlproxy_wire::session::{FromHost, SessionOpen, SessionReply, SessionRequest};
-use ftlproxy_wire::{
-    ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Errno, Reply, RequestId, Status,
-    WireError,
-};
-use vsock::{VMADDR_CID_ANY, VsockListener};
+use ftlproxy_wire::session::SessionOpen;
+use ftlproxy_wire::{ControlRequest, Errno, Reply, RequestId, WireError};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use tokio::task::{self, JoinError};
 
-use crate::clients::{Client, Clients, Registered};
-use crate::link::{Link, Stream};
+use crate::clients::Clients;
+use crate::listener::{Accepting, Listener};
+use crate::named_tasks::NamedTasks;
+use crate::runtime::runtime_with_unbounded_blocking_pool;
+use crate::serve_error::ServeError;
+use crate::shutdown::{Shutdown, ShutdownRequests, shutdown_requests};
+use crate::stream::{Connection, Frames, Reading, Writer, WriterEnded, read_frame};
 
-pub struct Listener(Listening);
+mod accept;
+mod control;
+mod open_connections;
+mod session;
+mod sessions;
 
-enum Listening {
-    Vsock {
-        listener: VsockListener,
-        allowed: Vec<u32>,
-    },
-    Tcp(TcpListener),
+use accept::{AcceptStopped, Arrival, accept};
+use open_connections::OpenConnections;
+use sessions::Sessions;
+
+pub struct Server(Arc<Shared>);
+
+pub struct Listening<'a> {
+    shared: Arc<Shared>,
+    runtime: Runtime,
+    listeners: &'a [Listener],
+    accepting: Vec<Accepting>,
 }
 
-enum Accepted {
-    Allowed(Stream, String),
-    Refused(String),
-}
-
-impl Listener {
-    /// # Errors
-    ///
-    /// Fails when the socket cannot be created or bound.
-    pub fn vsock(port: u32, allowed: Vec<u32>) -> io::Result<Listener> {
-        let listener = VsockListener::bind_with_cid_port(VMADDR_CID_ANY, port)?;
-        Ok(Listener(Listening::Vsock { listener, allowed }))
-    }
-
-    /// # Errors
-    ///
-    /// Fails when the socket cannot be created or bound.
-    pub fn loopback_tcp(port: u16) -> io::Result<Listener> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-        Ok(Listener(Listening::Tcp(listener)))
-    }
-
-    fn accept(&self) -> io::Result<Accepted> {
-        match &self.0 {
-            Listening::Vsock { listener, allowed } => {
-                let (stream, peer) = listener.accept()?;
-                Ok(if allowed.contains(&peer.cid()) {
-                    Accepted::Allowed(Box::new(stream), peer.to_string())
-                } else {
-                    Accepted::Refused(peer.to_string())
-                })
-            }
-            Listening::Tcp(listener) => {
-                let (stream, peer) = listener.accept()?;
-                stream.set_nodelay(true)?;
-                Ok(Accepted::Allowed(Box::new(stream), peer.to_string()))
-            }
-        }
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub fn tcp(&self) -> &TcpListener {
-        match &self.0 {
-            Listening::Tcp(listener) => listener,
-            Listening::Vsock { .. } => unreachable!("the tests listen on TCP"),
-        }
-    }
-}
-
-impl fmt::Display for Listener {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            Listening::Vsock { listener, allowed } => {
-                let port = listener.local_addr().map_err(|_| fmt::Error)?.port();
-                write!(f, "vsock port {port} for the context ids {allowed:?}")
-            }
-            Listening::Tcp(listener) => {
-                let address = listener.local_addr().map_err(|_| fmt::Error)?;
-                write!(f, "tcp {address} for every process of this machine")
-            }
-        }
-    }
-}
-
-pub struct Server {
+struct Shared {
     executor: Arc<dyn Executor>,
     version: u32,
     log: Arc<Log>,
@@ -104,231 +46,238 @@ pub struct Server {
     clients: Clients,
 }
 
+type Connections = NamedTasks<String, io::Result<()>>;
+
 impl Server {
     pub fn new(executor: Arc<dyn Executor>, version: u32, log: Arc<Log>) -> Server {
-        Server {
+        Server(Arc::new(Shared {
             executor,
             version,
             log,
             sessions: Sessions::default(),
             clients: Clients::default(),
-        }
+        }))
     }
 
-    pub fn serve(&self, listener: &Listener) -> io::Error {
-        thread::scope(|scope| {
-            loop {
-                let (stream, peer) = match listener.accept() {
-                    Ok(Accepted::Allowed(stream, peer)) => (stream, peer),
-                    Ok(Accepted::Refused(peer)) => {
-                        self.log.write(Event::PeerRefused { peer });
-                        continue;
-                    }
-                    Err(error) if broken(&error) => return error,
-                    Err(error) => {
-                        let error = error.to_string();
-                        self.log.write(Event::AcceptFailed { error });
-                        continue;
-                    }
-                };
-                let thread = thread::Builder::new().spawn_scoped(scope, || {
-                    let ended = panic::catch_unwind(AssertUnwindSafe(|| {
-                        self.connection(Link::new(stream), &peer)
-                    }));
-                    let error = match ended {
-                        Ok(Ok(())) => return,
-                        Ok(Err(error)) => error.to_string(),
-                        Err(_) => "the connection panicked".into(),
-                    };
-                    self.log.write(Event::ConnectionFailed { peer, error });
-                });
-                if let Err(error) = thread {
-                    let error = format!("no thread: {error}");
-                    self.log.write(Event::AcceptFailed { error });
-                }
-            }
+    /// # Errors
+    ///
+    /// Fails with [`ServeError::Runtime`] or [`ServeError::Register`].
+    pub fn listen<'a>(&self, listeners: &'a [Listener]) -> Result<Listening<'a>, ServeError> {
+        let runtime = runtime_with_unbounded_blocking_pool().map_err(ServeError::Runtime)?;
+        let accepting = runtime.block_on(async {
+            listeners
+                .iter()
+                .map(|listener| {
+                    listener.accepting().map_err(|error| ServeError::Register {
+                        listener: listener.address(),
+                        error,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(Listening {
+            shared: self.0.clone(),
+            runtime,
+            listeners,
+            accepting,
         })
     }
+}
 
-    fn connection(&self, mut link: Link, peer: &str) -> io::Result<()> {
-        let Some(mut first) = link.receive()? else {
-            return Ok(());
-        };
-        if ControlRequest::decode(&mut first).is_ok() {
-            let peer = peer.to_owned();
-            self.log.write(Event::ControlStream { peer });
-            return self.control(link, first);
-        }
-        let (id, SessionOpen { client }) = SessionOpen::decode(&mut first).map_err(invalid)?;
-        match self.clients.get(client) {
-            Some(client) => self.session(link, id, &client, peer),
-            None => answer::<Vec<u8>>(&mut link, id, Err(Errno::EACCES)),
-        }
+impl Listening<'_> {
+    /// Drains on the first request of `shutdown`: stops accepting, ends each stream once its
+    /// request in flight is answered and returns once every session closed and every client ended.
+    /// Aborts the streams still open on the second request.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ServeError::Broken`] or [`ServeError::DescriptorsExhausted`] once a listener
+    /// stops accepting, after draining.
+    pub fn serve(self, shutdown: Shutdown) -> Result<(), ServeError> {
+        let Listening {
+            shared,
+            runtime,
+            listeners,
+            accepting,
+        } = self;
+        let served = runtime.block_on(serve_listeners(
+            &shared,
+            listeners,
+            accepting,
+            &shutdown.requests(),
+        ));
+        runtime.shutdown_background();
+        drop(shutdown);
+        served
     }
+}
 
-    fn control(&self, mut link: Link, mut frame: Vec<u8>) -> io::Result<()> {
-        let mut registered: Option<Registered<'_>> = None;
-        loop {
-            let (id, request) = ControlRequest::decode(&mut frame).map_err(invalid)?;
-            let reply = match request {
-                ControlRequest::Hello { version } if version != EXECUTOR_PROTOCOL_VERSION => {
-                    ControlReply::Failed(Errno::EPROTO)
-                }
-                ControlRequest::Hello { .. } => self.hello(&mut registered),
-                ControlRequest::Status => ControlReply::Status(Status {
-                    version: self.version,
-                    sessions: self.sessions.count(),
-                    health: self.executor.health(),
-                }),
-                ControlRequest::ReleaseExport(export) => {
-                    let client = registered.as_ref().map(Registered::client);
-                    let released =
-                        client.map_or(Err(Errno::ENOENT), |client| client.release(export));
-                    released.map_or_else(ControlReply::Failed, |()| ControlReply::Released)
-                }
-            };
-            link.send(|out| reply.encode(id, out))?;
-            let Some(next) = link.receive()? else {
-                return Ok(());
-            };
-            frame = next;
-        }
-    }
-
-    fn hello<'s>(&'s self, registered: &mut Option<Registered<'s>>) -> ControlReply<Vec<u8>> {
-        let device = match self.executor.identity() {
-            Ok(device) => device,
-            Err(errno) => return ControlReply::Failed(errno),
-        };
-        let client = match registered {
-            Some(registered) => registered,
-            None => match self.clients.register(self.executor.clone()) {
-                Ok(new) => registered.insert(new),
-                Err(errno) => return ControlReply::Failed(errno),
-            },
-        };
-        ControlReply::Device {
-            client: client.token(),
-            device,
-        }
-    }
-
-    fn session(
-        &self,
-        mut link: Link,
-        id: RequestId,
-        client: &Client,
-        peer: &str,
-    ) -> io::Result<()> {
-        let writer = Arc::new(Mutex::new(link.try_clone()?));
-        let events: Events = {
-            let writer = writer.clone();
-            Arc::new(move |event| {
-                let event = FromHost::<&[u8]>::Event(event);
-                let _broken = lock(&writer).send(|out| event.encode(out));
-            })
-        };
-        let _shut_after_the_session = ShutDown(link.try_clone()?);
-        let _open_until_the_session_ends = self.sessions.open();
-        let mut session = match self.executor.open(events) {
-            Ok(session) => session,
-            Err(errno) => return answer::<Vec<u8>>(&mut link, id, Err(errno)),
-        };
-        let (peer, session_id) = (peer.to_owned(), session.id());
-        self.log.write(Event::SessionStream {
-            peer,
-            session: session_id.0,
-        });
-        let opened = Reply::SessionOpened {
-            session: session_id,
-        };
-        answer::<Vec<u8>>(&mut lock(&writer), id, Ok(opened))?;
-        while let Some(mut frame) = link.receive()? {
-            let (id, request) = SessionRequest::decode(&mut frame).map_err(invalid)?;
-            let reply = match request {
-                SessionRequest::Import(export) if !client.holds(export) => Err(Errno::ENOENT),
-                request => match session.run(request.shared()) {
-                    Ok(SessionReply::Exported(export)) => {
-                        client.hold(export).map(|()| SessionReply::Exported(export))
-                    }
-                    Ok(reply) => Ok(reply),
-                    Err(CallError::Lost) => return Ok(()),
-                    Err(refused) => Err(refused.errno()),
-                },
-            };
-            let reply = FromHost::Reply(id, reply);
-            lock(&writer).send(|out| reply.encode(out))?;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_sessions(&self) -> u32 {
-        self.sessions.count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn await_sessions(&self, count: u32) {
-        let sessions = lock(&self.sessions.count);
-        drop(
-            self.sessions
-                .changed
-                .wait_while(sessions, |sessions| *sessions != count),
+async fn serve_listeners(
+    shared: &Arc<Shared>,
+    listeners: &[Listener],
+    accepting: Vec<Accepting>,
+    shutdown: &ShutdownRequests,
+) -> Result<(), ServeError> {
+    let (arrived, mut arrivals) = mpsc::unbounded_channel();
+    let open_connections = OpenConnections::new();
+    let mut accept_loops = NamedTasks::new();
+    for (listener, accepting) in listeners.iter().zip(accepting) {
+        let accepted = accept(
+            shared.clone(),
+            accepting,
+            arrived.clone(),
+            open_connections.clone(),
         );
+        accept_loops.spawn(listener.address(), accepted);
+    }
+    drop((arrived, open_connections));
+    let (stop, stopping) = shutdown_requests();
+    let mut connections = Connections::new();
+    let served = loop {
+        tokio::select! {
+            () = shutdown.draining() => break Ok(()),
+            Some((listener, ended)) = accept_loops.join_next() => match ended {
+                Ok(Ok(())) => {}
+                Ok(Err(AcceptStopped::Broken(error))) => break Err(ServeError::Broken { listener, error }),
+                Ok(Err(AcceptStopped::DescriptorsExhausted(error))) => {
+                    break Err(ServeError::DescriptorsExhausted { listener, error });
+                }
+                Err(panicked) => {
+                    let error = io::Error::other(panicked);
+                    break Err(ServeError::Broken { listener, error });
+                }
+            },
+            Some(Arrival { connection, peer, open }) = arrivals.recv() => {
+                let served = serve_connection(shared.clone(), connection, peer.clone(), stopping.clone());
+                connections.spawn(peer, async move {
+                    let served = served.await;
+                    drop(open);
+                    served
+                });
+            }
+            Some((peer, ended)) = connections.join_next() => {
+                report(&shared.log, peer, ended);
+            }
+        }
+    };
+    stop.request();
+    accept_loops.abort_all();
+    while let Some((_, ended)) = accept_loops.join_next().await {
+        report_accept_loop(&shared.log, ended);
+    }
+    drop(arrivals);
+    tokio::select! {
+        () = report_ended(&shared.log, &mut connections) => {}
+        () = shutdown.aborting() => {}
+    }
+    connections.abort_all();
+    report_ended(&shared.log, &mut connections).await;
+    served
+}
+
+async fn report_ended(log: &Log, connections: &mut Connections) {
+    while let Some((peer, ended)) = connections.join_next().await {
+        report(log, peer, ended);
     }
 }
 
-struct ShutDown(Link);
+fn report(log: &Log, peer: String, ended: Result<io::Result<()>, JoinError>) {
+    let error = match ended {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(failed) => failed.to_string(),
+    };
+    log.write(Event::ConnectionFailed { peer, error });
+}
 
-impl Drop for ShutDown {
-    fn drop(&mut self) {
-        let _shut_already = self.0.shutdown();
+fn report_accept_loop(log: &Log, ended: Result<Result<(), AcceptStopped>, JoinError>) {
+    let error = match ended {
+        Ok(Ok(())) => return,
+        Ok(Err(AcceptStopped::Broken(error) | AcceptStopped::DescriptorsExhausted(error))) => {
+            error.to_string()
+        }
+        Err(aborted) if aborted.is_cancelled() => return,
+        Err(panicked) => panicked.to_string(),
+    };
+    log.write(Event::AcceptFailed { error });
+}
+
+async fn serve_connection(
+    shared: Arc<Shared>,
+    connection: Connection,
+    peer: String,
+    stopping: ShutdownRequests,
+) -> io::Result<()> {
+    let Connection { reading, writing } = connection;
+    let Writer {
+        frames,
+        finish,
+        written,
+    } = Writer::spawn(writing);
+    let served = serve_stream(&shared, reading, &frames, &peer, &stopping).await;
+    drop(frames);
+    finish.finish();
+    let written = written
+        .await
+        .map_err(io::Error::other)
+        .and_then(|written| written);
+    served.and(written)
+}
+
+async fn serve_stream(
+    shared: &Arc<Shared>,
+    mut reading: Reading,
+    frames: &Frames,
+    peer: &str,
+    stopping: &ShutdownRequests,
+) -> io::Result<()> {
+    let Some(mut first) = next_frame(&mut reading, stopping).await? else {
+        return Ok(());
+    };
+    if ControlRequest::decode(&mut first).is_ok() {
+        let peer = peer.to_owned();
+        shared.log.write(Event::ControlStream { peer });
+        return control::serve(shared, reading, frames, first, stopping).await;
+    }
+    let (id, SessionOpen { client }) = SessionOpen::decode(&mut first).map_err(invalid)?;
+    match shared.clients.get(client) {
+        Some(client) => session::serve(shared, reading, frames, id, client, peer, stopping).await,
+        None => answer::<&[u8]>(frames, id, Err(Errno::EACCES)).await,
     }
 }
 
-fn broken(error: &io::Error) -> bool {
-    let raw = error.raw_os_error().map(i32::unsigned_abs);
-    [linux::EBADF, linux::EINVAL].map(Some).contains(&raw)
+async fn next_frame(
+    reading: &mut Reading,
+    stopping: &ShutdownRequests,
+) -> io::Result<Option<Vec<u8>>> {
+    tokio::select! {
+        frame = read_frame(reading) => frame,
+        () = stopping.draining() => Ok(None),
+    }
 }
 
-fn answer<B: AsRef<[u8]>>(
-    link: &mut Link,
+async fn answer<B: AsRef<[u8]>>(
+    frames: &Frames,
     id: RequestId,
     reply: Result<Reply<B>, Errno>,
 ) -> io::Result<()> {
-    link.send(|out| match reply {
-        Ok(reply) => reply.encode(id, out),
-        Err(errno) => Reply::<&[u8]>::Failed(errno).encode(id, out),
-    })
+    frames
+        .queue(|out| match reply {
+            Ok(reply) => reply.encode(id, out),
+            Err(errno) => Reply::<&[u8]>::Failed(errno).encode(id, out),
+        })
+        .await
+        .map_err(writer_ended)
+}
+
+fn writer_ended(_: WriterEnded) -> io::Error {
+    io::ErrorKind::BrokenPipe.into()
 }
 
 fn invalid(_: WireError) -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-#[derive(Default)]
-struct Sessions {
-    count: Mutex<u32>,
-    changed: Condvar,
-}
-
-impl Sessions {
-    fn count(&self) -> u32 {
-        *lock(&self.count)
-    }
-
-    fn open(&self) -> Open<'_> {
-        *lock(&self.count) += 1;
-        self.changed.notify_all();
-        Open(self)
-    }
-}
-
-struct Open<'a>(&'a Sessions);
-
-impl Drop for Open<'_> {
-    fn drop(&mut self) {
-        *lock(&self.0.count) -= 1;
-        self.0.changed.notify_all();
-    }
+async fn blocking<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    task::spawn_blocking(run).await.map_err(io::Error::other)
 }

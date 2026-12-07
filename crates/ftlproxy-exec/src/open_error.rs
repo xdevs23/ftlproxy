@@ -79,9 +79,7 @@ impl OpenError {
                 "check that nothing around this process, such as a sandbox, refuses it a handler for SIGUSR1"
             }
             OpenError::OpenNode { error, .. } => error.next_step(),
-            OpenError::Connect { .. } => {
-                "check that the host service listens at the address and that this machine reaches it"
-            }
+            OpenError::Connect { error, .. } => error.next_step(),
             OpenError::Identity { .. } => {
                 "check that the device behind the executor is present and answers the request for its identity, which the error number tells apart"
             }

@@ -27,6 +27,7 @@
               "update-advisory-db"
               "check-yanked-versions"
               "ftlproxy-relay-launcher"
+              "ftlproxy-hostd"
               "gpu-check"
             ]
             ++ ftlproxy.lib.hostHarnessNames

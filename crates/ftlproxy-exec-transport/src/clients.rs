@@ -11,8 +11,8 @@ use ftlproxy_wire::{ClientToken, Errno};
 use rustix::rand::{GetRandomFlags, getrandom};
 
 /// The clients of the host service whose control streams are open, by their tokens.
-#[derive(Default)]
-pub(crate) struct Clients(Mutex<HashMap<ClientToken, Arc<Client>>>);
+#[derive(Clone, Default)]
+pub(crate) struct Clients(Arc<Mutex<HashMap<ClientToken, Arc<Client>>>>);
 
 /// A client of the host service: the exports that its sessions made, which it alone may import and
 /// release, and which the host service releases once its control stream ends.
@@ -27,8 +27,8 @@ enum Exports {
 }
 
 /// A client that stays registered while its control stream is open.
-pub(crate) struct Registered<'a> {
-    clients: &'a Clients,
+pub(crate) struct Registered {
+    clients: Clients,
     token: ClientToken,
     client: Arc<Client>,
 }
@@ -36,7 +36,7 @@ pub(crate) struct Registered<'a> {
 impl Clients {
     /// Registers a client under a token that no one can guess, since any process that reaches the
     /// host service may present one.
-    pub(crate) fn register(&self, executor: Arc<dyn Executor>) -> Result<Registered<'_>, Errno> {
+    pub(crate) fn register(&self, executor: Arc<dyn Executor>) -> Result<Registered, Errno> {
         let client = Arc::new(Client {
             executor,
             exports: Mutex::new(Exports::Held(HashSet::new())),
@@ -45,11 +45,10 @@ impl Clients {
             let token = random_token()?;
             let mut clients = lock(&self.0);
             if let Entry::Vacant(vacant) = clients.entry(token) {
-                let _registered = vacant.insert(client.clone());
                 return Ok(Registered {
-                    clients: self,
+                    clients: self.clone(),
                     token,
-                    client,
+                    client: vacant.insert(client).clone(),
                 });
             }
         }
@@ -69,19 +68,19 @@ fn random_token() -> Result<ClientToken, Errno> {
     Ok(ClientToken(u64::from_ne_bytes(bytes)))
 }
 
-impl Registered<'_> {
+impl Registered {
     pub(crate) fn token(&self) -> ClientToken {
         self.token
     }
 
-    pub(crate) fn client(&self) -> &Client {
+    pub(crate) fn client(&self) -> &Arc<Client> {
         &self.client
     }
 }
 
-impl Drop for Registered<'_> {
+impl Drop for Registered {
     fn drop(&mut self) {
-        let _unregistered = lock(&self.clients.0).remove(&self.token);
+        drop(lock(&self.clients.0).remove(&self.token));
         self.client.end();
     }
 }
@@ -92,12 +91,15 @@ impl Client {
     pub(crate) fn hold(&self, export: ExportId) -> Result<(), Errno> {
         match &mut *lock(&self.exports) {
             Exports::Held(held) => {
-                let _new_for_an_export_that_the_executor_gave = held.insert(export);
-                return Ok(());
+                return if held.insert(export) {
+                    Ok(())
+                } else {
+                    Err(Errno::EEXIST)
+                };
             }
             Exports::Ended => {}
         }
-        self.release_on_executor(export);
+        self.release_logged_by_the_executor(export);
         Err(Errno::ECANCELED)
     }
 
@@ -127,12 +129,14 @@ impl Client {
         let ended = std::mem::replace(&mut *lock(&self.exports), Exports::Ended);
         if let Exports::Held(held) = ended {
             for export in held {
-                self.release_on_executor(export);
+                self.release_logged_by_the_executor(export);
             }
         }
     }
 
-    fn release_on_executor(&self, export: ExportId) {
-        let _outcome_logged_by_the_executor = self.executor.release_export(export);
+    fn release_logged_by_the_executor(&self, export: ExportId) {
+        match self.executor.release_export(export) {
+            Ok(()) | Err(_) => {}
+        }
     }
 }

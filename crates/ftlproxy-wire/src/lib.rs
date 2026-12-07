@@ -30,7 +30,7 @@ mod tests;
 pub use control::{
     ClientToken, ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Health, Status,
 };
-pub use frame::{HEADER_LEN, frame_len};
+pub use frame::{HEADER_LEN, frame_len, frame_request};
 pub use message::{
     CANCEL_WATCH_LEN, Call, Called, DeviceIdentity, DrmVersion, EVENT_LEN, Event, HELLO_REPLY_LEN,
     HOLD_ACK_LEN, Identity, Loss, OBJECT_REQUEST_LEN, REPLY_LEN, Reply, Request, SHARE_REQUEST_LEN,
@@ -102,7 +102,7 @@ pub struct SessionId(pub u32);
 pub struct ShareId(pub u64);
 
 /// The id that pairs a request with its reply. Events have 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
 
 /// A Linux error number, from 1 to `i32::MAX`, the largest number of an error of the system.

@@ -36,10 +36,10 @@ mod relay_error;
 
 #[derive(Args)]
 pub struct Options {
-    /// The executor: the host service, vsock:<cid>:<port> or tcp:<ip>:<port>, a snapshot file,
-    /// snapshot:<file>, or a render node of this machine, node:<path>. The test relay also runs the
-    /// emulation of objects, VMs and binds with the other replies of a snapshot file,
-    /// emulated:<file>.
+    /// The executor: the host service, vsock:<cid>:<port>, tcp:<host or ip>:<port> or
+    /// unix:<path>, a snapshot file, snapshot:<file>, or a render node of this machine,
+    /// node:<path>. The test relay also runs the emulation of objects, VMs and binds with the other
+    /// replies of a snapshot file, emulated:<file>.
     #[arg(long)]
     executor: Source,
     /// Where the objects of the guest reside.

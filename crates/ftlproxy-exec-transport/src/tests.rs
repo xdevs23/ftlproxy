@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::panic::{self, AssertUnwindSafe};
+use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use ftlproxy_executor::{CallError, Events, Executor, Session, discard_events};
@@ -17,16 +19,22 @@ use ftlproxy_wire::session::{
 };
 use ftlproxy_wire::{
     Called, ClientToken, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, Reply,
-    SessionId,
+    RequestId, SessionId,
 };
-use rustix::io::Errno as OsErrno;
-use rustix::net::Shutdown;
+use tokio::io::AsyncWriteExt;
+use tokio::runtime::Builder;
 
-use crate::{Address, Listener, Remote, Server};
+use crate::stream::read_frame;
+use crate::{Address, Listener, Remote, Server, Shutdown, ShutdownHandle};
+
+mod parallel;
+mod served;
 
 const ECHOED: u32 = 0;
 const REFUSED: u32 = 1;
 const BREAKS: u32 = 2;
+const WAITS_AT_BARRIER: u32 = 3;
+const WAITS_AT_BARRIER_TWICE: u32 = 4;
 const NO_ARGS: &[u8] = &[];
 const NO_SEGMENTS: &[u8] = &[];
 const OBJECT: ObjectId = ObjectId(NonZeroU32::MIN);
@@ -47,12 +55,21 @@ fn identity() -> DeviceIdentity<Vec<u8>> {
 }
 
 #[derive(Default)]
-struct StandInExecutor {
+pub(crate) struct StandInExecutor {
     opened: AtomicU32,
-    identified: Arc<AtomicU32>,
+    identified: Arc<Mutex<u32>>,
     dropped: Arc<AtomicBool>,
     exports: Arc<AtomicU32>,
     released: Mutex<Vec<mpsc::Sender<ExportId>>>,
+    health_barrier: Option<Arc<Barrier>>,
+    call_barrier: Option<Arc<Barrier>>,
+    barrier_cycles: Arc<Mutex<u32>>,
+}
+
+fn meet(barrier: &Barrier, cycles: &Mutex<u32>) {
+    if barrier.wait().is_leader() {
+        *lock(cycles) += 1;
+    }
 }
 
 impl StandInExecutor {
@@ -65,7 +82,7 @@ impl StandInExecutor {
 
 impl Executor for StandInExecutor {
     fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
-        let _count_before = self.identified.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.identified) += 1;
         Ok(identity())
     }
 
@@ -76,10 +93,15 @@ impl Executor for StandInExecutor {
             object: [0; OBJECT_LEN],
             dropped: self.dropped.clone(),
             exports: self.exports.clone(),
+            call_barrier: self.call_barrier.clone(),
+            barrier_cycles: self.barrier_cycles.clone(),
         }))
     }
 
     fn health(&self) -> Health {
+        if let Some(barrier) = &self.health_barrier {
+            meet(barrier, &self.barrier_cycles);
+        }
         Health::Ok
     }
 
@@ -101,6 +123,8 @@ struct StandInSession {
     object: [u8; OBJECT_LEN],
     dropped: Arc<AtomicBool>,
     exports: Arc<AtomicU32>,
+    call_barrier: Option<Arc<Barrier>>,
+    barrier_cycles: Arc<Mutex<u32>>,
 }
 
 impl StandInSession {
@@ -122,7 +146,20 @@ impl Session for StandInSession {
         match request {
             SessionRequest::Call { nr: REFUSED, .. } => Err(Errno::EINVAL.into()),
             SessionRequest::Call { nr: BREAKS, .. } => panic!("the stand-in breaks"),
-            SessionRequest::Call { args, segments, .. } => {
+            SessionRequest::Call {
+                nr, args, segments, ..
+            } => {
+                let meetings = match nr {
+                    WAITS_AT_BARRIER => 1,
+                    WAITS_AT_BARRIER_TWICE => 2,
+                    _ => 0,
+                };
+                if meetings > 0 {
+                    let barrier = self.call_barrier.as_ref().ok_or(Errno::EINVAL)?;
+                    for _ in 0..meetings {
+                        meet(barrier, &self.barrier_cycles);
+                    }
+                }
                 let called = Called {
                     result: Ok(segments.to_vec()),
                     args: args.to_vec(),
@@ -179,26 +216,26 @@ fn watch(id: u32) -> Watch {
     }
 }
 
-fn log_of_host_service(
+fn loopback_tcp() -> Listener {
+    Listener::tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap()
+}
+
+fn log_of_serving(
     executor: StandInExecutor,
-    test: impl FnOnce(&Server, Address),
+    listeners: &[Listener],
+    test: impl FnOnce(&[Address], &ShutdownHandle),
 ) -> Vec<Event> {
     let dir = tempfile::tempdir().unwrap();
     let file = LogFile::create(dir.path(), "test-host").unwrap();
-    let log = file.log();
-    let listener = Listener::loopback_tcp(0).unwrap();
-    let address = Address::Tcp(listener.tcp().local_addr().unwrap());
-    let server = Server::new(Arc::new(executor), 7, log.clone());
+    let addresses: Vec<Address> = listeners.iter().map(Listener::address).collect();
+    let server = Server::new(Arc::new(executor), 7, file.log().clone());
+    let (shutdown, handle) = Shutdown::on_request();
     thread::scope(|scope| {
-        let serving = scope.spawn(|| server.serve(&listener));
-        let tested = panic::catch_unwind(AssertUnwindSafe(|| test(&server, address)));
-        rustix::net::shutdown(listener.tcp(), Shutdown::Read).unwrap();
-        let broken = serving.join().unwrap();
-        assert_eq!(
-            broken.raw_os_error(),
-            Some(OsErrno::INVAL.raw_os_error()),
-            "serving ends with the listener"
-        );
+        let listening = server.listen(listeners).unwrap();
+        let serving = scope.spawn(move || listening.serve(shutdown));
+        let tested = panic::catch_unwind(AssertUnwindSafe(|| test(&addresses, &handle)));
+        handle.request();
+        serving.join().unwrap().unwrap();
         tested.unwrap_or_else(|panic| panic::resume_unwind(panic));
     });
     Log::read(file.path())
@@ -208,21 +245,49 @@ fn log_of_host_service(
         .collect()
 }
 
-fn with_host_service(executor: StandInExecutor, test: impl FnOnce(&Server, Address)) {
+fn log_of_host_service(executor: StandInExecutor, test: impl FnOnce(Address)) -> Vec<Event> {
+    log_of_serving(
+        executor,
+        slice::from_ref(&loopback_tcp()),
+        |addresses, _| {
+            test(addresses[0].clone());
+        },
+    )
+}
+
+fn with_host_service(executor: StandInExecutor, test: impl FnOnce(Address)) {
     drop(log_of_host_service(executor, test));
+}
+
+fn on_threads(count: usize, run: impl Fn(usize) + Sync) {
+    thread::scope(|scope| {
+        let threads: Vec<_> = (0..count)
+            .map(|index| {
+                let run = &run;
+                scope.spawn(move || run(index))
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    });
+}
+
+fn open_sessions(remote: &Remote) -> u32 {
+    remote.status().unwrap().sessions
 }
 
 #[test]
 fn the_remote_executor_runs_calls_on_the_host_service() {
     let mut id = SessionId(0);
-    let events = log_of_host_service(StandInExecutor::default(), |server, address| {
+    let events = log_of_host_service(StandInExecutor::default(), |address| {
         let remote = Remote::connect(address).unwrap();
         assert_eq!(remote.identity().unwrap(), identity());
         let status = remote.status().unwrap();
         assert_eq!((status.version, status.health), (7, Health::Ok));
 
         let mut session = remote.open(discard_events()).unwrap();
-        server.await_sessions(1);
+        assert_eq!(open_sessions(&remote), 1);
         let (args, segments) = ([1, 2], [3, 4, 5]);
         let echoed = Executed {
             called: Called {
@@ -238,7 +303,7 @@ fn the_remote_executor_runs_calls_on_the_host_service() {
         ));
         id = session.id();
         drop(session);
-        server.await_sessions(0);
+        assert_eq!(open_sessions(&remote), 0);
     });
     assert!(
         matches!(
@@ -256,11 +321,11 @@ fn the_remote_executor_runs_calls_on_the_host_service() {
 fn the_remote_executor_asks_the_host_service_for_the_identity_once_when_it_connects() {
     let executor = StandInExecutor::default();
     let identified = executor.identified.clone();
-    with_host_service(executor, |_, address| {
+    with_host_service(executor, |address| {
         let remote = Remote::connect(address).unwrap();
         assert_eq!(remote.identity().unwrap(), identity());
         assert_eq!(remote.identity().unwrap(), identity());
-        assert_eq!(identified.load(Ordering::SeqCst), 1);
+        assert_eq!(*lock(&identified), 1);
     });
 }
 
@@ -268,20 +333,20 @@ fn the_remote_executor_asks_the_host_service_for_the_identity_once_when_it_conne
 fn a_remote_session_is_closed_on_the_host_service_once_it_dropped() {
     let executor = StandInExecutor::default();
     let dropped = executor.dropped.clone();
-    with_host_service(executor, |server, address| {
+    with_host_service(executor, |address| {
         let remote = Remote::connect(address).unwrap();
         let session = remote.open(discard_events()).unwrap();
-        server.await_sessions(1);
+        assert_eq!(open_sessions(&remote), 1);
         assert!(!dropped.load(Ordering::SeqCst));
         drop(session);
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(server.open_sessions(), 0);
+        assert_eq!(open_sessions(&remote), 0);
     });
 }
 
 #[test]
 fn object_requests_and_their_events_cross_the_session_stream() {
-    with_host_service(StandInExecutor::default(), |_, address| {
+    with_host_service(StandInExecutor::default(), |address| {
         let remote = Remote::connect(address).unwrap();
         let (sender, events) = mpsc::channel();
         let sent: Events = Arc::new(move |event| sender.send(event).unwrap());
@@ -321,7 +386,7 @@ fn object_requests_and_their_events_cross_the_session_stream() {
 
 #[test]
 fn a_handler_of_events_may_run_requests_of_its_session() {
-    with_host_service(StandInExecutor::default(), |_, address| {
+    with_host_service(StandInExecutor::default(), |address| {
         let remote = Remote::connect(address).unwrap();
         let shared: Arc<Mutex<Option<Box<dyn Session>>>> = Arc::default();
         let (sender, reads) = mpsc::channel();
@@ -355,8 +420,33 @@ fn a_handler_of_events_may_run_requests_of_its_session() {
 }
 
 #[test]
+fn a_handler_of_events_may_drop_its_session() {
+    let executor = StandInExecutor::default();
+    let dropped = executor.dropped.clone();
+    with_host_service(executor, |address| {
+        let remote = Remote::connect(address).unwrap();
+        let (hand_over, handed) = mpsc::channel::<Box<dyn Session>>();
+        let handed = Mutex::new(handed);
+        let (closing, closed) = mpsc::channel();
+        let handler: Events = Arc::new(move |_| {
+            drop(lock(&handed).recv().unwrap());
+            closing.send(()).unwrap();
+        });
+        let mut session = remote.open(handler).unwrap();
+        assert_eq!(
+            session.run(SessionRequest::Watch(watch(1))).unwrap(),
+            SessionReply::Done
+        );
+        hand_over.send(session).unwrap();
+        assert_eq!(closed.recv(), Ok(()));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(open_sessions(&remote), 0);
+    });
+}
+
+#[test]
 fn a_session_that_breaks_is_lost_alone() {
-    let events = log_of_host_service(StandInExecutor::default(), |_, address| {
+    let events = log_of_host_service(StandInExecutor::default(), |address| {
         let remote = Remote::connect(address).unwrap();
         let mut broken = remote.open(discard_events()).unwrap();
         let mut other = remote.open(discard_events()).unwrap();
@@ -383,7 +473,7 @@ fn a_session_that_breaks_is_lost_alone() {
 
 #[test]
 fn a_client_alone_imports_and_releases_the_exports_of_its_sessions() {
-    with_host_service(StandInExecutor::default(), |_, address| {
+    with_host_service(StandInExecutor::default(), |address| {
         let exporter = Remote::connect(address.clone()).unwrap();
         let other = Remote::connect(address).unwrap();
         let export = exporter
@@ -409,14 +499,13 @@ fn a_client_alone_imports_and_releases_the_exports_of_its_sessions() {
 }
 
 #[test]
-fn the_exports_of_a_client_are_released_once_its_control_stream_ends() {
+fn the_exports_of_a_client_are_released_before_its_control_stream_closes() {
     let executor = StandInExecutor::default();
     let released = executor.releases();
-    let mut exports = Vec::new();
-    with_host_service(executor, |_, address| {
+    with_host_service(executor, |address| {
         let client = Remote::connect(address).unwrap();
         let mut session = client.open(discard_events()).unwrap();
-        exports = vec![
+        let exports = [
             session.export(OBJECT).unwrap(),
             session.export(OBJECT).unwrap(),
         ];
@@ -424,23 +513,31 @@ fn the_exports_of_a_client_are_released_once_its_control_stream_ends() {
         assert_eq!(released.try_recv(), Ok(exports[0]));
         drop(session);
         drop(client);
+        assert_eq!(released.try_recv(), Ok(exports[1]));
     });
     let after_serving_ended: Vec<ExportId> = released.iter().collect();
-    assert_eq!(after_serving_ended, exports[1..]);
+    assert_eq!(after_serving_ended, []);
 }
 
 #[test]
 fn a_session_stream_needs_the_token_of_an_open_control_stream() {
-    with_host_service(StandInExecutor::default(), |server, address| {
-        let mut link = address.connect().unwrap();
+    with_host_service(StandInExecutor::default(), |address| {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let open = SessionOpen {
             client: ClientToken(0),
         };
-        let (id, mut frame) = link.request(|id, frame| open.encode(id, frame)).unwrap();
+        let id = RequestId(1);
+        let mut frame = runtime.block_on(async {
+            let mut connection = address.connect().await.unwrap();
+            let mut request = Vec::new();
+            open.encode(id, &mut request).unwrap();
+            connection.writing.write_all(&request).await.unwrap();
+            read_frame(&mut connection.reading).await.unwrap().unwrap()
+        });
         assert_eq!(
             Reply::decode_for(&mut frame, id),
             Ok(Reply::Failed(Errno::EACCES))
         );
-        assert_eq!(server.open_sessions(), 0);
+        assert_eq!(open_sessions(&Remote::connect(address).unwrap()), 0);
     });
 }
