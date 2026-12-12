@@ -114,22 +114,26 @@ impl Error for DriverIoctlsError {}
 impl DrmIoctls {
     pub(crate) fn fill_commands(
         &mut self,
-        table: impl Fn(&str) -> Option<&'static [Ioctl]>,
+        table: impl Fn(&str) -> Option<&'static [Option<Ioctl>]>,
     ) -> Result<(), DriverIoctlsError> {
         let unknown = || DriverIoctlsError::UnknownDriver(self.driver.clone());
         let ioctls = table(&self.driver).ok_or_else(unknown)?;
-        if ioctls.is_empty() {
+        let commands: Vec<_> = ioctls
+            .iter()
+            .flatten()
+            .map(|ioctl| {
+                let name = ioctl.name.to_str();
+                let name = name.map_err(|_| DriverIoctlsError::NameNotUtf8(ioctl.name))?;
+                Ok(IoctlCommand {
+                    name: name.to_owned(),
+                    cmd: ioctl.cmd,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if commands.is_empty() {
             return Err(DriverIoctlsError::EmptyTable(self.driver.clone()));
         }
-        let commands = ioctls.iter().map(|ioctl| {
-            let name = ioctl.name.to_str();
-            let name = name.map_err(|_| DriverIoctlsError::NameNotUtf8(ioctl.name))?;
-            Ok(IoctlCommand {
-                name: name.to_owned(),
-                cmd: ioctl.cmd,
-            })
-        });
-        self.commands = Some(commands.collect::<Result<_, _>>()?);
+        self.commands = Some(commands);
         Ok(())
     }
 }
@@ -250,12 +254,13 @@ mod tests {
         }
     }
 
-    const MADE_UP: [Ioctl; 2] = [
-        Ioctl::new(0xc020_6443, c"MADE_UP_SECOND"),
-        Ioctl::new(0xc028_6440, c"MADE_UP_FIRST"),
+    const MADE_UP: [Option<Ioctl>; 3] = [
+        Some(Ioctl::new(0xc020_6443, c"MADE_UP_SECOND")),
+        None,
+        Some(Ioctl::new(0xc028_6440, c"MADE_UP_FIRST")),
     ];
 
-    fn table(driver: &str) -> Option<&'static [Ioctl]> {
+    fn table(driver: &str) -> Option<&'static [Option<Ioctl>]> {
         (driver == "made_up").then_some(&MADE_UP[..])
     }
 

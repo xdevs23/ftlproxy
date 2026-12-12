@@ -30,9 +30,9 @@ fn every_vendor_is_chosen_by_its_drm_name() {
 }
 
 #[test]
-fn the_table_of_a_vendor_is_dense() {
+fn the_table_of_a_vendor_is_indexed_from_the_command_base() {
     for vendor in Vendor::listed() {
-        ftlproxy_uapi::assert_dense_table(vendor.commands());
+        ftlproxy_uapi::assert_indexed_table(vendor.commands());
     }
 }
 

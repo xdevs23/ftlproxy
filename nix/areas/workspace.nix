@@ -75,21 +75,27 @@ let
   clippyAndTestChecks =
     lib.mapAttrs
       (
-        name: project:
-        cargoCheck {
-          inherit name project;
-          extraPaths = clippyConfig;
-          script = ''
-            cargo clippy --all-targets -- -D warnings
-            cargo test
-          '';
-        }
+        name: args:
+        cargoCheck (
+          {
+            inherit name;
+            extraPaths = clippyConfig;
+            script = ''
+              cargo clippy --all-targets -- -D warnings
+              cargo test
+            '';
+          }
+          // args
+        )
       )
       {
-        inherit
-          uapi-gen
-          render-support
-          ;
+        uapi-gen = {
+          project = uapi-gen;
+          nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
+        };
+        render-support = {
+          project = render-support;
+        };
       };
   projectChecks = clippyChecks // clippyAndTestChecks;
   realNodeTests = [

@@ -104,7 +104,7 @@ impl Plan {
     /// Fails with [`DriverIoctlsError`].
     pub fn fill_driver_ioctls(
         &mut self,
-        table: impl Fn(&str) -> Option<&'static [ftlproxy_uapi::Ioctl]>,
+        table: impl Fn(&str) -> Option<&'static [Option<ftlproxy_uapi::Ioctl>]>,
     ) -> Result<(), DriverIoctlsError> {
         for step in &mut self.steps {
             if let Action::DrmIoctls(drm) = &mut step.action {

@@ -19,12 +19,11 @@ use crate::walk::{Operation, Registry};
 /// The ioctls that the guest forwards, the ioctls that the guest handles itself, and the rewrites
 /// of the data that they return.
 pub trait Driver: Registry {
-    /// Every ioctl of the driver, as the table that the guest registers with the DRM core. The table
-    /// is dense: its first entry is the ioctl `DRM_COMMAND_BASE`, and the ioctl `nr` is at index
-    /// `nr - DRM_COMMAND_BASE`, because the DRM core indexes the table of a driver by number. It has
-    /// at most `DRM_COMMAND_END - DRM_COMMAND_BASE` entries, the size of the range of driver
-    /// ioctls.
-    fn commands(&self) -> &'static [ftlproxy_uapi::Ioctl];
+    /// Every ioctl of the driver, as the table that the guest registers with the DRM core. The
+    /// ioctl `nr` sits at index `nr - DRM_COMMAND_BASE`, because the DRM core indexes the table of
+    /// a driver by number, and an unused number between registered ioctls is `None`. It has at most
+    /// `DRM_COMMAND_END - DRM_COMMAND_BASE` entries, the size of the range of driver ioctls.
+    fn commands(&self) -> &'static [Option<ftlproxy_uapi::Ioctl>];
 
     /// Whether the guest forwards the registered ioctl `nr`. A call of any other ioctl fails with
     /// `EINVAL`, as a call of an unregistered one does.

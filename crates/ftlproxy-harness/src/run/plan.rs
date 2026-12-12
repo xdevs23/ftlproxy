@@ -124,7 +124,7 @@ mod tests {
             .map(|command| (command.name.as_str(), command.cmd))
             .collect();
         let table = Vendor::from_drm_name(b"xe").unwrap().commands();
-        let listed: Vec<_> = (table.iter())
+        let listed: Vec<_> = (table.iter().flatten())
             .map(|ioctl| (ioctl.name.to_str().unwrap(), ioctl.cmd))
             .collect();
         assert_eq!(filled, listed);

@@ -45,15 +45,13 @@ impl StandIn {
     }
 }
 
-const COMMANDS: [ftlproxy_uapi::Ioctl; 5] = [
+const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; 5] = ftlproxy_uapi::index_ioctls(&[
     ftlproxy_uapi::Ioctl::new(IOCTL_GEM_CREATE, c"GEM_CREATE"),
     ftlproxy_uapi::Ioctl::new(IOCTL_QUEUE_CREATE, c"QUEUE_CREATE"),
     ftlproxy_uapi::Ioctl::new(IOCTL_QUEUE_DESTROY, c"QUEUE_DESTROY"),
     ftlproxy_uapi::Ioctl::new(IOCTL_VA, c"VA"),
     ftlproxy_uapi::Ioctl::new(IOCTL_SUBMIT, c"SUBMIT"),
-];
-
-const _: () = ftlproxy_uapi::assert_dense_table(&COMMANDS);
+]);
 
 impl Registry for StandIn {
     fn ioctl<V: Visitor>(&self, nr: u32) -> Option<Ioctl<V>> {
@@ -85,12 +83,13 @@ impl Policy for StandIn {
 }
 
 impl Driver for StandIn {
-    fn commands(&self) -> &'static [ftlproxy_uapi::Ioctl] {
+    fn commands(&self) -> &'static [Option<ftlproxy_uapi::Ioctl>] {
         &COMMANDS
     }
 
     fn forwards(&self, nr: u32) -> bool {
-        nr == ioc_nr(DRM_IOCTL_GEM_CLOSE) || COMMANDS.iter().any(|command| command.nr == nr)
+        nr == ioc_nr(DRM_IOCTL_GEM_CLOSE)
+            || COMMANDS.iter().flatten().any(|command| command.nr == nr)
     }
 
     fn local(&self, _: u32, _: &mut [u8], _: &mut dyn GuestServices) -> Option<Result<(), Errno>> {

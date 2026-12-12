@@ -41,7 +41,9 @@ let
     [ "tools/uapi-gen" ] ++ crates.sources [ "ftlproxy-causes" ]
   );
 
-  generator = cargo.buildRustPackage project { };
+  generator = cargo.buildRustPackage project {
+    nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
+  };
 
   generatorCargoConfig = (pkgs.formats.toml { }).generate "config.toml" {
     source.crates-io.replace-with = "vendored";

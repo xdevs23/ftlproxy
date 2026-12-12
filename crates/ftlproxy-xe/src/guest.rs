@@ -172,7 +172,7 @@ impl TryFrom<DriverState> for Compression {
 }
 
 impl Driver for Xe {
-    fn commands(&self) -> &'static [ftlproxy_uapi::Ioctl] {
+    fn commands(&self) -> &'static [Option<ftlproxy_uapi::Ioctl>] {
         &XE_IOCTLS
     }
 

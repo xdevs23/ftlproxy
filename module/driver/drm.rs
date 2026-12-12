@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use ftlproxy_uapi::drm::{DRM_COMMAND_BASE, DRM_COMMAND_END};
-use ftlproxy_uapi::{ioc_size, is_dense, Ioctl};
+use ftlproxy_uapi::{ioc_size, is_indexed, Ioctl};
 use kernel::error::{from_err_ptr, to_result};
 use kernel::prelude::*;
 use kernel::str::CString;
@@ -96,7 +96,7 @@ impl Registration {
         parent: *mut sys::device,
         version: &Version,
         files: F,
-        commands: &'static [Ioctl],
+        commands: &'static [Option<Ioctl>],
     ) -> Result<Self> {
         // SAFETY: the parent is valid.
         let drm = unsafe { alloc(parent, version, files, commands) }?;
@@ -131,7 +131,7 @@ unsafe fn alloc<F: Files>(
     parent: *mut sys::device,
     version: &Version,
     files: F,
-    commands: &'static [Ioctl],
+    commands: &'static [Option<Ioctl>],
 ) -> Result<NonNull<sys::drm_device>> {
     let driver = KBox::into_raw(Driver::new(version, files, commands)?);
     // SAFETY: the parent is valid and the driver complete. The device is the whole allocation.
@@ -197,7 +197,7 @@ struct Head {
 struct Driver<F: Files> {
     head: Head,
     ioctls: KVec<sys::drm_ioctl_desc>,
-    commands: &'static [Ioctl],
+    commands: &'static [Option<Ioctl>],
     mode_config: sys::drm_mode_config_funcs,
     files: F,
     _name: CString,
@@ -217,7 +217,7 @@ impl<F: Files> Driver<F> {
         65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
     );
 
-    fn new(version: &Version, files: F, commands: &'static [Ioctl]) -> Result<KBox<Self>> {
+    fn new(version: &Version, files: F, commands: &'static [Option<Ioctl>]) -> Result<KBox<Self>> {
         let name = CString::try_from(&*version.name)?;
         let desc = CString::try_from(&*version.desc)?;
         let ioctls = Self::ioctl_table(commands)?;
@@ -257,21 +257,22 @@ impl<F: Files> Driver<F> {
         )?)
     }
 
-    fn ioctl_table(commands: &[Ioctl]) -> Result<KVec<sys::drm_ioctl_desc>> {
-        if commands.len() > MAX_COMMANDS || !is_dense(commands) {
+    fn ioctl_table(commands: &[Option<Ioctl>]) -> Result<KVec<sys::drm_ioctl_desc>> {
+        if commands.len() > MAX_COMMANDS || !is_indexed(commands) {
             return Err(EINVAL);
         }
         let mut ioctls = KVec::with_capacity(commands.len(), GFP_KERNEL)?;
         for (command, call) in commands.iter().zip(Self::CALLS) {
-            ioctls.push(
-                sys::drm_ioctl_desc {
+            let desc = match command {
+                Some(command) => sys::drm_ioctl_desc {
                     cmd: command.cmd,
                     flags: sys::drm_ioctl_flags_DRM_RENDER_ALLOW,
                     func: call,
                     name: command.name.as_ptr().cast(),
                 },
-                GFP_KERNEL,
-            )?;
+                None => sys::drm_ioctl_desc::default(),
+            };
+            ioctls.push(desc, GFP_KERNEL)?;
         }
         Ok(ioctls)
     }
@@ -342,7 +343,9 @@ unsafe extern "C" fn call<F: Files, const INDEX: usize>(
 ) -> c_int {
     // SAFETY: the file is open, so `open` stored its state, and its device has the driver.
     let (driver, state) = unsafe { Driver::<F>::file(drm, file) };
-    let ioctl = driver.commands[INDEX];
+    let Some(ioctl) = driver.commands[INDEX] else {
+        return EINVAL.to_errno();
+    };
     // SAFETY: the DRM core copied in at least as many bytes as the command of the table entry
     // encodes, and owns them until the call returns.
     let args = unsafe { core::slice::from_raw_parts_mut(data.cast::<u8>(), ioc_size(ioctl.cmd)) };

@@ -126,7 +126,7 @@ impl<const ID: u8> Registry for Fake<ID> {
 }
 
 impl<const ID: u8> Driver for Fake<ID> {
-    fn commands(&self) -> &'static [ftlproxy_uapi::Ioctl] {
+    fn commands(&self) -> &'static [Option<ftlproxy_uapi::Ioctl>] {
         &[]
     }
 

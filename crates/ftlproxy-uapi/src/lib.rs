@@ -42,7 +42,7 @@ pub mod linux {
 }
 
 /// One ioctl of a DRM driver.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ioctl {
     /// The number of the ioctl. A driver ioctl sits at index `nr - DRM_COMMAND_BASE` of the
     /// driver's table.
@@ -65,14 +65,58 @@ impl Ioctl {
     }
 }
 
-/// Whether `table` is dense: its first entry is the ioctl `DRM_COMMAND_BASE`, and every next
-/// entry is the next ioctl. The DRM core indexes the table of a driver by number, so a gap or a
-/// swapped pair would register an ioctl under the number of another.
+const MAX_COMMANDS: usize = (drm::DRM_COMMAND_END - drm::DRM_COMMAND_BASE) as usize;
+
+/// Builds an indexed ioctl table from `entries`, placing each entry at index
+/// `entry.nr - DRM_COMMAND_BASE` and leaving unused command numbers as `None`.
+///
+/// # Panics
+///
+/// Panics if `N` exceeds `DRM_COMMAND_END - DRM_COMMAND_BASE`, if any entry has a number below
+/// `DRM_COMMAND_BASE`, at or above `DRM_COMMAND_END`, or beyond `DRM_COMMAND_BASE + N`, if two
+/// entries share a number, or if the table has trailing empty slots.
 #[must_use]
-pub const fn is_dense(table: &[Ioctl]) -> bool {
+pub const fn index_ioctls<const N: usize>(entries: &[Ioctl]) -> [Option<Ioctl>; N] {
+    assert!(
+        N <= MAX_COMMANDS,
+        "an ioctl table larger than the driver ioctl range"
+    );
+    let mut table = [None; N];
+    let mut index = 0;
+    while index < entries.len() {
+        let ioctl = entries[index];
+        assert!(
+            ioctl.nr >= drm::DRM_COMMAND_BASE,
+            "an ioctl number below DRM_COMMAND_BASE"
+        );
+        assert!(
+            ioctl.nr < drm::DRM_COMMAND_END,
+            "an ioctl number at or above DRM_COMMAND_END"
+        );
+        let slot = (ioctl.nr - drm::DRM_COMMAND_BASE) as usize;
+        assert!(slot < N, "an ioctl number beyond the end of the table");
+        assert!(table[slot].is_none(), "two ioctls with the same number");
+        table[slot] = Some(ioctl);
+        index += 1;
+    }
+    assert!(
+        N == 0 || table[N - 1].is_some(),
+        "an ioctl table with trailing empty slots"
+    );
+    table
+}
+
+/// Whether `table` is indexed from `DRM_COMMAND_BASE`: its length is at most
+/// `DRM_COMMAND_END - DRM_COMMAND_BASE`, and every `Some(ioctl)` at `index` has number
+/// `DRM_COMMAND_BASE + index`. Unused numbers between ioctls are `None`.
+#[must_use]
+pub const fn is_indexed(table: &[Option<Ioctl>]) -> bool {
+    if table.len() > MAX_COMMANDS {
+        return false;
+    }
     let (mut index, mut nr) = (0, drm::DRM_COMMAND_BASE);
     while index < table.len() {
-        if table[index].nr != nr {
+        if matches!(table[index], Some(ioctl) if ioctl.nr != nr) {
             return false;
         }
         (index, nr) = (index + 1, nr + 1);
@@ -82,11 +126,11 @@ pub const fn is_dense(table: &[Ioctl]) -> bool {
 
 /// # Panics
 ///
-/// Called at run time, panics if `table` is not dense.
-pub const fn assert_dense_table(table: &[Ioctl]) {
+/// Called at run time, panics if `table` is not indexed from `DRM_COMMAND_BASE`.
+pub const fn assert_indexed_table(table: &[Option<Ioctl>]) {
     assert!(
-        is_dense(table),
-        "an ioctl table that is not dense from DRM_COMMAND_BASE"
+        is_indexed(table),
+        "an ioctl table that is not indexed from DRM_COMMAND_BASE"
     );
 }
 
@@ -133,8 +177,9 @@ pub const fn ioc_size(cmd: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        Ioctl, assert_dense_table, drm::DRM_COMMAND_BASE, is_dense, narrow, narrow_u32,
-        narrow_usize,
+        Ioctl, MAX_COMMANDS, assert_indexed_table,
+        drm::{DRM_COMMAND_BASE, DRM_COMMAND_END},
+        index_ioctls, is_indexed, narrow, narrow_u32, narrow_usize,
     };
 
     const fn ioctl_at(nr: u32) -> Ioctl {
@@ -145,48 +190,98 @@ mod tests {
         }
     }
 
-    const DENSE: [Ioctl; 3] = [
+    const SPARSE: [Option<Ioctl>; 4] = index_ioctls(&[
+        ioctl_at(DRM_COMMAND_BASE + 3),
         ioctl_at(DRM_COMMAND_BASE),
         ioctl_at(DRM_COMMAND_BASE + 1),
-        ioctl_at(DRM_COMMAND_BASE + 2),
-    ];
+    ]);
 
-    const _: () = assert_dense_table(&DENSE);
+    const _: () = assert_indexed_table(&SPARSE);
 
     #[test]
-    fn an_empty_table_is_dense() {
-        assert_dense_table(&[]);
+    fn entries_with_holes_and_out_of_order_land_at_their_command_indices() {
+        assert_eq!(
+            SPARSE,
+            [
+                Some(ioctl_at(DRM_COMMAND_BASE)),
+                Some(ioctl_at(DRM_COMMAND_BASE + 1)),
+                None,
+                Some(ioctl_at(DRM_COMMAND_BASE + 3)),
+            ]
+        );
+        let empty: [Option<Ioctl>; 0] = index_ioctls(&[]);
+        assert_eq!(empty, []);
+        assert_indexed_table(&empty);
     }
 
     #[test]
-    #[should_panic(expected = "not dense")]
-    fn a_table_that_starts_after_the_command_base_is_not_dense() {
-        assert_dense_table(&[ioctl_at(DRM_COMMAND_BASE + 1)]);
+    #[should_panic(expected = "below DRM_COMMAND_BASE")]
+    fn an_ioctl_below_command_base_is_refused() {
+        let table: [Option<Ioctl>; 1] = index_ioctls(&[ioctl_at(DRM_COMMAND_BASE - 1)]);
+        panic!("expected panic, got {table:?}");
     }
 
     #[test]
-    #[should_panic(expected = "not dense")]
-    fn a_table_with_a_gap_is_not_dense() {
-        assert_dense_table(&[ioctl_at(DRM_COMMAND_BASE), ioctl_at(DRM_COMMAND_BASE + 2)]);
+    #[should_panic(expected = "at or above DRM_COMMAND_END")]
+    fn an_ioctl_at_command_end_is_refused() {
+        let table: [Option<Ioctl>; 1] = index_ioctls(&[ioctl_at(DRM_COMMAND_END)]);
+        panic!("expected panic, got {table:?}");
     }
 
     #[test]
-    #[should_panic(expected = "not dense")]
-    fn a_table_with_a_swapped_pair_is_not_dense() {
-        assert_dense_table(&[ioctl_at(DRM_COMMAND_BASE + 1), ioctl_at(DRM_COMMAND_BASE)]);
+    #[should_panic(expected = "beyond the end of the table")]
+    fn an_ioctl_beyond_the_table_length_is_refused() {
+        let table: [Option<Ioctl>; 2] = index_ioctls(&[ioctl_at(DRM_COMMAND_BASE + 2)]);
+        panic!("expected panic, got {table:?}");
     }
 
     #[test]
-    fn the_density_of_a_table_is_answered_without_a_panic() {
-        assert!(is_dense(&DENSE));
-        assert!(!is_dense(&[
-            ioctl_at(DRM_COMMAND_BASE),
-            ioctl_at(DRM_COMMAND_BASE + 2)
+    #[should_panic(expected = "same number")]
+    fn two_ioctls_with_the_same_number_are_refused() {
+        let table: [Option<Ioctl>; 1] =
+            index_ioctls(&[ioctl_at(DRM_COMMAND_BASE), ioctl_at(DRM_COMMAND_BASE)]);
+        panic!("expected panic, got {table:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "trailing empty slots")]
+    fn trailing_empty_slots_are_refused() {
+        let table: [Option<Ioctl>; 3] = index_ioctls(&[ioctl_at(DRM_COMMAND_BASE)]);
+        panic!("expected panic, got {table:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "larger than the driver ioctl range")]
+    fn a_table_larger_than_the_driver_range_is_refused() {
+        let table: [Option<Ioctl>; MAX_COMMANDS + 1] = index_ioctls(&[]);
+        panic!("expected panic, got {table:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "not indexed")]
+    fn a_table_with_a_misplaced_entry_is_not_indexed() {
+        assert_indexed_table(&[Some(ioctl_at(DRM_COMMAND_BASE + 1))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "not indexed")]
+    fn a_table_with_a_swapped_pair_is_not_indexed() {
+        assert_indexed_table(&[
+            Some(ioctl_at(DRM_COMMAND_BASE + 1)),
+            Some(ioctl_at(DRM_COMMAND_BASE)),
+        ]);
+    }
+
+    #[test]
+    fn indexing_of_a_table_is_answered_without_a_panic() {
+        assert!(is_indexed(&[]));
+        assert!(is_indexed(&SPARSE));
+        assert!(is_indexed(&[None, Some(ioctl_at(DRM_COMMAND_BASE + 1))]));
+        assert!(!is_indexed(&[
+            Some(ioctl_at(DRM_COMMAND_BASE)),
+            Some(ioctl_at(DRM_COMMAND_BASE + 2)),
         ]));
-        assert!(!is_dense(&[
-            ioctl_at(DRM_COMMAND_BASE + 1),
-            ioctl_at(DRM_COMMAND_BASE)
-        ]));
+        assert!(!is_indexed(&[None; MAX_COMMANDS + 1]));
     }
 
     #[test]

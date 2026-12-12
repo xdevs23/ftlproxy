@@ -21,10 +21,10 @@ impl kernel::Module for UapiCheck {
         let query = arg::DrmIoctlXeDeviceQuery::new_zeroed();
         pr_info!(
             "{} xe ioctls, device query argument of {} bytes\n",
-            XE_IOCTLS.len(),
+            XE_IOCTLS.iter().flatten().count(),
             query.as_bytes().len()
         );
-        for ioctl in &XE_IOCTLS {
+        for ioctl in XE_IOCTLS.iter().flatten() {
             pr_info!("{:#04x} {:#010x} {:?}\n", ioctl.nr, ioctl.cmd, ioctl.name);
         }
         Ok(UapiCheck)

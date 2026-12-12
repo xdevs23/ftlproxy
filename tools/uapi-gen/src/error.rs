@@ -44,6 +44,11 @@ pub(crate) enum GenerateError {
         header: String,
         prefix: String,
     },
+    MissingConstant(&'static str),
+    CommandNumber {
+        command: String,
+        value: i64,
+    },
     CommandName {
         command: String,
         source: NulError,
@@ -91,6 +96,15 @@ impl fmt::Display for GenerateError {
             Self::NoCommands { header, prefix } => {
                 write!(f, "{header} defines no {prefix}* command")
             }
+            Self::MissingConstant(name) => {
+                write!(f, "drm/drm.h does not define the u32 constant {name}")
+            }
+            Self::CommandNumber { command, value } => {
+                write!(
+                    f,
+                    "the command {command:?} has value {value:#x}, outside the driver ioctl range"
+                )
+            }
             Self::CommandName { command, .. } => {
                 write!(f, "the command {command:?} has a NUL byte in its name")
             }
@@ -115,7 +129,10 @@ impl Error for GenerateError {
             Self::Syntax { source, .. } => Some(source),
             Self::CommandName { source, .. } => Some(source),
             Self::LevelZero(source) => Some(source),
-            Self::NotUtf8Path(_) | Self::NoCommands { .. } => None,
+            Self::NotUtf8Path(_)
+            | Self::NoCommands { .. }
+            | Self::MissingConstant(_)
+            | Self::CommandNumber { .. } => None,
         }
     }
 }

@@ -67,10 +67,12 @@ fn generate_uapi(include: &str, out: &Path, vendors: &[Vendor]) -> Result<(), Ge
     let drm = layouts(include, "drm/drm.h", &scratch)?
         .allowlist_var("_IOC_.*")
         .allowlist_type("drm_mode_(create|map)_dumb");
-    write_bindings(drm, "drm/drm.h", out, DRM_FILE, |_| Ok(()))?;
+    let encoding = write_bindings(drm, "drm/drm.h", out, DRM_FILE, |generated| {
+        IoctlEncoding::from_drm(generated)
+    })?;
 
     for vendor in vendors {
-        generate_vendor(include, &scratch, out, vendor)?;
+        generate_vendor(include, &scratch, out, vendor, encoding)?;
     }
 
     let linux_header = LINUX_HEADERS
@@ -105,11 +107,13 @@ fn generate_vendor(
     scratch: &Path,
     out: &Path,
     vendor: &Vendor,
+    encoding: IoctlEncoding,
 ) -> Result<(), GenerateError> {
     let commands = Rc::new(RefCell::new(Vec::new()));
     let builder = layouts(include, vendor.header(), scratch)?
         .flexarray_dst(true)
         .disable_untagged_union()
+        .explicit_padding(true)
         .parse_callbacks(Box::new(CollectIoctls {
             prefix: vendor.ioctl_prefix().to_owned(),
             commands: Rc::clone(&commands),
@@ -129,9 +133,11 @@ fn generate_vendor(
             prefix: vendor.ioctl_prefix().to_owned(),
         });
     }
+    let table_len = encoding.table_len(&commands)?;
+    let names: Vec<String> = commands.into_iter().map(|command| command.name).collect();
     write(
         &out.join(vendor.ioctls_file()),
-        &ioctl_table(include, vendor, &commands)?,
+        &ioctl_table(include, vendor, &names, table_len)?,
     )?;
     Ok(())
 }
@@ -157,16 +163,88 @@ fn layouts(include: &str, header: &str, scratch: &Path) -> Result<bindgen::Build
         .formatter(bindgen::Formatter::Prettyplease))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IoctlEncoding {
+    command_base: u32,
+    command_end: u32,
+    nr_shift: u32,
+    nr_mask: u32,
+}
+
+impl IoctlEncoding {
+    fn from_drm(file: &File) -> Result<Self, GenerateError> {
+        Ok(Self {
+            command_base: u32_const(file, "DRM_COMMAND_BASE")?,
+            command_end: u32_const(file, "DRM_COMMAND_END")?,
+            nr_shift: u32_const(file, "_IOC_NRSHIFT")?,
+            nr_mask: u32_const(file, "_IOC_NRMASK")?,
+        })
+    }
+
+    fn index(self, command: &Command) -> Result<usize, GenerateError> {
+        let invalid = || GenerateError::CommandNumber {
+            command: command.name.clone(),
+            value: command.cmd,
+        };
+        let cmd = u32::try_from(command.cmd).map_err(|_| invalid())?;
+        let nr = (cmd >> self.nr_shift) & self.nr_mask;
+        if nr >= self.command_end {
+            return Err(invalid());
+        }
+        let offset = nr.checked_sub(self.command_base).ok_or_else(invalid)?;
+        usize::try_from(offset).map_err(|_| invalid())
+    }
+
+    fn table_len(self, commands: &[Command]) -> Result<usize, GenerateError> {
+        let mut len = 0usize;
+        for command in commands {
+            len = len.max(self.index(command)? + 1);
+        }
+        Ok(len)
+    }
+}
+
+fn u32_const(file: &File, name: &'static str) -> Result<u32, GenerateError> {
+    file.items
+        .iter()
+        .find_map(|item| {
+            let Item::Const(item) = item else {
+                return None;
+            };
+            if item.ident != name {
+                return None;
+            }
+            let Expr::Lit(ExprLit {
+                lit: Lit::Int(value),
+                ..
+            }) = &*item.expr
+            else {
+                return None;
+            };
+            value.base10_parse().ok()
+        })
+        .ok_or(GenerateError::MissingConstant(name))
+}
+
+#[derive(Debug)]
+struct Command {
+    name: String,
+    cmd: i64,
+}
+
 #[derive(Debug)]
 struct CollectIoctls {
     prefix: String,
-    commands: Rc<RefCell<Vec<String>>>,
+    commands: Rc<RefCell<Vec<Command>>>,
 }
 
 impl ParseCallbacks for CollectIoctls {
-    fn int_macro(&self, name: &str, _value: i64) -> Option<IntKind> {
+    fn int_macro(&self, name: &str, value: i64) -> Option<IntKind> {
         if name.starts_with(&self.prefix) {
-            self.commands.borrow_mut().push(name.to_owned());
+            self.commands.borrow_mut().push(Command {
+                name: name.to_owned(),
+                cmd: value,
+            });
         }
         None
     }
@@ -274,6 +352,7 @@ fn ioctl_table(
     include: &str,
     vendor: &Vendor,
     commands: &[String],
+    table_len: usize,
 ) -> Result<String, GenerateError> {
     let typedefs = commands
         .iter()
@@ -310,17 +389,17 @@ fn ioctl_table(
             alias.ty = parse_quote!(super::#target);
         }
     }
-    render_ioctl_table(vendor, &aliases, commands)
+    render_ioctl_table(vendor, &aliases, commands, table_len)
 }
 
 fn render_ioctl_table(
     vendor: &Vendor,
     aliases: &[Item],
     commands: &[String],
+    table_len: usize,
 ) -> Result<String, GenerateError> {
-    let count = commands.len();
-    let mut entries = Vec::with_capacity(count);
-    let mut asserts = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(commands.len());
+    let mut asserts = Vec::with_capacity(commands.len());
     for command in commands {
         let cmd = format_ident!("{command}");
         let alias = format_ident!("{}", alias_name(command));
@@ -340,7 +419,9 @@ fn render_ioctl_table(
     }
     let module = vendor.module();
     let arg_doc = format!(" The argument type of every {module} ioctl, named after its command.");
-    let table_doc = format!(" Every {module} ioctl, in the order of the header.");
+    let table_doc = format!(
+        " Every {module} ioctl, indexed by `nr - DRM_COMMAND_BASE`, with `None` for unused numbers."
+    );
     let table_name = format_ident!("{}", vendor.ioctl_table_name());
     let table = quote! {
         #[doc = #arg_doc]
@@ -349,9 +430,8 @@ fn render_ioctl_table(
         }
 
         #[doc = #table_doc]
-        pub const #table_name: [::ftlproxy_uapi::Ioctl; #count] = [#(#entries),*];
-
-        const _: () = ::ftlproxy_uapi::assert_dense_table(&#table_name);
+        pub const #table_name: [::core::option::Option<::ftlproxy_uapi::Ioctl>; #table_len] =
+            ::ftlproxy_uapi::index_ioctls(&[#(#entries),*]);
 
         #(#asserts)*
     };
@@ -371,13 +451,13 @@ impl ParseCallbacks for StripArgPrefix {
     }
 }
 
-fn write_bindings(
+fn write_bindings<T>(
     builder: bindgen::Builder,
     header: &str,
     out: &Path,
     file: &str,
-    transform: impl FnOnce(&mut File) -> Result<(), GenerateError>,
-) -> Result<(), GenerateError> {
+    transform: impl FnOnce(&mut File) -> Result<T, GenerateError>,
+) -> Result<T, GenerateError> {
     let bindings = builder
         .generate()
         .map_err(|source| GenerateError::Bindgen {
@@ -385,8 +465,9 @@ fn write_bindings(
             source,
         })?;
     let mut generated = parse(&bindings, file)?;
-    transform(&mut generated)?;
-    write(&out.join(file), &render(generated, file)?)
+    let value = transform(&mut generated)?;
+    write(&out.join(file), &render(generated, file)?)?;
+    Ok(value)
 }
 
 fn parse(bindings: &bindgen::Bindings, file: &str) -> Result<File, GenerateError> {
@@ -464,23 +545,28 @@ mod tests {
             .items;
         let commands = ["DRM_IOCTL_XE_EXEC".to_owned()];
 
-        let table = render_ioctl_table(&vendors[0], &aliases, &commands).unwrap();
+        let table = render_ioctl_table(&vendors[0], &aliases, &commands, 1).unwrap();
 
         let table = syn::parse_file(&table).unwrap();
-        let [
-            Item::Mod(_),
-            Item::Const(commands),
-            Item::Const(dense),
-            Item::Const(assert),
-        ] = table.items.as_slice()
+        let [Item::Mod(_), Item::Const(commands), Item::Const(assert)] = table.items.as_slice()
         else {
-            panic!("expected the module arg, the table, the dense assert and one size assert");
+            panic!("expected the module arg, the table, and one size assert");
         };
 
         let Type::Array(array) = &*commands.ty else {
             panic!("the table is not an array");
         };
-        assert_eq!(path_text(type_path(&array.elem)), "::ftlproxy_uapi::Ioctl");
+        let option = type_path(&array.elem);
+        assert_eq!(path_text(option), "::core::option::Option");
+        let Some(PathArguments::AngleBracketed(option_args)) =
+            option.segments.last().map(|segment| &segment.arguments)
+        else {
+            panic!("Option has no type argument");
+        };
+        let [GenericArgument::Type(inner)] = option_args.args.iter().collect::<Vec<_>>()[..] else {
+            panic!("Option has not one type argument");
+        };
+        assert_eq!(path_text(type_path(inner)), "::ftlproxy_uapi::Ioctl");
         let Expr::Lit(ExprLit {
             lit: Lit::Int(length),
             ..
@@ -490,8 +576,13 @@ mod tests {
         };
         assert_eq!(length.base10_parse::<usize>().unwrap(), 1);
 
-        let Expr::Array(entries) = &*commands.expr else {
-            panic!("the table is not an array expression");
+        let (builder, arguments) = call(&commands.expr);
+        assert_eq!(path_text(builder), "::ftlproxy_uapi::index_ioctls");
+        let [Expr::Reference(entries)] = arguments[..] else {
+            panic!("expected a reference to the entries array");
+        };
+        let Expr::Array(entries) = &*entries.expr else {
+            panic!("the entries are not an array expression");
         };
         let [entry] = entries.elems.iter().collect::<Vec<_>>()[..] else {
             panic!("expected one entry");
@@ -510,16 +601,6 @@ mod tests {
         };
         assert_eq!(path_text(&command.path), "DRM_IOCTL_XE_EXEC");
         assert_eq!(name.value().as_c_str(), c"XE_EXEC");
-
-        let (checked, arguments) = call(&dense.expr);
-        assert_eq!(path_text(checked), "::ftlproxy_uapi::assert_dense_table");
-        let [Expr::Reference(table)] = arguments[..] else {
-            panic!("expected a reference to the table");
-        };
-        let Expr::Path(table) = &*table.expr else {
-            panic!("the table is not named by a path");
-        };
-        assert_eq!(path_text(&table.path), "XE_IOCTLS");
 
         let Expr::Macro(assertion) = &*assert.expr else {
             panic!("the assert is not a macro call");
@@ -545,6 +626,203 @@ mod tests {
             panic!("size_of has not one type argument");
         };
         assert_eq!(path_text(type_path(sized)), "arg::DrmIoctlXeExec");
+    }
+
+    const SAMPLE_HEADER: &str = r"
+        #define _IOC_NRSHIFT 0
+        #define _IOC_NRMASK 0xff
+        #define _IOC_SIZESHIFT 16
+        #define _IOC(dir, type, nr, size) \
+            (((dir) << 30) | ((size) << _IOC_SIZESHIFT) | ((type) << 8) | ((nr) << _IOC_NRSHIFT))
+        #define DRM_IOCTL_BASE 'd'
+        #define DRM_COMMAND_BASE 0x40
+        #define DRM_IOWR(nr, type) _IOC(3U, DRM_IOCTL_BASE, (nr), sizeof(type))
+
+        struct drm_sample_padded {
+            unsigned long long wide;
+            unsigned int narrow;
+        };
+
+        struct drm_sample_second {
+            unsigned long long value;
+        };
+
+        #define DRM_IOCTL_SAMPLE_LATE  DRM_IOWR(DRM_COMMAND_BASE + 3, struct drm_sample_second)
+        #define DRM_IOCTL_SAMPLE_FIRST DRM_IOWR(DRM_COMMAND_BASE + 0, struct drm_sample_padded)
+    ";
+
+    #[test]
+    fn explicit_padding_and_sparse_out_of_order_ioctls_are_generated() {
+        let root = env::temp_dir().join(format!("ftlproxy-uapi-gen-sparse-{}", process::id()));
+        let (include, scratch, out) =
+            (root.join("include"), root.join("scratch"), root.join("out"));
+        for directory in [include.join("drm"), scratch.clone(), out.clone()] {
+            create_directory(&directory).unwrap();
+        }
+        fs::write(include.join("drm/sample_drm.h"), SAMPLE_HEADER).unwrap();
+
+        let arguments = Arguments::parse(
+            [
+                "out",
+                "uapi",
+                "include",
+                "--vendor",
+                "sample",
+                "drm/sample_drm.h",
+                "DRM_IOCTL_SAMPLE_",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap();
+        let Sources::Uapi { vendors, .. } = arguments.sources else {
+            panic!("a uAPI run expected");
+        };
+        let encoding = IoctlEncoding {
+            command_base: 0x40,
+            command_end: 0xa0,
+            nr_shift: 0,
+            nr_mask: 0xff,
+        };
+        generate_vendor(
+            utf8(&include).unwrap(),
+            &scratch,
+            &out,
+            &vendors[0],
+            encoding,
+        )
+        .unwrap();
+
+        let layouts = syn::parse_file(&fs::read_to_string(out.join("sample.rs")).unwrap()).unwrap();
+        let padded = layouts
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Struct(s) if s.ident == "DrmSamplePadded" => Some(s),
+                _ => None,
+            })
+            .expect("DrmSamplePadded struct missing");
+        let field_names: Vec<String> = padded
+            .fields
+            .iter()
+            .filter_map(|field| field.ident.as_ref().map(ToString::to_string))
+            .collect();
+        assert_eq!(field_names, ["wide", "narrow", "__bindgen_padding_0"]);
+        assert!(
+            padded
+                .attrs
+                .iter()
+                .any(|attr| quote!(#attr).to_string().contains("IntoBytes")),
+            "DrmSamplePadded must derive zerocopy::IntoBytes"
+        );
+
+        let ioctls =
+            syn::parse_file(&fs::read_to_string(out.join("sample_ioctls.rs")).unwrap()).unwrap();
+        let table = ioctls
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Const(c) if c.ident == "SAMPLE_IOCTLS" => Some(c),
+                _ => None,
+            })
+            .expect("SAMPLE_IOCTLS const missing");
+        let Type::Array(array) = &*table.ty else {
+            panic!("SAMPLE_IOCTLS is not an array");
+        };
+        let Expr::Lit(ExprLit {
+            lit: Lit::Int(length),
+            ..
+        }) = &array.len
+        else {
+            panic!("SAMPLE_IOCTLS length is not a literal");
+        };
+        assert_eq!(length.base10_parse::<usize>().unwrap(), 4);
+
+        let (builder, arguments) = call(&table.expr);
+        assert_eq!(path_text(builder), "::ftlproxy_uapi::index_ioctls");
+        let [Expr::Reference(entries)] = arguments[..] else {
+            panic!("expected a reference to the entries array");
+        };
+        let Expr::Array(entries) = &*entries.expr else {
+            panic!("the entries are not an array expression");
+        };
+        assert_eq!(entries.elems.len(), 2);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ioctl_encoding_reads_drm_constants_and_reports_missing_ones() {
+        let defs = [
+            ("DRM_COMMAND_BASE", "pub const DRM_COMMAND_BASE: u32 = 64;"),
+            ("DRM_COMMAND_END", "pub const DRM_COMMAND_END: u32 = 160;"),
+            ("_IOC_NRSHIFT", "pub const _IOC_NRSHIFT: u32 = 0;"),
+            ("_IOC_NRMASK", "pub const _IOC_NRMASK: u32 = 255;"),
+        ];
+        let full = defs.map(|(_, line)| line).join("\n");
+        let parsed = IoctlEncoding::from_drm(&syn::parse_file(&full).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            IoctlEncoding {
+                command_base: 0x40,
+                command_end: 0xa0,
+                nr_shift: 0,
+                nr_mask: 0xff,
+            }
+        );
+
+        for (omitted, _) in defs {
+            let partial = defs
+                .iter()
+                .filter(|(name, _)| *name != omitted)
+                .map(|(_, line)| *line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let error = IoctlEncoding::from_drm(&syn::parse_file(&partial).unwrap()).unwrap_err();
+            assert!(
+                matches!(error, GenerateError::MissingConstant(name) if name == omitted),
+                "expected MissingConstant({omitted:?}), got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ioctl_encoding_rejects_numbers_outside_the_driver_range() {
+        let encoding = IoctlEncoding {
+            command_base: 0x40,
+            command_end: 0xa0,
+            nr_shift: 0,
+            nr_mask: 0xff,
+        };
+        let command = |cmd| Command {
+            name: "DRM_IOCTL_SAMPLE_CMD".to_owned(),
+            cmd,
+        };
+        assert_eq!(encoding.index(&command(0xc008_6440)).unwrap(), 0);
+        assert_eq!(encoding.index(&command(0xc008_649f)).unwrap(), 0x5f);
+        assert_eq!(
+            encoding
+                .table_len(&[command(0xc008_6443), command(0xc008_6440)])
+                .unwrap(),
+            4
+        );
+
+        for invalid in [
+            0xc008_643f,
+            0xc008_64a0,
+            0xc008_64a1,
+            -1,
+            i64::from(u32::MAX) + 1,
+        ] {
+            let error = encoding.index(&command(invalid)).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    GenerateError::CommandNumber { command, value }
+                        if command == "DRM_IOCTL_SAMPLE_CMD" && *value == invalid
+                ),
+                "expected CommandNumber for {invalid:#x}, got {error:?}"
+            );
+        }
     }
 
     #[test]

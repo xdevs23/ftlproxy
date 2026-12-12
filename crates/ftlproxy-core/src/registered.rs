@@ -87,7 +87,7 @@ macro_rules! registered_vendors {
         }
 
         impl $crate::driver::Driver for $chosen {
-            fn commands(&self) -> &'static [$crate::registered::Ioctl] {
+            fn commands(&self) -> &'static [Option<$crate::registered::Ioctl>] {
                 match self.0 {
                     $($registered::$name(vendor) => $crate::driver::Driver::commands(&vendor),)*
                 }

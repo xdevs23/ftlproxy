@@ -69,9 +69,9 @@ fn recorded() -> Vec<Call> {
 
 static REWRITE: Rewrite = Rewrite::SystemMemory(|_, _| Ok(()));
 
-const COMMANDS: [ftlproxy_uapi::Ioctl; 2] = [
-    ftlproxy_uapi::Ioctl::new(DRM_IOCTL_GEM_CLOSE, c"ONE"),
-    ftlproxy_uapi::Ioctl::new(DRM_IOCTL_GEM_CLOSE, c"TWO"),
+const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; 2] = [
+    Some(ftlproxy_uapi::Ioctl::new(DRM_IOCTL_GEM_CLOSE, c"ONE")),
+    Some(ftlproxy_uapi::Ioctl::new(DRM_IOCTL_GEM_CLOSE, c"TWO")),
 ];
 
 impl<const ID: u8> Registry for Fake<ID> {
@@ -128,7 +128,7 @@ impl GuestServices for Refusing {
 }
 
 impl<const ID: u8> Driver for Fake<ID> {
-    fn commands(&self) -> &'static [ftlproxy_uapi::Ioctl] {
+    fn commands(&self) -> &'static [Option<ftlproxy_uapi::Ioctl>] {
         &COMMANDS[..usize::from(ID)]
     }
 
