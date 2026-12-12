@@ -4,13 +4,13 @@ use std::vec;
 
 use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
-    Backing, Binding, BoundObject, Dir, Feature, Field, Link, Name, Rule, Signal, SubmittedWork,
-    SyncUse, Syncs, Visitor, VmRef, Walk, WalkError,
+    Backing, Binding, BoundObject, Dir, Feature, Field, Link, Name, RecordList, Rule, Signal,
+    SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk, WalkError,
 };
 use ftlproxy_executor::{CallError, Denied, DeniedUse, GpuAccess, MemoryChange, MemoryRun};
 use ftlproxy_host_driver::bind::BindCompletion;
 use ftlproxy_host_driver::{HostDriver, HostVendorDriver, Node};
-use ftlproxy_walk::{Counterpart, Reported, walk_each};
+use ftlproxy_walk::{Counterpart, Reported, walk_each, walk_each_record};
 use ftlproxy_wire::segment::{self, Segments};
 use ftlproxy_wire::session::{Executed, Fence, ObjectId, SessionVm, VmId};
 use ftlproxy_wire::{Called, Errno};
@@ -62,7 +62,6 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
         kept_alive: _kept_alive,
         returning,
         pending,
-        submits_exec,
     } = rebuild(registry, nr, &request, segments, state, runs)?;
     let issued = issue(&*state.node, cmd, &mut returned_args);
     let (result, fence) = match (issued, pending) {
@@ -84,16 +83,6 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
             state.lost = true;
             return Err(Stop::Lost);
         }
-    }
-
-    if submits_exec {
-        return Ok(Executed {
-            called: Called {
-                result: result.map(|()| Vec::new()),
-                args: request,
-            },
-            fence,
-        });
     }
 
     let mut returned = Vec::new();
@@ -190,7 +179,6 @@ struct Rebuilt {
     kept_alive: Vec<Vec<u8>>,
     returning: Vec<Vec<u8>>,
     pending: Option<Pending>,
-    submits_exec: bool,
 }
 
 fn rebuild<R: HostVendorDriver>(
@@ -212,7 +200,6 @@ fn rebuild<R: HostVendorDriver>(
         kept_alive: Vec::new(),
         returning: Vec::new(),
         pending: None,
-        submits_exec: false,
     };
     let walk = registry
         .ioctl::<Rebuild<'_>>(nr)
@@ -232,7 +219,6 @@ fn rebuild<R: HostVendorDriver>(
         kept_alive: rebuild.kept_alive,
         returning: rebuild.returning,
         pending: rebuild.pending,
-        submits_exec: rebuild.submits_exec,
     })
 }
 
@@ -252,7 +238,6 @@ struct Rebuild<'a> {
     kept_alive: Vec<Vec<u8>>,
     returning: Vec<Vec<u8>>,
     pending: Option<Pending>,
-    submits_exec: bool,
 }
 
 impl<'a> Rebuild<'a> {
@@ -308,6 +293,60 @@ impl<'a> Rebuild<'a> {
             self.kept_alive.push(buffer);
         }
     }
+
+    fn rebuild_array<W: Walk>(
+        &mut self,
+        ptr: &mut u64,
+        count: u32,
+        dir: Dir,
+        work: Option<SubmittedWork>,
+    ) -> Result<(), Stop> {
+        let len = bytes_of::<W::Struct>(count)?;
+        if !dir.sends() {
+            return self.blob(ptr, u32::try_from(len).map_err(|_| Errno::EINVAL)?, dir);
+        }
+        *ptr = 0;
+        if len == 0 {
+            return Ok(());
+        }
+        let structs = self.sent(Some(len))?;
+        self.walk_each::<W>(structs, work)?;
+        let buffer = host_buffer(len, structs)?;
+        self.point(ptr, buffer, dir);
+        Ok(())
+    }
+
+    fn rebuild_pointers<W: Walk>(
+        &mut self,
+        ptr: &mut u64,
+        count: u32,
+        work: Option<SubmittedWork>,
+    ) -> Result<(), Stop> {
+        *ptr = 0;
+        if count == 0 {
+            return Ok(());
+        }
+        let len = bytes_of::<W::Struct>(count)?;
+        let structs = self.sent(Some(len))?;
+        self.walk_each::<W>(structs, work)?;
+        let buffer = host_buffer(len, structs)?;
+        let table = pointer_table(&buffer, size_of::<W::Struct>(), count as usize)?;
+        self.kept_alive.push(buffer);
+        self.point(ptr, table, Dir::In);
+        Ok(())
+    }
+}
+
+fn pointer_table(buffer: &[u8], element_size: usize, count: usize) -> Result<Vec<u8>, Errno> {
+    let len = count.checked_mul(size_of::<u64>()).ok_or(Errno::ENOMEM)?;
+    let mut table = Vec::new();
+    table.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+    let start = buffer.as_ptr().addr();
+    for index in 0..count {
+        let addr = (start + index * element_size) as u64;
+        table.extend_from_slice(&addr.to_ne_bytes());
+    }
+    Ok(table)
 }
 
 fn zero<T: Field>(field: &T, denied: Denied) -> Result<(), Stop> {
@@ -356,19 +395,11 @@ impl Visitor for Rebuild<'_> {
     }
 
     fn array<W: Walk>(&mut self, ptr: &mut u64, count: u32, dir: Dir) -> Result<(), Stop> {
-        let len = bytes_of::<W::Struct>(count)?;
-        if !dir.sends() {
-            return self.blob(ptr, u32::try_from(len).map_err(|_| Errno::EINVAL)?, dir);
-        }
-        *ptr = 0;
-        if len == 0 {
-            return Ok(());
-        }
-        let structs = self.sent(Some(len))?;
-        self.walk_each::<W>(structs, None)?;
-        let buffer = host_buffer(len, structs)?;
-        self.point(ptr, buffer, dir);
-        Ok(())
+        self.rebuild_array::<W>(ptr, count, dir, None)
+    }
+
+    fn pointers<W: Walk>(&mut self, ptr: &mut u64, count: u32) -> Result<(), Stop> {
+        self.rebuild_pointers::<W>(ptr, count, None)
     }
 
     fn chain<L: Link>(&mut self, ptr: &mut u64) -> Result<(), Stop> {
@@ -409,7 +440,6 @@ impl Visitor for Rebuild<'_> {
             self.sent(Some(len))?.to_vec()
         };
         self.walk_each::<S>(&mut entries, Some(work))?;
-        self.submits_exec |= matches!(work, SubmittedWork::Exec { .. });
         *ptr = 0;
         if let Some(signal) = self.signal(work)? {
             entries.extend_from_slice(S::signal(signal).as_bytes());
@@ -417,6 +447,46 @@ impl Visitor for Rebuild<'_> {
         }
         if !entries.is_empty() {
             self.point(ptr, entries, Dir::In);
+        }
+        Ok(())
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        ptr: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), Stop> {
+        let len = bytes_of::<R::Record>(*count)?;
+        let mut records = if len == 0 {
+            Vec::new()
+        } else {
+            let sent = self.sent(Some(len))?;
+            let mut nested = Nested {
+                rebuild: self,
+                work: None,
+            };
+            walk_each_record::<R, _>(sent, &mut nested, work).map_err(walk_stop)?;
+            host_buffer(len, sent)?
+        };
+        *ptr = 0;
+        let mut total = *count;
+        if let Some(signal) = self.signal(work)? {
+            let (mut record, entry) = R::signal_record(signal);
+            let entry_bytes = host_buffer(size_of::<R::SignalEntry>(), entry.as_bytes())?;
+            *R::payload_ptr(&mut record) = entry_bytes.as_ptr().addr() as u64;
+            self.kept_alive.push(entry_bytes);
+            records
+                .try_reserve(size_of::<R::Record>())
+                .map_err(|_| Errno::ENOMEM)?;
+            records.extend_from_slice(record.as_bytes());
+            total = total.checked_add(1).ok_or(Errno::EINVAL)?;
+        }
+        *count = total;
+        if total != 0 {
+            let table = pointer_table(&records, size_of::<R::Record>(), total as usize)?;
+            self.kept_alive.push(records);
+            self.point(ptr, table, Dir::In);
         }
         Ok(())
     }
@@ -535,12 +605,22 @@ impl Visitor for Nested<'_, '_> {
         self.rebuild.reserved(field)
     }
 
-    fn blob(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Stop> {
-        Err(Errno::EINVAL.into())
+    fn blob(&mut self, ptr: &mut u64, len: u32, dir: Dir) -> Result<(), Stop> {
+        if dir.returns() {
+            return Err(Errno::EINVAL.into());
+        }
+        self.rebuild.blob(ptr, len, dir)
     }
 
-    fn array<W: Walk>(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Stop> {
-        Err(Errno::EINVAL.into())
+    fn array<W: Walk>(&mut self, ptr: &mut u64, count: u32, dir: Dir) -> Result<(), Stop> {
+        if dir.returns() {
+            return Err(Errno::EINVAL.into());
+        }
+        self.rebuild.rebuild_array::<W>(ptr, count, dir, self.work)
+    }
+
+    fn pointers<W: Walk>(&mut self, ptr: &mut u64, count: u32) -> Result<(), Stop> {
+        self.rebuild.rebuild_pointers::<W>(ptr, count, self.work)
     }
 
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Stop> {
@@ -548,6 +628,15 @@ impl Visitor for Nested<'_, '_> {
     }
 
     fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Stop> {
+        Err(Errno::EINVAL.into())
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        _: &mut u64,
+        _: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), Stop> {
         Err(Errno::EINVAL.into())
     }
 
@@ -603,6 +692,14 @@ impl Visitor for Collect<'_> {
         W::walk(s, self)
     }
 
+    fn returned<W: Walk>(&mut self, out: &mut W::Struct) -> Result<(), Errno> {
+        W::walk(out, self)?;
+        if self.segments.is_some() {
+            self.returned_args.hold(out).ok_or(Errno::EIO)?;
+        }
+        Ok(())
+    }
+
     fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
         Ok(())
     }
@@ -633,11 +730,25 @@ impl Visitor for Collect<'_> {
         self.blob(ptr, u32::try_from(len).map_err(|_| Errno::EIO)?, dir)
     }
 
+    fn pointers<W: Walk>(&mut self, ptr: &mut u64, _: u32) -> Result<(), Errno> {
+        self.returned_args.copy(ptr).ok_or(Errno::EIO)
+    }
+
     fn chain<L: Link>(&mut self, ptr: &mut u64) -> Result<(), Errno> {
         self.returned_args.copy(ptr).ok_or(Errno::EIO)
     }
 
     fn syncs<S: Syncs>(
+        &mut self,
+        ptr: &mut u64,
+        count: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), Errno> {
+        self.returned_args.copy(ptr).ok_or(Errno::EIO)?;
+        self.returned_args.copy(count).ok_or(Errno::EIO)
+    }
+
+    fn record_list<R: RecordList>(
         &mut self,
         ptr: &mut u64,
         count: &mut u32,

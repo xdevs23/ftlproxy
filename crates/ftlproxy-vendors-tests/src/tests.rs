@@ -55,16 +55,21 @@ fn the_host_driver_passes_the_handle_of_an_object_to_its_vendor_for_its_mmap_off
 fn the_host_driver_passes_the_node_to_its_vendor_for_a_binder_of_memory() {
     let node = Arc::new(FailingNode::new(FAILURE));
     let shared: Arc<dyn Node> = node.clone();
-    let binder = xe_vendor().memory_binder(&shared);
-    assert_eq!(binder.err(), Some(MemoryBindError::DeviceQuery(FAILURE)));
+    let mut binder = xe_vendor().memory_binder(&shared).unwrap();
+    assert_eq!(node.issued(), [], "opening the binder issues no ioctl");
+    let vm = SessionVm::Created(VmId::new(5).unwrap());
+    let bound = binder.bind(vm, &[]);
+    assert_eq!(bound, Err(MemoryBindError::DeviceQuery(FAILURE)));
     assert_eq!(node.issued(), [gt_list_query()]);
 }
 
 #[test]
-fn the_host_driver_passes_an_unbind_to_its_vendor() {
-    let node = FailingNode::new(FAILURE);
+fn the_binder_passes_an_unbind_to_its_vendor() {
+    let node = Arc::new(FailingNode::new(FAILURE));
+    let shared: Arc<dyn Node> = node.clone();
+    let mut binder = xe_vendor().memory_binder(&shared).unwrap();
     let vm = SessionVm::Created(VmId::new(5).unwrap());
-    let unbound = xe_vendor().unbind(&node, vm, &[0x1000..0x3000, 0x8000..0x9000]);
+    let unbound = binder.unbind(vm, &[0x1000..0x3000, 0x8000..0x9000]);
     assert_eq!(unbound, Err(BindError::Refused(FAILURE)));
     let [issued]: [Issued; 1] = node.issued().try_into().unwrap();
     assert_eq!(issued.cmd, DRM_IOCTL_XE_VM_BIND);
@@ -74,9 +79,11 @@ fn the_host_driver_passes_an_unbind_to_its_vendor() {
 
 #[test]
 fn an_unbind_from_an_implicit_vm_of_the_file_is_refused_without_an_ioctl_on_xe() {
-    let node = FailingNode::new(FAILURE);
+    let node = Arc::new(FailingNode::new(FAILURE));
+    let shared: Arc<dyn Node> = node.clone();
+    let mut binder = xe_vendor().memory_binder(&shared).unwrap();
     let span = 0x1000..0x3000;
-    let unbound = xe_vendor().unbind(&node, SessionVm::OfFile, slice::from_ref(&span));
+    let unbound = binder.unbind(SessionVm::OfFile, slice::from_ref(&span));
     assert_eq!(unbound, Err(BindError::Refused(Errno::EINVAL)));
     assert_eq!(node.issued(), []);
 }

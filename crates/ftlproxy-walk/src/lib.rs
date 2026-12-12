@@ -17,7 +17,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use ftlproxy_core::walk::{Field, Fit, PartialVisitor, Report, Rule, Visitor, Walk, WalkError};
+use core::ops::Range;
+
+use ftlproxy_core::walk::{
+    Field, Fit, PartialVisitor, RecordList, Report, Rule, SubmittedWork, Visitor, Walk, WalkError,
+};
 use zerocopy::{FromBytes, IntoBytes};
 
 pub mod sent;
@@ -42,6 +46,33 @@ pub fn walk_each<W: Walk, V: Visitor>(
         let mut s = W::Struct::read_from_bytes(bytes).map_err(|_| not_structs())?;
         v.inline::<W>(&mut s).map_err(WalkError::Visitor)?;
         s.write_to(bytes).map_err(|_| not_structs())?;
+    }
+    Ok(())
+}
+
+/// Walks the records of a [`RecordList`] stored one after the other in `bytes`.
+///
+/// # Errors
+///
+/// Fails with [`WalkError::Size`] for bytes that are not a whole number of records, and with
+/// [`WalkError::Visitor`] for an error of the visitor.
+pub fn walk_each_record<R: RecordList, V: Visitor>(
+    bytes: &mut [u8],
+    v: &mut V,
+    work: SubmittedWork,
+) -> Result<(), WalkError<V::Error>> {
+    let (size, got) = (size_of::<R::Record>(), bytes.len());
+    let not_records = move || WalkError::Size {
+        expected: size,
+        got,
+    };
+    if got.checked_rem(size) != Some(0) {
+        return Err(not_records());
+    }
+    for bytes in bytes.chunks_exact_mut(size) {
+        let mut record = R::Record::read_from_bytes(bytes).map_err(|_| not_records())?;
+        R::walk_record(&mut record, v, work).map_err(WalkError::Visitor)?;
+        record.write_to(bytes).map_err(|_| not_records())?;
     }
     Ok(())
 }
@@ -133,12 +164,17 @@ impl Rule for LengthsOverflow {}
 pub struct Counterpart<'a> {
     bytes: &'a mut [u8],
     start: usize,
+    held: Option<Range<usize>>,
 }
 
 impl<'a> Counterpart<'a> {
     /// The counterpart `bytes`, to be placed with [`Counterpart::place`].
     pub fn new(bytes: &'a mut [u8]) -> Counterpart<'a> {
-        Counterpart { bytes, start: 0 }
+        Counterpart {
+            bytes,
+            start: 0,
+            held: None,
+        }
     }
 
     /// Takes `s` as the walked struct whose fields [`Counterpart::copy`] receives.
@@ -146,10 +182,41 @@ impl<'a> Counterpart<'a> {
         self.start = core::ptr::from_ref(s).addr();
     }
 
-    /// Copies `field`, a field of the walked struct, to its offset in the counterpart. Fails if
-    /// the field lies outside the counterpart.
+    /// Holds the byte span of `field` in the counterpart so later [`Counterpart::copy`] calls skip
+    /// writing those bytes. Fails if `field` lies outside the counterpart or a span is already
+    /// held.
+    pub fn hold<T: Field>(&mut self, field: &T) -> Option<()> {
+        if self.held.is_some() {
+            return None;
+        }
+        let offset = self.offset(field)?;
+        let end = offset.checked_add(size_of::<T>())?;
+        if end > self.bytes.len() {
+            return None;
+        }
+        self.held = Some(offset..end);
+        Some(())
+    }
+
+    /// Copies `field`, a field of the walked struct, to its offset in the counterpart, skipping
+    /// bytes held by [`Counterpart::hold`]. Fails if the field lies outside the counterpart.
     pub fn copy<T: Field>(&mut self, field: &T) -> Option<()> {
-        self.set(self.offset(field)?, field)
+        let offset = self.offset(field)?;
+        let Some(held) = self.held.as_ref() else {
+            return self.set(offset, field);
+        };
+        let src = field.as_bytes();
+        let end = offset.checked_add(src.len())?;
+        let dst = self.bytes.get_mut(offset..end)?;
+        if offset < held.start {
+            let prefix = end.min(held.start) - offset;
+            dst[..prefix].copy_from_slice(&src[..prefix]);
+        }
+        if end > held.end {
+            let suffix = offset.max(held.end) - offset;
+            dst[suffix..].copy_from_slice(&src[suffix..]);
+        }
+        Some(())
     }
 
     /// The value at the offset of `field`, a field of the walked struct, in the counterpart. Fails

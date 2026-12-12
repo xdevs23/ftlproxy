@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use ftlproxy_core::EngineClass;
 use ftlproxy_core::walk::{
-    Dir, Field, Link, Name, Queue, Registry, Rule, SubmittedWork, Syncs, Visitor, Walk,
+    Dir, Field, Link, Name, Queue, RecordList, Registry, Rule, SubmittedWork, Syncs, Visitor, Walk,
 };
 use ftlproxy_executor::{
     BindCall, CallError, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
@@ -363,6 +363,10 @@ impl Visitor for QueueWalk<'_> {
         sent::array::<W, _>(self, count, dir)
     }
 
+    fn pointers<W: Walk>(&mut self, _: &mut u64, count: u32) -> Result<(), WireError> {
+        sent::pointers::<W, _>(self, count)
+    }
+
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), WireError> {
         sent::chain(self)
     }
@@ -374,6 +378,15 @@ impl Visitor for QueueWalk<'_> {
         _: SubmittedWork,
     ) -> Result<(), WireError> {
         sent::syncs(self, *count).map(drop)
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        _: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), WireError> {
+        sent::record_list::<R, _>(self, *count, work)
     }
 
     fn queue(&mut self, queue: u32) -> Result<Option<Queue>, WireError> {

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
-#[cfg(doc)]
-use super::Visitor;
-use super::{Rule, Walk};
+use super::{Field, Rule, Visitor, Walk};
 
 /// How the work submitted in a VM makes known that it completed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,4 +113,47 @@ pub enum Signal {
         /// The value.
         value: u64,
     },
+}
+
+/// A submission whose arguments are a pointer-array of tagged records (`*const *const Record`),
+/// where some records carry synchronization entries and others carry submission payloads.
+pub trait RecordList {
+    /// One record in the submission.
+    type Record: Field;
+
+    /// One entry in a synthesized queue-wait record.
+    type WaitEntry: Field;
+
+    /// One entry in a synthesized completion-signal record.
+    type SignalEntry: Field;
+
+    /// Whether `record` carries synchronization entries rather than submission payload.
+    fn is_sync(record: &Self::Record) -> bool;
+
+    /// Walks `record` with `v`. For a non-sync record this walks its payload, handles, and
+    /// placements; for a sync record this visits each sync entry via [`Visitor::syncobj`] (user
+    /// fences are not used in record-list submissions).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the visitor.
+    fn walk_record<V: Visitor>(
+        record: &mut Self::Record,
+        v: &mut V,
+        work: SubmittedWork,
+    ) -> Result<(), V::Error>;
+
+    /// The payload pointer field of `record`.
+    fn payload_ptr(record: &mut Self::Record) -> &mut u64;
+
+    /// A wait record pointing to `count` [`Self::WaitEntry`] entries.
+    fn wait_record(count: u32) -> Self::Record;
+
+    /// A wait entry for `point` on the timeline of `queue`, with `queue` in place of the syncobj
+    /// handle for the host to translate.
+    fn wait_entry(queue: u32, point: u64) -> Self::WaitEntry;
+
+    /// A signal record and its [`Self::SignalEntry`] payload that makes the submission signal
+    /// `signal` when it completes.
+    fn signal_record(signal: Signal) -> (Self::Record, Self::SignalEntry);
 }

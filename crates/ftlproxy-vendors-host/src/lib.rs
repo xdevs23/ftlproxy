@@ -28,15 +28,14 @@ macro_rules! vendors {
         const _: () = {
             use ::std::collections::BTreeSet;
             use ::std::num::NonZeroU64;
-            use ::std::ops::Range;
             use ::std::sync::Arc;
 
             use ::ftlproxy_core::driver::Condition;
             use ::ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
             use ::ftlproxy_core::walk::{Feature, Operation};
             use ::ftlproxy_host_driver::bind::{
-                BindCompletion, BindError, GuestBindRewrite, GuestRamObjects, MemoryBindError,
-                MemoryBinder, RewrittenBind,
+                BindCompletion, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryBinder,
+                RewrittenBind,
             };
             use ::ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
             use ::ftlproxy_host_driver::region::RegionSizeError;
@@ -44,7 +43,6 @@ macro_rules! vendors {
             use ::ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait};
             use ::ftlproxy_log::CountedEngine;
             use ::ftlproxy_wire::Errno;
-            use ::ftlproxy_wire::session::SessionVm;
             use ::serde_json::Value;
 
             impl Policy for Vendor {
@@ -107,21 +105,6 @@ macro_rules! vendors {
                 ) -> Result<Box<dyn MemoryBinder>, MemoryBindError> {
                     match (self.0, node) {
                         $((Registered::$name(_), node) => <$host>::default().memory_binder(node),)*
-                    }
-                }
-
-                fn unbind(
-                    &self,
-                    node: &dyn Node,
-                    vm: SessionVm,
-                    spans: &[Range<u64>],
-                ) -> Result<(), BindError> {
-                    match (self.0, node, vm, spans) {
-                        $(
-                            (Registered::$name(_), node, vm, spans) => {
-                                <$host>::default().unbind(node, vm, spans)
-                            }
-                        )*
                     }
                 }
 

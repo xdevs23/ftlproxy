@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use zerocopy::FromBytes;
 
-use super::{Dir, Field, Link, Name, Rule, SubmittedWork, Syncs, Visitor, Walk};
+use super::{Dir, Field, Link, Name, RecordList, Rule, SubmittedWork, Syncs, Visitor, Walk};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Seen {
@@ -48,12 +48,25 @@ impl Visitor for Recorder {
         unreachable!("the walks of the tests have no array")
     }
 
+    fn pointers<W: Walk>(&mut self, _: &mut u64, _: u32) -> Result<(), ()> {
+        unreachable!("the walks of the tests have no pointers")
+    }
+
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), ()> {
         unreachable!("the walks of the tests have no chain")
     }
 
     fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), ()> {
         unreachable!("the walks of the tests have no syncs")
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        _: &mut u64,
+        _: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), ()> {
+        unreachable!("the walks of the tests have no record list")
     }
 
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), ()> {

@@ -5,7 +5,9 @@ use core::convert::Infallible;
 use ftlproxy_uapi::{ioc_nr, ioc_size};
 use zerocopy::{FromBytes, IntoBytes};
 
-use super::{Completion, Dir, Field, Link, Report, Rule, SubmittedWork, Syncs, Visitor, Walk};
+use super::{
+    Completion, Dir, Field, Link, RecordList, Report, Rule, SubmittedWork, Syncs, Visitor, Walk,
+};
 
 /// What a call does: the number of its ioctl, and the sub-operation it selects if the ioctl has
 /// several.
@@ -71,6 +73,10 @@ pub trait Registry {
 impl Visitor for Infallible {
     type Error = Infallible;
 
+    fn returned<W: Walk>(&mut self, _: &mut W::Struct) -> Result<(), Infallible> {
+        match *self {}
+    }
+
     fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Infallible> {
         match *self {}
     }
@@ -95,11 +101,24 @@ impl Visitor for Infallible {
         match *self {}
     }
 
+    fn pointers<W: Walk>(&mut self, _: &mut u64, _: u32) -> Result<(), Infallible> {
+        match *self {}
+    }
+
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Infallible> {
         match *self {}
     }
 
     fn syncs<S: Syncs>(
+        &mut self,
+        _: &mut u64,
+        _: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), Infallible> {
+        match *self {}
+    }
+
+    fn record_list<R: RecordList>(
         &mut self,
         _: &mut u64,
         _: &mut u32,

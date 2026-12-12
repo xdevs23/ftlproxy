@@ -6,8 +6,8 @@ use core::num::{NonZeroU32, NonZeroU64};
 use std::vec::Vec;
 
 use ftlproxy_core::walk::{
-    Binding, BoundObject, CallerSpan, Dir, Feature, Field, Link, MemoryObject, Name, Queue, Report,
-    Rule, SubmittedWork, SyncUse, Syncs, Visitor, Walk,
+    Binding, BoundObject, CallerSpan, Dir, Feature, Field, Link, MemoryObject, Name, Queue,
+    RecordList, Report, Rule, SubmittedWork, SyncUse, Syncs, Visitor, Walk,
 };
 
 use crate::{Refusal, Use};
@@ -86,6 +86,10 @@ impl Visitor for Recorder {
         Ok(())
     }
 
+    fn pointers<W: Walk>(&mut self, _: &mut u64, _: u32) -> Result<(), ()> {
+        unreachable!("the walks of the tests have no pointer arrays")
+    }
+
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), ()> {
         self.seen.push(Seen::Chain);
         Ok(())
@@ -99,6 +103,15 @@ impl Visitor for Recorder {
     ) -> Result<(), ()> {
         self.seen.push(Seen::Syncs(*count, at));
         Ok(())
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        _: &mut u64,
+        _: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), ()> {
+        unreachable!("the walks of the tests have no record lists")
     }
 
     fn syncobj(

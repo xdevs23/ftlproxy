@@ -4,15 +4,20 @@
 
 use core::num::NonZeroU32;
 
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
 use ftlproxy_core::walk::{
     Backing, Binding, BoundObject, CallerSpan, Dir, DriverQueueState, MemoryObject, Name,
-    Residence, Rule, Signal, SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk,
+    RecordList, Residence, Rule, Signal, SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk,
 };
 use ftlproxy_wire::Errno;
 
 use crate::uapi::{
-    GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, QueueCreate, QueueDestroy, SYNC_SIGNAL,
-    SYNC_USER_FENCE, Submit, SyncEntry, VA_OP_MAP, VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va, VaOp,
+    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, PointerGroup, PointerItem,
+    PointerTree, QueueCreate, QueueDestroy, RECORD_KIND_BATCH, RECORD_KIND_SIGNAL,
+    RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn, RecordSubmitOut, SYNC_SIGNAL, SYNC_USER_FENCE,
+    Submit, SubmitRecord, SyncEntry, SyncPoint, UnionOp, UnionOpIn, UnionOpOut, VA_OP_MAP,
+    VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va, VaOp,
 };
 
 /// Why the stand-in driver refuses a call.
@@ -26,6 +31,8 @@ pub enum Refusal {
     UserFenceWait,
     /// The point 0 of a timeline.
     TimelinePoint,
+    /// A record kind that the driver does not know.
+    UnknownRecord,
 }
 
 impl Rule for Refusal {}
@@ -234,6 +241,225 @@ impl Syncs for SyncWalk {
 
     fn check(_: &SyncEntry, _: SubmittedWork) -> Result<(), &'static dyn Rule> {
         Ok(())
+    }
+}
+
+struct UnionOpOutWalk;
+
+impl Walk for UnionOpOutWalk {
+    type Struct = UnionOpOut;
+
+    fn walk<V: Visitor>(s: &mut UnionOpOut, v: &mut V) -> Result<(), V::Error> {
+        v.scalar(&mut s.result_id)?;
+        v.scalar(&mut s.status)?;
+        v.scalar(&mut s.sequence)
+    }
+}
+
+pub(crate) struct UnionOpWalk;
+
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct UnionOpSplit {
+    out: UnionOpOut,
+    tail: [u64; 3],
+}
+
+impl Walk for UnionOpWalk {
+    type Struct = UnionOp;
+
+    fn walk<V: Visitor>(s: &mut UnionOp, v: &mut V) -> Result<(), V::Error> {
+        let split: &mut UnionOpSplit = zerocopy::transmute_mut!(s);
+        v.returned::<UnionOpOutWalk>(&mut split.out)?;
+        let input: &mut UnionOpIn = zerocopy::transmute_mut!(s);
+        v.names(&mut input.handle, Name::Object)?;
+        v.must_be_zero(&input.must_be_zero)?;
+        v.blob(&mut input.data_ptr, input.data_len, Dir::In)?;
+        v.scalar(&mut input.data_len)?;
+        v.names(&mut input.tail_handle, Name::Object)?;
+        v.blob(&mut input.tail_ptr, input.tail_len, Dir::In)?;
+        v.scalar(&mut input.tail_len)?;
+        v.reserved(&input.pad)
+    }
+}
+
+pub(crate) struct PointerTreeWalk;
+
+impl Walk for PointerTreeWalk {
+    type Struct = PointerTree;
+
+    fn walk<V: Visitor>(s: &mut PointerTree, v: &mut V) -> Result<(), V::Error> {
+        v.scalar(&mut s.num_groups)?;
+        v.scalar(&mut s.tail_len)?;
+        v.pointers::<PointerGroupWalk>(&mut s.groups, s.num_groups)?;
+        v.blob(&mut s.tail_blob, s.tail_len, Dir::In)
+    }
+}
+
+struct PointerGroupWalk;
+
+impl Walk for PointerGroupWalk {
+    type Struct = PointerGroup;
+
+    fn walk<V: Visitor>(s: &mut PointerGroup, v: &mut V) -> Result<(), V::Error> {
+        v.names(&mut s.handle, Name::Object)?;
+        v.scalar(&mut s.num_items)?;
+        v.array::<PointerItemWalk>(&mut s.items, s.num_items, Dir::In)
+    }
+}
+
+struct PointerItemWalk;
+
+impl Walk for PointerItemWalk {
+    type Struct = PointerItem;
+
+    fn walk<V: Visitor>(s: &mut PointerItem, v: &mut V) -> Result<(), V::Error> {
+        v.scalar(&mut s.tag)?;
+        v.scalar(&mut s.data_len)?;
+        v.blob(&mut s.data, s.data_len, Dir::In)
+    }
+}
+
+struct RecordSubmitOutWalk;
+
+impl Walk for RecordSubmitOutWalk {
+    type Struct = RecordSubmitOut;
+
+    fn walk<V: Visitor>(s: &mut RecordSubmitOut, v: &mut V) -> Result<(), V::Error> {
+        v.scalar(&mut s.seq)
+    }
+}
+
+pub(crate) struct RecordSubmitWalk;
+
+impl Walk for RecordSubmitWalk {
+    type Struct = RecordSubmit;
+
+    fn walk<V: Visitor>(s: &mut RecordSubmit, v: &mut V) -> Result<(), V::Error> {
+        let out: &mut RecordSubmitOut = zerocopy::transmute_mut!(&mut s.bytes[0]);
+        v.returned::<RecordSubmitOutWalk>(out)?;
+        let input: &mut RecordSubmitIn = zerocopy::transmute_mut!(s);
+        let queue = v.queue(input.queue)?;
+        let submitted = SubmittedWork::Exec {
+            queue: input.queue,
+            completion: queue.map(|queue| queue.completion),
+            writes_user_fences: Some(false),
+        };
+        v.names(&mut input.queue, Name::Queue)?;
+        v.record_list::<SubmitRecords>(&mut input.records, &mut input.num_records, submitted)
+    }
+}
+
+struct BatchInfoWalk;
+
+impl Walk for BatchInfoWalk {
+    type Struct = BatchInfo;
+
+    fn walk<V: Visitor>(s: &mut BatchInfo, v: &mut V) -> Result<(), V::Error> {
+        v.names(&mut s.handle, Name::Object)?;
+        v.reserved(&s.pad)?;
+        v.scalar(&mut s.address)
+    }
+}
+
+struct SyncPointWaitWalk;
+
+impl Walk for SyncPointWaitWalk {
+    type Struct = SyncPoint;
+
+    fn walk<V: Visitor>(s: &mut SyncPoint, v: &mut V) -> Result<(), V::Error> {
+        if s.point == 0 {
+            return v.deny(&Refusal::TimelinePoint);
+        }
+        v.syncobj(&mut s.handle, Some(&mut s.point), SyncUse::Wait)?;
+        v.reserved(&s.pad)
+    }
+}
+
+struct SyncPointSignalWalk;
+
+impl Walk for SyncPointSignalWalk {
+    type Struct = SyncPoint;
+
+    fn walk<V: Visitor>(s: &mut SyncPoint, v: &mut V) -> Result<(), V::Error> {
+        if s.point == 0 {
+            return v.deny(&Refusal::TimelinePoint);
+        }
+        v.syncobj(&mut s.handle, Some(&mut s.point), SyncUse::Signal)?;
+        v.reserved(&s.pad)
+    }
+}
+
+/// The record list of [`RecordSubmit`].
+pub struct SubmitRecords;
+
+impl RecordList for SubmitRecords {
+    type Record = SubmitRecord;
+    type WaitEntry = SyncPoint;
+    type SignalEntry = SyncPoint;
+
+    fn is_sync(record: &SubmitRecord) -> bool {
+        matches!(record.kind, RECORD_KIND_WAIT | RECORD_KIND_SIGNAL)
+    }
+
+    fn walk_record<V: Visitor>(
+        record: &mut SubmitRecord,
+        v: &mut V,
+        _: SubmittedWork,
+    ) -> Result<(), V::Error> {
+        v.scalar(&mut record.kind)?;
+        v.scalar(&mut record.count)?;
+        match record.kind {
+            RECORD_KIND_BATCH => {
+                v.array::<BatchInfoWalk>(&mut record.payload, record.count, Dir::In)
+            }
+            RECORD_KIND_WAIT => {
+                v.array::<SyncPointWaitWalk>(&mut record.payload, record.count, Dir::In)
+            }
+            RECORD_KIND_SIGNAL => {
+                v.array::<SyncPointSignalWalk>(&mut record.payload, record.count, Dir::In)
+            }
+            _ => v.deny(&Refusal::UnknownRecord),
+        }
+    }
+
+    fn payload_ptr(record: &mut SubmitRecord) -> &mut u64 {
+        &mut record.payload
+    }
+
+    fn wait_record(count: u32) -> SubmitRecord {
+        SubmitRecord {
+            kind: RECORD_KIND_WAIT,
+            count,
+            payload: 0,
+        }
+    }
+
+    fn wait_entry(queue: u32, point: u64) -> SyncPoint {
+        SyncPoint {
+            handle: queue,
+            pad: 0,
+            point,
+        }
+    }
+
+    fn signal_record(signal: Signal) -> (SubmitRecord, SyncPoint) {
+        let (handle, point) = match signal {
+            Signal::Timeline { handle, point } => (handle, point),
+            Signal::UserFence { value, .. } => (0, value),
+        };
+        (
+            SubmitRecord {
+                kind: RECORD_KIND_SIGNAL,
+                count: 1,
+                payload: 0,
+            },
+            SyncPoint {
+                handle,
+                pad: 0,
+                point,
+            },
+        )
     }
 }
 

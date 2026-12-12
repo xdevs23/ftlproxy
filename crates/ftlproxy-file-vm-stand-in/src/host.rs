@@ -8,6 +8,7 @@ use std::ops::Range as Span;
 use std::sync::Arc;
 
 use ftlproxy_core::driver::Condition;
+use ftlproxy_core::walk::Completion;
 use ftlproxy_host_driver::bind::{
     BindCompletion, BindError, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryBinder,
     MemoryMap, RewrittenBind,
@@ -42,11 +43,45 @@ impl HostDriver for StandIn {
         CountedEngine::Unknown(name.to_owned())
     }
 
-    fn memory_binder(&self, _: &Arc<dyn Node>) -> Result<Box<dyn MemoryBinder>, MemoryBindError> {
+    fn memory_binder(
+        &self,
+        node: &Arc<dyn Node>,
+    ) -> Result<Box<dyn MemoryBinder>, MemoryBindError> {
+        Ok(Box::new(StandInBinder {
+            node: node.clone(),
+            file_vm: self.file_vm,
+        }))
+    }
+
+    fn bind_completion(&self, _: Option<u32>) -> Result<Box<dyn BindCompletion>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn copy_engine(&self, _: &Arc<dyn Node>) -> Result<Option<Box<dyn CopyEngine>>, CopyFailure> {
+        Ok(None)
+    }
+
+    fn sweep(&self, _: &mut SessionCall<'_>) {}
+
+    fn shared_region_size(
+        &self,
+        _: &mut SessionCall<'_>,
+    ) -> Result<Option<NonZeroU64>, RegionSizeError> {
+        Ok(None)
+    }
+}
+
+struct StandInBinder {
+    node: Arc<dyn Node>,
+    file_vm: Option<Completion>,
+}
+
+impl MemoryBinder for StandInBinder {
+    fn bind(&mut self, _: SessionVm, _: &[MemoryMap]) -> Result<(), MemoryBindError> {
         Err(MemoryBindError::NoCoherentMapping)
     }
 
-    fn unbind(&self, node: &dyn Node, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError> {
+    fn unbind(&mut self, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError> {
         if vm != SessionVm::OfFile || self.file_vm.is_none() {
             return Err(BindError::Refused(Errno::EINVAL));
         }
@@ -67,24 +102,7 @@ impl HostDriver for StandIn {
         // SAFETY: an ioctl takes its argument struct by pointer, which no safe call issues. `va`
         // is the struct of the command, and its pointer points to its `num_ops` operations in
         // `ops`, which unmap and lives until after the ioctl returns.
-        unsafe { call(node, IOCTL_VA, &mut va) }.map_err(BindError::Refused)
-    }
-
-    fn bind_completion(&self, _: Option<u32>) -> Result<Box<dyn BindCompletion>, Errno> {
-        Err(Errno::EOPNOTSUPP)
-    }
-
-    fn copy_engine(&self, _: &Arc<dyn Node>) -> Result<Option<Box<dyn CopyEngine>>, CopyFailure> {
-        Ok(None)
-    }
-
-    fn sweep(&self, _: &mut SessionCall<'_>) {}
-
-    fn shared_region_size(
-        &self,
-        _: &mut SessionCall<'_>,
-    ) -> Result<Option<NonZeroU64>, RegionSizeError> {
-        Ok(None)
+        unsafe { call(&*self.node, IOCTL_VA, &mut va) }.map_err(BindError::Refused)
     }
 }
 

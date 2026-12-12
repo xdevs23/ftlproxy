@@ -8,9 +8,12 @@ use core::num::NonZeroU64;
 use ftlproxy_core::walk::{Completion, DriverQueueState, Queue};
 use ftlproxy_file_vm_stand_in::StandIn;
 use ftlproxy_file_vm_stand_in::uapi::{
-    GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE,
-    IOCTL_QUEUE_DESTROY, IOCTL_SUBMIT, IOCTL_VA, QueueCreate, QueueDestroy, SYNC_SIGNAL, Submit,
-    SyncEntry, VA_OP_MAP, VA_OP_UNMAP, Va, VaOp,
+    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE,
+    IOCTL_POINTER_TREE, IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_RECORD_SUBMIT, IOCTL_SUBMIT,
+    IOCTL_UNION_OP, IOCTL_VA, PointerGroup, PointerItem, PointerTree, QueueCreate, QueueDestroy,
+    RECORD_KIND_BATCH, RECORD_KIND_SIGNAL, RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn,
+    RecordSubmitOut, SYNC_SIGNAL, Submit, SubmitRecord, SyncEntry, SyncPoint, UnionOp, UnionOpIn,
+    UnionOpOut, VA_OP_MAP, VA_OP_UNMAP, Va, VaOp,
 };
 use ftlproxy_guest::share::{Exporting, Liveness};
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
@@ -40,6 +43,9 @@ struct StandInHost {
     objects: u32,
     request: Vec<u8>,
     reply: Vec<u8>,
+    fail_next: Option<Errno>,
+    union_out: Option<UnionOpOut>,
+    record_submit_seq: u64,
 }
 
 impl Backend for StandInHost {
@@ -60,12 +66,6 @@ impl Backend for StandInHost {
         };
         let mut args = call.args.to_vec();
         let nr = call.nr;
-        if nr == ioc_nr(IOCTL_GEM_CREATE) {
-            GemCreate::mut_from_bytes(&mut args).unwrap().handle = FIRST_ID + self.objects;
-            self.objects += 1;
-        } else if nr == ioc_nr(IOCTL_QUEUE_CREATE) {
-            QueueCreate::mut_from_bytes(&mut args).unwrap().queue = QUEUE;
-        }
         self.sent.push(Sent {
             nr,
             args: call.args.to_vec(),
@@ -73,13 +73,35 @@ impl Backend for StandInHost {
                 .map(|segment| segment.unwrap().to_vec())
                 .collect(),
         });
-        let fence = (nr == ioc_nr(IOCTL_SUBMIT)).then(|| Fence {
+        let result = if let Some(errno) = self.fail_next.take() {
+            Err(errno)
+        } else {
+            if nr == ioc_nr(IOCTL_GEM_CREATE) {
+                GemCreate::mut_from_bytes(&mut args).unwrap().handle = FIRST_ID + self.objects;
+                self.objects += 1;
+            } else if nr == ioc_nr(IOCTL_QUEUE_CREATE) {
+                QueueCreate::mut_from_bytes(&mut args).unwrap().queue = QUEUE;
+            } else if nr == ioc_nr(IOCTL_UNION_OP)
+                && let Some(out) = self.union_out
+            {
+                args[..size_of::<UnionOpOut>()].copy_from_slice(out.as_bytes());
+            } else if nr == ioc_nr(IOCTL_RECORD_SUBMIT) {
+                let out = RecordSubmitOut {
+                    seq: self.record_submit_seq,
+                };
+                args[..size_of::<RecordSubmitOut>()].copy_from_slice(out.as_bytes());
+            }
+            Ok(&[][..])
+        };
+        let fence = (result.is_ok()
+            && (nr == ioc_nr(IOCTL_SUBMIT) || nr == ioc_nr(IOCTL_RECORD_SUBMIT)))
+        .then(|| Fence {
             queue: queue_id(QUEUE),
             point: NonZeroU64::new(POINT).unwrap(),
         });
         let executed = Executed {
             called: Called {
-                result: Ok(&[][..]),
+                result,
                 args: &args[..],
             },
             fence,
@@ -172,6 +194,12 @@ impl FileVmSetup {
 
     fn write_at_base(&mut self, value: &(impl IntoBytes + Immutable + ?Sized)) {
         self.memory.write(BASE, value.as_bytes()).unwrap();
+    }
+
+    fn write_at(&mut self, offset: u64, value: &(impl IntoBytes + Immutable + ?Sized)) -> u64 {
+        let addr = BASE + offset;
+        self.memory.write(addr, value.as_bytes()).unwrap();
+        addr
     }
 
     fn try_create(&mut self, flags: u32) -> Result<u32, Errno> {
@@ -363,5 +391,377 @@ fn an_object_private_to_the_vm_of_the_file_binds_in_it_and_refuses_export() {
             session: CREATOR,
             object: id(FIRST_ID + 1),
         }))
+    );
+}
+
+#[test]
+fn union_ioctl_preserves_output_arm_on_success_and_restores_all_input_on_failure() {
+    let mut setup = FileVmSetup::new(Some(Completion::Syncobj));
+    let obj_a = setup.create(0);
+    let obj_b = setup.create(0);
+    let data_ptr = setup.write_at(0x100, b"hello");
+    let tail_ptr = setup.write_at(0x200, b"world!");
+
+    let input = UnionOpIn {
+        handle: obj_a,
+        must_be_zero: 0,
+        data_ptr,
+        data_len: 5,
+        tail_handle: obj_b,
+        tail_ptr,
+        tail_len: 6,
+        pad: 0,
+    };
+    let expected_out = UnionOpOut {
+        result_id: 77,
+        status: 0xDEAD_BEEF,
+        sequence: 0x1122_3344_5566_7788,
+    };
+    setup.host.union_out = Some(expected_out);
+
+    let mut arg = UnionOp::read_from_bytes(input.as_bytes()).unwrap();
+    setup.forward(IOCTL_UNION_OP, &mut arg).unwrap();
+
+    let sent = setup.host.sent.last().unwrap();
+    let sent_in = UnionOpIn::read_from_bytes(&sent.args).unwrap();
+    assert_eq!(sent_in.handle, FIRST_ID);
+    assert_eq!(sent_in.tail_handle, FIRST_ID + 1);
+    assert_eq!((sent_in.data_ptr, sent_in.tail_ptr), (0, 0));
+    assert_eq!(sent.segments, [b"hello".to_vec(), b"world!".to_vec()]);
+
+    let out = UnionOpOut::read_from_bytes(&arg.as_bytes()[..size_of::<UnionOpOut>()]).unwrap();
+    assert_eq!(out, expected_out, "output arm bytes are preserved");
+    let after = UnionOpIn::read_from_bytes(arg.as_bytes()).unwrap();
+    assert_eq!(after.data_len, 5);
+    assert_eq!(after.tail_handle, obj_b, "non-overlapping handle restored");
+    assert_eq!(after.tail_ptr, tail_ptr, "non-overlapping pointer restored");
+    assert_eq!(after.tail_len, 6);
+
+    setup.host.fail_next = Some(Errno::EINVAL);
+    let mut failed = UnionOp::read_from_bytes(input.as_bytes()).unwrap();
+    assert_eq!(
+        setup.forward(IOCTL_UNION_OP, &mut failed),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        UnionOpIn::read_from_bytes(failed.as_bytes()).unwrap(),
+        input,
+        "all input fields are restored on failure"
+    );
+}
+
+#[test]
+fn pointer_tree_marshals_nested_segments_depth_first_and_aligns_on_failure() {
+    let mut setup = FileVmSetup::new(Some(Completion::Syncobj));
+    let obj_a = setup.create(0);
+    let obj_b = setup.create(0);
+
+    let blob0 = setup.write_at(0x100, b"abc");
+    let blob1 = setup.write_at(0x120, b"de");
+    let blob2 = setup.write_at(0x140, b"fghij");
+    let tail = setup.write_at(0x160, b"tail");
+
+    let items0 = setup.write_at(
+        0x200,
+        &[
+            PointerItem {
+                tag: 1,
+                data_len: 3,
+                data: blob0,
+            },
+            PointerItem {
+                tag: 2,
+                data_len: 2,
+                data: blob1,
+            },
+        ],
+    );
+    let items1 = setup.write_at(
+        0x280,
+        &[PointerItem {
+            tag: 3,
+            data_len: 5,
+            data: blob2,
+        }],
+    );
+    let group0 = setup.write_at(
+        0x300,
+        &PointerGroup {
+            handle: obj_a,
+            num_items: 2,
+            items: items0,
+        },
+    );
+    let group1 = setup.write_at(
+        0x340,
+        &PointerGroup {
+            handle: obj_b,
+            num_items: 1,
+            items: items1,
+        },
+    );
+    let groups_ptr = setup.write_at(0x380, &[group0, group1]);
+
+    let original = PointerTree {
+        num_groups: 2,
+        tail_len: 4,
+        groups: groups_ptr,
+        tail_blob: tail,
+    };
+    let mut tree = original;
+    setup.forward(IOCTL_POINTER_TREE, &mut tree).unwrap();
+    assert_eq!(tree, original, "pointers restored on success");
+
+    let sent = setup.host.sent.last().unwrap();
+    let sent_tree = PointerTree::read_from_bytes(&sent.args).unwrap();
+    assert_eq!((sent_tree.groups, sent_tree.tail_blob), (0, 0));
+    assert_eq!(sent.segments.len(), 7);
+    let sent_groups = <[PointerGroup; 2]>::read_from_bytes(&sent.segments[0]).unwrap();
+    assert_eq!(
+        sent_groups,
+        [
+            PointerGroup {
+                handle: FIRST_ID,
+                num_items: 2,
+                items: 0,
+            },
+            PointerGroup {
+                handle: FIRST_ID + 1,
+                num_items: 1,
+                items: 0,
+            },
+        ]
+    );
+    let sent_items0 = <[PointerItem; 2]>::read_from_bytes(&sent.segments[1]).unwrap();
+    assert_eq!((sent_items0[0].tag, sent_items0[0].data), (1, 0));
+    assert_eq!((sent_items0[1].tag, sent_items0[1].data), (2, 0));
+    assert_eq!(sent.segments[2], b"abc");
+    assert_eq!(sent.segments[3], b"de");
+    let sent_items1 = <[PointerItem; 1]>::read_from_bytes(&sent.segments[4]).unwrap();
+    assert_eq!((sent_items1[0].tag, sent_items1[0].data), (3, 0));
+    assert_eq!(sent.segments[5], b"fghij");
+    assert_eq!(sent.segments[6], b"tail");
+
+    setup.host.fail_next = Some(Errno::ENOMEM);
+    let mut failed = original;
+    assert_eq!(
+        setup.forward(IOCTL_POINTER_TREE, &mut failed),
+        Err(Errno::ENOMEM)
+    );
+    assert_eq!(
+        failed, original,
+        "pointers restored and nested segments consumed cleanly on failure"
+    );
+}
+
+fn write_record_submit_records(setup: &mut FileVmSetup, obj: u32) -> (u64, u64) {
+    let batch_ptr = setup.write_at(
+        0x100,
+        &[BatchInfo {
+            handle: obj,
+            pad: 0,
+            address: 0x10_0000,
+        }],
+    );
+    let waits_ptr = setup.write_at(
+        0x140,
+        &[
+            SyncPoint {
+                handle: 10,
+                pad: 0,
+                point: 4,
+            },
+            SyncPoint {
+                handle: 11,
+                pad: 0,
+                point: 5,
+            },
+            SyncPoint {
+                handle: 12,
+                pad: 0,
+                point: 6,
+            },
+        ],
+    );
+    let signal_ptr = setup.write_at(
+        0x1C0,
+        &[SyncPoint {
+            handle: 20,
+            pad: 0,
+            point: 1,
+        }],
+    );
+
+    let rec0 = setup.write_at(
+        0x200,
+        &SubmitRecord {
+            kind: RECORD_KIND_BATCH,
+            count: 1,
+            payload: batch_ptr,
+        },
+    );
+    let rec1 = setup.write_at(
+        0x220,
+        &SubmitRecord {
+            kind: RECORD_KIND_WAIT,
+            count: 3,
+            payload: waits_ptr,
+        },
+    );
+    let rec2 = setup.write_at(
+        0x240,
+        &SubmitRecord {
+            kind: RECORD_KIND_SIGNAL,
+            count: 1,
+            payload: signal_ptr,
+        },
+    );
+    let table_ptr = setup.write_at(0x280, &[rec0, rec1, rec2]);
+    let signal_only_table = setup.write_at(0x2C0, &[rec2]);
+    (table_ptr, signal_only_table)
+}
+
+#[test]
+fn record_list_exec_handles_syncs_collects_all_waits_and_preserves_union_output() {
+    let mut setup = FileVmSetup::new(Some(Completion::Syncobj));
+    let queue = setup.queue().unwrap();
+    let obj = setup.create(0);
+
+    assert_eq!(
+        setup.file.pending.insert(
+            11,
+            Fence {
+                queue: queue_id(7),
+                point: NonZeroU64::new(3).unwrap(),
+            },
+        ),
+        None
+    );
+    assert_eq!(
+        setup.file.pending.insert(
+            12,
+            Fence {
+                queue: queue_id(8),
+                point: NonZeroU64::new(9).unwrap(),
+            },
+        ),
+        None
+    );
+
+    let (table_ptr, _) = write_record_submit_records(&mut setup, obj);
+    let seq = 0x0000_0009_0000_0042;
+    setup.host.record_submit_seq = seq;
+
+    let input = RecordSubmitIn {
+        queue,
+        num_records: 3,
+        records: table_ptr,
+    };
+    let mut arg = RecordSubmit::read_from_bytes(input.as_bytes()).unwrap();
+    setup.forward(IOCTL_RECORD_SUBMIT, &mut arg).unwrap();
+
+    let sent = setup.host.sent.last().unwrap();
+    let sent_in = RecordSubmitIn::read_from_bytes(&sent.args).unwrap();
+    assert_eq!(
+        (sent_in.queue, sent_in.num_records, sent_in.records),
+        (queue, 2, 0)
+    );
+    assert_eq!(sent.segments.len(), 3);
+    let sent_recs = <[SubmitRecord; 2]>::read_from_bytes(&sent.segments[0]).unwrap();
+    assert_eq!(
+        sent_recs,
+        [
+            SubmitRecord {
+                kind: RECORD_KIND_BATCH,
+                count: 1,
+                payload: 0,
+            },
+            SubmitRecord {
+                kind: RECORD_KIND_WAIT,
+                count: 2,
+                payload: 0,
+            },
+        ]
+    );
+    let sent_batch = <[BatchInfo; 1]>::read_from_bytes(&sent.segments[1]).unwrap();
+    assert_eq!(sent_batch[0].handle, FIRST_ID);
+    let sent_waits = <[SyncPoint; 2]>::read_from_bytes(&sent.segments[2]).unwrap();
+    assert_eq!(
+        sent_waits,
+        [
+            SyncPoint {
+                handle: 7,
+                pad: 0,
+                point: 3,
+            },
+            SyncPoint {
+                handle: 8,
+                pad: 0,
+                point: 9,
+            },
+        ]
+    );
+    assert_eq!(setup.file.waited, [(10, Some(4))]);
+    assert_eq!(setup.file.signalled, [(20, Some(1))]);
+    assert_eq!(
+        setup.file.signalled_with,
+        Some(Submitted::Running {
+            session: CREATOR,
+            fence: Fence {
+                queue: queue_id(QUEUE),
+                point: NonZeroU64::new(POINT).unwrap(),
+            },
+        })
+    );
+
+    let out = RecordSubmitOut::read_from_bytes(&arg.as_bytes()[..8]).unwrap();
+    assert_eq!(out.seq, seq, "union output scalar preserved");
+    let after = RecordSubmitIn::read_from_bytes(arg.as_bytes()).unwrap();
+    assert_eq!(after.records, table_ptr, "non-overlapping pointer restored");
+}
+
+#[test]
+fn record_list_exec_handles_all_sync_submission_and_restores_input_on_failure() {
+    let mut setup = FileVmSetup::new(Some(Completion::Syncobj));
+    let queue = setup.queue().unwrap();
+    let obj = setup.create(0);
+    let (table_ptr, signal_only_table) = write_record_submit_records(&mut setup, obj);
+
+    let seq = 0x0000_0005_0000_0099;
+    setup.host.record_submit_seq = seq;
+    let signal_only_in = RecordSubmitIn {
+        queue,
+        num_records: 1,
+        records: signal_only_table,
+    };
+    let mut signal_only = RecordSubmit::read_from_bytes(signal_only_in.as_bytes()).unwrap();
+    setup
+        .forward(IOCTL_RECORD_SUBMIT, &mut signal_only)
+        .unwrap();
+    let sent = setup.host.sent.last().unwrap();
+    assert_eq!(sent.segments, Vec::<Vec<u8>>::new());
+    let out = RecordSubmitOut::read_from_bytes(&signal_only.as_bytes()[..8]).unwrap();
+    assert_eq!(out.seq, seq);
+    assert_eq!(
+        RecordSubmitIn::read_from_bytes(signal_only.as_bytes())
+            .unwrap()
+            .records,
+        signal_only_table
+    );
+
+    setup.host.fail_next = Some(Errno::ENOMEM);
+    let input = RecordSubmitIn {
+        queue,
+        num_records: 3,
+        records: table_ptr,
+    };
+    let mut failed = RecordSubmit::read_from_bytes(input.as_bytes()).unwrap();
+    assert_eq!(
+        setup.forward(IOCTL_RECORD_SUBMIT, &mut failed),
+        Err(Errno::ENOMEM)
+    );
+    assert_eq!(
+        RecordSubmitIn::read_from_bytes(failed.as_bytes()).unwrap(),
+        input
     );
 }

@@ -38,14 +38,7 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let state = &mut self.state;
-        let binder: &dyn MemoryBinder = match &mut state.binder {
-            Some(binder) => &**binder,
-            unopened @ None => {
-                let opened = self.vendor.memory_binder(&state.node);
-                &**unopened.insert(opened.map_err(MemoryError::Bind)?)
-            }
-        };
-        match binder.bind(id, &maps) {
+        match state.memory.bind(id, &maps) {
             Ok(()) => state.memory.record(id, runs),
             Err(MemoryBindError::Bind(BindError::Unfinished(_))) => {
                 state.memory.retain_unknown(id, runs);
@@ -104,7 +97,7 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
         let id = self.vm(vm)?;
         let span = whole_pages(addr, len, self.state.page).ok_or(MemoryError::UnbindRange)?;
         let state = &mut self.state;
-        let unbound = self.vendor.unbind(&*state.node, id, slice::from_ref(&span));
+        let unbound = state.memory.unbind(id, slice::from_ref(&span));
         if unbound.is_ok() {
             state.memory.release(id, &span);
         }
@@ -183,12 +176,13 @@ impl Mapped for ProcessMapping {
 }
 
 pub(super) struct BoundMemory {
-    unbind: Box<UnbindSpans>,
+    open: Box<OpenBinder>,
+    binder: Option<Box<dyn MemoryBinder>>,
     vms: HashMap<SessionVm, BTreeMap<u64, BoundRun>>,
     unknown: HashMap<SessionVm, Vec<MemoryRun>>,
 }
 
-type UnbindSpans = dyn Fn(SessionVm, &[Span<u64>]) -> Result<(), BindError> + Send;
+type OpenBinder = dyn Fn() -> Result<Box<dyn MemoryBinder>, MemoryBindError> + Send;
 
 struct BoundRun {
     end: u64,
@@ -198,10 +192,31 @@ struct BoundRun {
 impl BoundMemory {
     pub(super) fn new<V: HostVendorDriver>(vendor: V, node: Arc<dyn Node>) -> BoundMemory {
         BoundMemory {
-            unbind: Box::new(move |vm, spans| vendor.unbind(&*node, vm, spans)),
+            open: Box::new(move || vendor.memory_binder(&node)),
+            binder: None,
             vms: HashMap::new(),
             unknown: HashMap::new(),
         }
+    }
+
+    fn binder(&mut self) -> Result<&mut dyn MemoryBinder, MemoryBindError> {
+        match &mut self.binder {
+            Some(binder) => Ok(&mut **binder),
+            unopened @ None => Ok(&mut **unopened.insert((self.open)()?)),
+        }
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        vm: SessionVm,
+        maps: &[MemoryMap],
+    ) -> Result<(), MemoryBindError> {
+        self.binder()?.bind(vm, maps)
+    }
+
+    pub(super) fn unbind(&mut self, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError> {
+        let binder = self.binder().map_err(unbind_open_error)?;
+        binder.unbind(vm, spans)
     }
 
     pub(super) fn record(&mut self, vm: SessionVm, runs: Vec<MemoryRun>) {
@@ -268,33 +283,45 @@ impl Drop for BoundMemory {
         let vms = mem::take(&mut self.vms).into_iter();
         for (vm, ranges) in vms {
             let runs = unknown.remove(&vm).unwrap_or_default();
-            unbind_at_drop(&self.unbind, vm, ranges, runs);
+            self.unbind_at_drop(vm, ranges, runs);
         }
         for (vm, runs) in unknown {
-            unbind_at_drop(&self.unbind, vm, BTreeMap::new(), runs);
+            self.unbind_at_drop(vm, BTreeMap::new(), runs);
         }
     }
 }
 
-fn unbind_at_drop(
-    unbind: &UnbindSpans,
-    vm: SessionVm,
-    ranges: BTreeMap<u64, BoundRun>,
-    runs: Vec<MemoryRun>,
-) {
-    let mut spans: Vec<_> = (ranges.iter())
-        .map(|(&start, run)| start..run.end)
-        .collect();
-    spans.extend(runs.iter().map(|run| run.addr..run.addr + run.len as u64));
-    if spans.is_empty() {
-        return;
+impl BoundMemory {
+    fn unbind_at_drop(
+        &mut self,
+        vm: SessionVm,
+        ranges: BTreeMap<u64, BoundRun>,
+        runs: Vec<MemoryRun>,
+    ) {
+        let mut spans: Vec<_> = (ranges.iter())
+            .map(|(&start, run)| start..run.end)
+            .collect();
+        spans.extend(runs.iter().map(|run| run.addr..run.addr + run.len as u64));
+        if spans.is_empty() {
+            return;
+        }
+        if self.unbind(vm, &spans).is_err() {
+            for run in ranges.into_values() {
+                mem::forget(run.memory);
+            }
+            for run in runs {
+                mem::forget(run.memory);
+            }
+        }
     }
-    if unbind(vm, &spans).is_err() {
-        for run in ranges.into_values() {
-            mem::forget(run.memory);
-        }
-        for run in runs {
-            mem::forget(run.memory);
-        }
+}
+
+fn unbind_open_error(error: MemoryBindError) -> BindError {
+    match error {
+        MemoryBindError::Bind(error) => error,
+        MemoryBindError::NoCoherentMapping => BindError::Refused(Errno::EOPNOTSUPP),
+        MemoryBindError::DeviceQuery(errno) => BindError::Refused(errno),
+        MemoryBindError::UnknownDevice(_) => BindError::Refused(Errno::ENODEV),
+        MemoryBindError::Unreachable => BindError::Refused(Errno::EFAULT),
     }
 }

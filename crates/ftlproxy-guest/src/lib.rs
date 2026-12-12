@@ -211,6 +211,7 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         intents,
         rewrite,
         bracket,
+        sent_args: &sent,
         segments: &mut segments,
     };
     let result = finish(driver, file, memory, facts, nr, args, returned);
@@ -227,6 +228,7 @@ struct Returned<'r> {
     intents: Intents,
     rewrite: Option<&'static Rewrite>,
     bracket: Option<Bracket>,
+    sent_args: &'r [u8],
     segments: &'r mut [u8],
 }
 
@@ -246,6 +248,7 @@ fn finish<D: Driver, F: File, M: UserMemory>(
         intents,
         rewrite,
         bracket,
+        sent_args,
         segments,
     } = returned;
     let mut result = called.result.as_deref_mut().ok();
@@ -268,7 +271,15 @@ fn finish<D: Driver, F: File, M: UserMemory>(
         .ok_or(Errno::EINVAL)?;
     let result = result.map(Segments::new);
     let page_size = facts.page_size();
-    let mut unmarshaller = Unmarshal::new(memory, file, page_size, called.args, result, segments);
+    let mut unmarshaller = Unmarshal::new(
+        memory,
+        file,
+        page_size,
+        sent_args,
+        called.args,
+        result,
+        segments,
+    );
     unmarshal
         .walk(args, &mut unmarshaller)
         .map_err(|error| error.or_size(Errno::EIO))?;

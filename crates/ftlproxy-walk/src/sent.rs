@@ -5,9 +5,9 @@
 //! and a visitor of the sent call passes over them one after the other. The functions here are
 //! the bodies of the methods of [`Visitor`] for the pointer fields of such a visitor.
 
-use ftlproxy_core::walk::{Dir, Visitor, Walk};
+use ftlproxy_core::walk::{Dir, RecordList, SubmittedWork, Visitor, Walk};
 
-use crate::walk_each;
+use crate::{walk_each, walk_each_record};
 
 /// A visitor of a call as the caller sent it, which finds the bytes behind each pointer whose
 /// bytes the callee reads in the next segment of the call.
@@ -50,6 +50,14 @@ pub fn array<'a, W: Walk, V: SentSegments<'a>>(
 
 /// # Errors
 ///
+/// Fails with the error of `v` when the call does not have a segment left, when the segment is
+/// not a whole number of structs, or when `v` stops the walk of a struct.
+pub fn pointers<'a, W: Walk, V: SentSegments<'a>>(v: &mut V, count: u32) -> Result<(), V::Error> {
+    array::<W, V>(v, count, Dir::In)
+}
+
+/// # Errors
+///
 /// Fails with the error of `v` when the call does not have a segment left.
 pub fn chain<'a, V: SentSegments<'a>>(v: &mut V) -> Result<(), V::Error> {
     v.next_segment().map(drop)
@@ -66,4 +74,21 @@ pub fn syncs<'a, V: SentSegments<'a>>(
         return Ok(None);
     }
     v.next_segment().map(Some)
+}
+
+/// # Errors
+///
+/// Fails with the error of `v` when the call does not have a segment left, when the segment is
+/// not a whole number of records, or when `v` stops the walk of a record.
+pub fn record_list<'a, R: RecordList, V: SentSegments<'a>>(
+    v: &mut V,
+    count: u32,
+    work: SubmittedWork,
+) -> Result<(), V::Error> {
+    if count != 0 {
+        let records = v.next_segment()?;
+        walk_each_record::<R, V>(records, v, work)
+            .map_err(|error| error.or_size(V::not_structs()))?;
+    }
+    Ok(())
 }

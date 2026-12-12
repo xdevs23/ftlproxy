@@ -19,11 +19,15 @@ use ftlproxy_wire::session::ObjectId;
 use zerocopy::IntoBytes;
 
 use uapi::{
-    GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_SUBMIT, IOCTL_VA,
+    GemCreate, IOCTL_GEM_CREATE, IOCTL_POINTER_TREE, IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY,
+    IOCTL_RECORD_SUBMIT, IOCTL_SUBMIT, IOCTL_UNION_OP, IOCTL_VA,
 };
-use walks::{GemCreateWalk, QueueCreateWalk, QueueDestroyWalk, SubmitWalk, VaWalk};
+use walks::{
+    GemCreateWalk, PointerTreeWalk, QueueCreateWalk, QueueDestroyWalk, RecordSubmitWalk,
+    SubmitWalk, UnionOpWalk, VaWalk,
+};
 
-pub use walks::{Refusal, SyncWalk};
+pub use walks::{Refusal, SubmitRecords, SyncWalk};
 
 mod host;
 pub mod uapi;
@@ -45,12 +49,15 @@ impl StandIn {
     }
 }
 
-const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; 5] = ftlproxy_uapi::index_ioctls(&[
+const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; 8] = ftlproxy_uapi::index_ioctls(&[
     ftlproxy_uapi::Ioctl::new(IOCTL_GEM_CREATE, c"GEM_CREATE"),
     ftlproxy_uapi::Ioctl::new(IOCTL_QUEUE_CREATE, c"QUEUE_CREATE"),
     ftlproxy_uapi::Ioctl::new(IOCTL_QUEUE_DESTROY, c"QUEUE_DESTROY"),
     ftlproxy_uapi::Ioctl::new(IOCTL_VA, c"VA"),
     ftlproxy_uapi::Ioctl::new(IOCTL_SUBMIT, c"SUBMIT"),
+    ftlproxy_uapi::Ioctl::new(IOCTL_UNION_OP, c"UNION_OP"),
+    ftlproxy_uapi::Ioctl::new(IOCTL_POINTER_TREE, c"POINTER_TREE"),
+    ftlproxy_uapi::Ioctl::new(IOCTL_RECORD_SUBMIT, c"RECORD_SUBMIT"),
 ]);
 
 impl Registry for StandIn {
@@ -62,6 +69,9 @@ impl Registry for StandIn {
             Ioctl::new::<QueueDestroyWalk, IOCTL_QUEUE_DESTROY>(),
             Ioctl::new::<VaWalk, IOCTL_VA>(),
             Ioctl::new::<SubmitWalk, IOCTL_SUBMIT>(),
+            Ioctl::new::<UnionOpWalk, IOCTL_UNION_OP>(),
+            Ioctl::new::<PointerTreeWalk, IOCTL_POINTER_TREE>(),
+            Ioctl::new::<RecordSubmitWalk, IOCTL_RECORD_SUBMIT>(),
         ]
         .into_iter()
         .find(|ioctl| ioctl.nr() == nr)

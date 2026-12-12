@@ -44,6 +44,60 @@ fn a_counterpart_receives_fields_at_their_offsets() {
     assert_eq!((other.count, other.data, other.handle), (9, 0x1000, 9));
 }
 
+#[test]
+fn a_held_span_in_a_counterpart_blocks_overlapping_copies_and_keeps_set_unconditional() {
+    let src = [0x11u8; 16];
+    let mut dst = [0xAAu8; 16];
+    let mut counterpart = Counterpart::new(&mut dst);
+    counterpart.place(&src);
+    let mid: &[u8; 4] = src[4..8].try_into().unwrap();
+    counterpart.hold(mid).unwrap();
+    assert_eq!(counterpart.hold(mid), None, "a second hold fails");
+
+    let full: &[u8; 4] = src[4..8].try_into().unwrap();
+    counterpart.copy(full).unwrap();
+    assert_eq!(counterpart.bytes(), &[0xAA; 16]);
+
+    let left_overlap: &[u8; 4] = src[2..6].try_into().unwrap();
+    counterpart.copy(left_overlap).unwrap();
+    assert_eq!(
+        &counterpart.bytes()[..8],
+        &[0xAA, 0xAA, 0x11, 0x11, 0xAA, 0xAA, 0xAA, 0xAA]
+    );
+
+    let right_overlap: &[u8; 4] = src[6..10].try_into().unwrap();
+    counterpart.copy(right_overlap).unwrap();
+    assert_eq!(
+        &counterpart.bytes()[4..12],
+        &[0xAA, 0xAA, 0xAA, 0xAA, 0x11, 0x11, 0xAA, 0xAA]
+    );
+
+    let before: &[u8; 2] = src[0..2].try_into().unwrap();
+    let after: &[u8; 2] = src[14..16].try_into().unwrap();
+    counterpart.copy(before).unwrap();
+    counterpart.copy(after).unwrap();
+    assert_eq!(&counterpart.bytes()[0..2], &[0x11, 0x11]);
+    assert_eq!(&counterpart.bytes()[14..16], &[0x11, 0x11]);
+
+    let spanning: &[u8; 12] = src[2..14].try_into().unwrap();
+    counterpart.copy(spanning).unwrap();
+    assert_eq!(&counterpart.bytes()[4..8], &[0xAA, 0xAA, 0xAA, 0xAA]);
+    assert_eq!(&counterpart.bytes()[8..14], &[0x11; 6]);
+
+    counterpart.set(4, &0x4433_2211u32).unwrap();
+    assert_eq!(&counterpart.bytes()[4..8], &[0x11, 0x22, 0x33, 0x44]);
+}
+
+#[test]
+fn holding_outside_a_counterpart_fails() {
+    let src = [0u8; 16];
+    let mut dst = [0u8; 8];
+    let mut counterpart = Counterpart::new(&mut dst);
+    counterpart.place(&src);
+    let tail: &[u8; 8] = src[8..16].try_into().unwrap();
+    assert_eq!(counterpart.hold(tail), None);
+}
+
 struct ReportedToyWalk;
 
 impl Walk for ReportedToyWalk {

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use ftlproxy_host_driver::bind::BindError;
+use ftlproxy_wire::session::SessionVm;
+
+use crate::bind::created_vm;
+
 use super::*;
 
 #[test]

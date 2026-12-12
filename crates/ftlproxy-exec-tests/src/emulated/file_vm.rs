@@ -11,13 +11,13 @@ use ftlproxy_executor::{
 use ftlproxy_file_vm_stand_in::StandIn;
 use ftlproxy_file_vm_stand_in::uapi::{
     GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE,
-    IOCTL_VA, QueueCreate, VA_OP_MAP, VA_OP_UNMAP, Va, VaOp,
+    IOCTL_UNION_OP, IOCTL_VA, QueueCreate, UnionOp, UnionOpIn, VA_OP_MAP, VA_OP_UNMAP, Va, VaOp,
 };
 use ftlproxy_uapi::ioc_nr;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::segment;
 use ftlproxy_wire::session::{ObjectId, SessionVm};
-use zerocopy::IntoBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::{PAGE, call, call_for_effect, page, synthetic_snapshot_without_calls};
 
@@ -119,4 +119,23 @@ fn an_object_private_to_the_vm_of_the_file_binds_in_it_and_refuses_export() {
         session.export(ObjectId::new(private).unwrap()),
         Err(CallError::Refused(Errno::EPERM))
     ));
+}
+
+#[test]
+fn an_emulation_refuses_union_returned_outputs_instead_of_faking_them() {
+    let mut session = session(Some(Completion::Syncobj));
+    let obj = create(&mut *session);
+    let input = UnionOpIn {
+        handle: obj,
+        must_be_zero: 0,
+        data_ptr: 0,
+        data_len: 0,
+        tail_handle: obj,
+        tail_ptr: 0,
+        tail_len: 0,
+        pad: 0,
+    };
+    let arg = UnionOp::read_from_bytes(input.as_bytes()).unwrap();
+    let result = call(&mut *session, ioc_nr(IOCTL_UNION_OP), &arg, &[]);
+    assert_eq!(result, Err(Errno::EOPNOTSUPP));
 }

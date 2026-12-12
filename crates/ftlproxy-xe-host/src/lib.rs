@@ -2,14 +2,12 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::ops::Range as Span;
 use std::sync::Arc;
 
 use ftlproxy_core::EngineClass;
 use ftlproxy_core::driver::Condition;
 use ftlproxy_host_driver::bind::{
-    BindCompletion, BindError, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryBinder,
-    RewrittenBind,
+    BindCompletion, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryBinder, RewrittenBind,
 };
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
 use ftlproxy_host_driver::region::RegionSizeError;
@@ -18,10 +16,9 @@ use ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait, call};
 use ftlproxy_log::{CountedClass, CountedEngine};
 use ftlproxy_uapi_xe::{DRM_IOCTL_XE_GEM_MMAP_OFFSET, DrmXeGemMmapOffset};
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::SessionVm;
 use serde_json::Value;
 
-use bind::{BindFence, BindReturn, ObjectOp, UserptrBinder, created_vm};
+use bind::{BindFence, UserptrBinder};
 use wait::Waiting;
 
 mod bind;
@@ -81,12 +78,7 @@ impl HostDriver for XeHost {
         &self,
         node: &Arc<dyn Node>,
     ) -> Result<Box<dyn MemoryBinder>, MemoryBindError> {
-        Ok(Box::new(UserptrBinder::open(node)?))
-    }
-
-    fn unbind(&self, node: &dyn Node, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError> {
-        let ops: Vec<_> = spans.iter().map(ObjectOp::unmap).collect();
-        bind::bind_objects(node, created_vm(vm)?, &ops, BindReturn::Waited)
+        Ok(Box::new(UserptrBinder::new(node)))
     }
 
     fn bind_completion(&self, queue: Option<u32>) -> Result<Box<dyn BindCompletion>, Errno> {

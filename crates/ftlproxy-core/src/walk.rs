@@ -35,5 +35,7 @@ pub use partial::PartialVisitor;
 pub use registry::{Ioctl, Operation, Registry, WalkError};
 pub use report::{Fit, Report};
 pub use rule::{LengthOverflow, Rule};
-pub use submit::{Completion, DriverQueueState, Queue, Signal, SubmittedWork, SyncUse, Syncs};
+pub use submit::{
+    Completion, DriverQueueState, Queue, RecordList, Signal, SubmittedWork, SyncUse, Syncs,
+};
 pub use visitor::Visitor;

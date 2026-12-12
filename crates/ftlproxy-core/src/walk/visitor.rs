@@ -6,7 +6,8 @@ use crate::EngineClass;
 
 use super::{
     Binding, BoundObject, CallerSpan, Completion, Dir, Feature, Field, LengthOverflow, Link,
-    MemoryObject, Name, Queue, Report, Rule, SubmittedWork, SyncUse, Syncs, VmRef, Walk,
+    MemoryObject, Name, Queue, RecordList, Report, Rule, SubmittedWork, SyncUse, Syncs, VmRef,
+    Walk,
 };
 
 /// The logic of one side, applied to every field a walk hands it.
@@ -19,6 +20,17 @@ pub trait Visitor: Sized {
     /// Fails with the error of the visitor.
     fn args<W: Walk>(&mut self, s: &mut W::Struct) -> Result<(), Self::Error> {
         W::walk(s, self)
+    }
+
+    /// Walks the output arm that the callee writes into the argument struct once the call succeeds,
+    /// for a union argument struct where output bytes overlap input fields. A walk calls this before
+    /// walking the input fields.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the visitor.
+    fn returned<W: Walk>(&mut self, out: &mut W::Struct) -> Result<(), Self::Error> {
+        W::walk(out, self)
     }
 
     /// # Errors
@@ -61,6 +73,13 @@ pub trait Visitor: Sized {
     /// Fails with the error of the visitor.
     fn array<W: Walk>(&mut self, ptr: &mut u64, count: u32, dir: Dir) -> Result<(), Self::Error>;
 
+    /// An input array of `count` user pointers, each pointing to one `W::Struct`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the visitor.
+    fn pointers<W: Walk>(&mut self, ptr: &mut u64, count: u32) -> Result<(), Self::Error>;
+
     /// # Errors
     ///
     /// Fails with the error of the visitor.
@@ -70,6 +89,18 @@ pub trait Visitor: Sized {
     ///
     /// Fails with the error of the visitor.
     fn syncs<S: Syncs>(
+        &mut self,
+        ptr: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), Self::Error>;
+
+    /// A submission whose arguments are an input pointer-array of tagged records.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the visitor.
+    fn record_list<R: RecordList>(
         &mut self,
         ptr: &mut u64,
         count: &mut u32,

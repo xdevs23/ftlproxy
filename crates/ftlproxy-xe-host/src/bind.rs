@@ -228,29 +228,44 @@ impl BindCompletion for BindFence {
 
 pub(crate) struct UserptrBinder {
     node: Arc<dyn Node>,
-    pat_index: u16,
+    pat_index: Option<u16>,
 }
 
 impl UserptrBinder {
-    pub(crate) fn open(node: &Arc<dyn Node>) -> Result<UserptrBinder, MemoryBindError> {
-        let gts = device_query(&**node, DRM_XE_DEVICE_QUERY_GT_LIST)
-            .map_err(MemoryBindError::DeviceQuery)?;
-        Ok(UserptrBinder {
+    pub(crate) fn new(node: &Arc<dyn Node>) -> UserptrBinder {
+        UserptrBinder {
             node: node.clone(),
-            pat_index: coherent_pat(&gts).map_err(MemoryBindError::UnknownDevice)?,
-        })
+            pat_index: None,
+        }
+    }
+
+    fn pat_index(&mut self) -> Result<u16, MemoryBindError> {
+        if let Some(pat_index) = self.pat_index {
+            return Ok(pat_index);
+        }
+        let gts = device_query(&*self.node, DRM_XE_DEVICE_QUERY_GT_LIST)
+            .map_err(MemoryBindError::DeviceQuery)?;
+        let pat_index = coherent_pat(&gts).map_err(MemoryBindError::UnknownDevice)?;
+        self.pat_index = Some(pat_index);
+        Ok(pat_index)
     }
 }
 
 impl MemoryBinder for UserptrBinder {
-    fn bind(&self, vm: SessionVm, maps: &[MemoryMap]) -> Result<(), MemoryBindError> {
+    fn bind(&mut self, vm: SessionVm, maps: &[MemoryMap]) -> Result<(), MemoryBindError> {
         let vm = created_vm(vm).map_err(MemoryBindError::Bind)?;
+        let pat_index = self.pat_index()?;
         let ops: Vec<_> = (maps.iter())
-            .map(|map| BindOp::map_memory(map, self.pat_index))
+            .map(|map| BindOp::map_memory(map, pat_index))
             .collect();
         bind(&*self.node, vm, &ops, BindReturn::Waited).map_err(|error| match error {
             BindError::Refused(errno) if errno == Errno::EFAULT => MemoryBindError::Unreachable,
             error => MemoryBindError::Bind(error),
         })
+    }
+
+    fn unbind(&mut self, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError> {
+        let ops: Vec<_> = spans.iter().map(ObjectOp::unmap).collect();
+        bind_objects(&*self.node, created_vm(vm)?, &ops, BindReturn::Waited)
     }
 }

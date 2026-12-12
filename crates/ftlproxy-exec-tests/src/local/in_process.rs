@@ -457,6 +457,35 @@ fn a_device_that_refuses_the_query_of_what_it_is_binds_no_memory() {
 }
 
 #[test]
+fn an_unbind_and_session_drop_on_a_device_without_gt_list_query_succeed_without_querying() {
+    let memory = memory(1, READ_WRITE);
+    let (node, mut session, _) = super::session_with_events();
+    let vm = create_vm(&mut session, 0);
+    let page = page_size().get();
+
+    assert_ran(bind_call(
+        &mut session,
+        vm,
+        vec![run(&memory, 0, 1, ADDR)],
+        &[],
+    ));
+    assert_eq!(Arc::strong_count(&memory), 2);
+    assert_eq!(unbind(&mut session, vm, ADDR, page), Ok(()));
+    assert_eq!(Arc::strong_count(&memory), 1);
+
+    assert_ran(bind_call(
+        &mut session,
+        vm,
+        vec![run(&memory, 0, 1, ADDR)],
+        &[],
+    ));
+    assert_eq!(Arc::strong_count(&memory), 2);
+    drop(session);
+    assert_eq!(node.state().host_ranges(vm), []);
+    assert_eq!(Arc::strong_count(&memory), 1);
+}
+
+#[test]
 fn a_lost_session_binds_nothing_and_gives_no_file() {
     let (node, mut session, events) = session_on(20);
     let vm = create_vm(&mut session, 0);

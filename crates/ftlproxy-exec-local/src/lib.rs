@@ -14,7 +14,6 @@ use ftlproxy_exec_objects::{Copier, Objects, SessionLog, Table};
 use ftlproxy_executor::{
     CallError, Events, Executor, InProcessExecutor, InProcessSession, Session, errno,
 };
-use ftlproxy_host_driver::bind::MemoryBinder;
 use ftlproxy_host_driver::device_file::drm_version;
 use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor};
 use ftlproxy_log::{Event, Log};
@@ -197,7 +196,6 @@ struct SessionState {
     queues: Table<Queue>,
     fences: Fences,
     memory: BoundMemory,
-    binder: Option<Box<dyn MemoryBinder>>,
     lost: bool,
     page: NonZeroU64,
 }
@@ -222,7 +220,6 @@ impl SessionState {
             fences: Fences::new(node.clone(), events),
             objects: Objects::new(copier),
             memory: BoundMemory::new(vendor, node.clone()),
-            binder: None,
             node,
             vms: file_vm
                 .map(|completion| (SessionVm::OfFile, completion))

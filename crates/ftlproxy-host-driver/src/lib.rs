@@ -4,7 +4,6 @@ use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::ops::Range as Span;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
 use std::ptr;
@@ -13,10 +12,9 @@ use std::sync::Arc;
 use ftlproxy_core::driver::Condition;
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_log::CountedEngine;
-use ftlproxy_wire::session::SessionVm;
 use ftlproxy_wire::{Called, Errno};
 
-use bind::{BindCompletion, BindError, MemoryBindError, MemoryBinder};
+use bind::{BindCompletion, MemoryBindError, MemoryBinder};
 use copy::{CopyEngine, CopyFailure};
 use region::RegionSizeError;
 
@@ -192,12 +190,6 @@ pub trait HostDriver {
     /// Fails with [`MemoryBindError`].
     fn memory_binder(&self, node: &Arc<dyn Node>)
     -> Result<Box<dyn MemoryBinder>, MemoryBindError>;
-
-    /// # Errors
-    ///
-    /// Fails with [`BindError`], refused with `EOPNOTSUPP` for a driver without binds of the host,
-    /// and with `EINVAL` for a VM that the files of the driver do not have.
-    fn unbind(&self, node: &dyn Node, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError>;
 
     /// # Errors
     ///

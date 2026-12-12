@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_core::walk::{
-    Binding, BoundObject, Dir, Field, Link, Name, Registry, Report, Rule, SubmittedWork, Syncs,
-    Visitor, Walk,
+    Binding, BoundObject, Dir, Field, Link, Name, RecordList, Registry, Report, Rule,
+    SubmittedWork, Syncs, Visitor, Walk,
 };
 use ftlproxy_exec_objects::Objects;
 use ftlproxy_exec_snapshot::{Replay, Snapshot};
@@ -22,7 +22,7 @@ use ftlproxy_executor::{
 };
 use ftlproxy_host_driver::{DeviceFile, Mapped, Node, wire_errno};
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_walk::walk_each;
+use ftlproxy_walk::{walk_each, walk_each_record};
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
     Executed, ExportId, ObjectId, SessionReply, SessionRequest, SessionVm, VmId, Watch,
@@ -365,6 +365,11 @@ impl Emulate<'_, '_> {
 impl Visitor for Emulate<'_, '_> {
     type Error = Errno;
 
+    fn returned<W: Walk>(&mut self, _: &mut W::Struct) -> Result<(), Errno> {
+        self.answers = true;
+        Err(Errno::EOPNOTSUPP)
+    }
+
     fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
         Ok(())
     }
@@ -402,6 +407,14 @@ impl Visitor for Emulate<'_, '_> {
         walk_each::<W, _>(&mut structs, self).map_err(|error| error.or_size(Errno::EINVAL))
     }
 
+    fn pointers<W: Walk>(&mut self, _: &mut u64, count: u32) -> Result<(), Errno> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut structs = self.next_segment()?;
+        walk_each::<W, _>(&mut structs, self).map_err(|error| error.or_size(Errno::EINVAL))
+    }
+
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Errno> {
         let mut links = self.next_segment()?;
         walk_each::<L, _>(&mut links, self).map_err(|error| error.or_size(Errno::EINVAL))
@@ -418,6 +431,23 @@ impl Visitor for Emulate<'_, '_> {
         }
         if *count != 0 {
             self.skip_segment()?;
+        }
+        Ok(())
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        _: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), Errno> {
+        if matches!(work, SubmittedWork::Exec { .. }) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if *count != 0 {
+            let mut records = self.next_segment()?;
+            walk_each_record::<R, _>(&mut records, self, work)
+                .map_err(|error| error.or_size(Errno::EINVAL))?;
         }
         Ok(())
     }

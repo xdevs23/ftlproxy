@@ -7,14 +7,46 @@ use std::sync::{Arc, Mutex};
 
 use ftlproxy_exec_local::NodeFile;
 use ftlproxy_file_vm_stand_in::uapi::{
-    GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_SUBMIT, IOCTL_VA,
-    QueueCreate, QueueDestroy, SYNC_SIGNAL, SYNC_USER_FENCE, Submit, SyncEntry, Va, VaOp,
+    BatchInfo, GemCreate, IOCTL_GEM_CREATE, IOCTL_POINTER_TREE, IOCTL_QUEUE_CREATE,
+    IOCTL_QUEUE_DESTROY, IOCTL_RECORD_SUBMIT, IOCTL_SUBMIT, IOCTL_UNION_OP, IOCTL_VA, PointerGroup,
+    PointerItem, PointerTree, QueueCreate, QueueDestroy, RECORD_KIND_BATCH, RECORD_KIND_SIGNAL,
+    RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn, RecordSubmitOut, SYNC_SIGNAL, SYNC_USER_FENCE,
+    Submit, SubmitRecord, SyncEntry, SyncPoint, UnionOp, UnionOpIn, UnionOpOut, Va, VaOp,
 };
 use ftlproxy_host_driver::{DeviceFile, Mapped, Node};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::Errno;
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::fake::{FakeNode, structs};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SeenUnionOp {
+    pub(super) handle: u32,
+    pub(super) tail_handle: u32,
+    pub(super) data: Vec<u8>,
+    pub(super) tail: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SeenGroup {
+    pub(super) handle: u32,
+    pub(super) items: Vec<(u32, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SeenPointerTree {
+    pub(super) groups: Vec<SeenGroup>,
+    pub(super) tail: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SeenRecordSubmit {
+    pub(super) queue: u32,
+    pub(super) batches: Vec<BatchInfo>,
+    pub(super) waited: Vec<(u32, u64)>,
+    pub(super) signalled: Vec<(u32, u64)>,
+}
 
 /// A file of the stand-in driver on the host: the objects, syncobjs and queues of [`FakeNode`],
 /// whose files own one VM, which runs every operation of a VA call.
@@ -22,6 +54,12 @@ pub(super) struct StandInNode {
     fake: FakeNode,
     commands: Mutex<Vec<u32>>,
     ops: Mutex<Vec<VaOp>>,
+    fail_next: Mutex<Option<Errno>>,
+    union_out: Mutex<UnionOpOut>,
+    union_ops: Mutex<Vec<SeenUnionOp>>,
+    pointer_trees: Mutex<Vec<SeenPointerTree>>,
+    record_submits: Mutex<Vec<SeenRecordSubmit>>,
+    record_submit_seq: Mutex<u64>,
 }
 
 impl StandInNode {
@@ -30,6 +68,12 @@ impl StandInNode {
             fake: FakeNode::without_queries(),
             commands: Mutex::default(),
             ops: Mutex::default(),
+            fail_next: Mutex::default(),
+            union_out: Mutex::default(),
+            union_ops: Mutex::default(),
+            pointer_trees: Mutex::default(),
+            record_submits: Mutex::default(),
+            record_submit_seq: Mutex::default(),
         }
     }
 
@@ -45,6 +89,171 @@ impl StandInNode {
     /// The operations of every VA call that ran, in order.
     pub(super) fn ops(&self) -> Vec<VaOp> {
         lock(&self.ops).clone()
+    }
+
+    pub(super) fn set_fail_next(&self, errno: Errno) {
+        *lock(&self.fail_next) = Some(errno);
+    }
+
+    pub(super) fn set_union_out(&self, out: UnionOpOut) {
+        *lock(&self.union_out) = out;
+    }
+
+    pub(super) fn union_ops(&self) -> Vec<SeenUnionOp> {
+        lock(&self.union_ops).clone()
+    }
+
+    pub(super) fn pointer_trees(&self) -> Vec<SeenPointerTree> {
+        lock(&self.pointer_trees).clone()
+    }
+
+    pub(super) fn set_record_submit_seq(&self, seq: u64) {
+        *lock(&self.record_submit_seq) = seq;
+    }
+
+    pub(super) fn record_submits(&self) -> Vec<SeenRecordSubmit> {
+        lock(&self.record_submits).clone()
+    }
+
+    /// # Safety
+    ///
+    /// The struct must point to its `data_len` and `tail_len` byte buffers.
+    unsafe fn union_op(&self, args: &mut [u8]) -> Result<(), Errno> {
+        self.fake.update(args, |state, arg: &mut UnionOp| {
+            let input = UnionOpIn::read_from_bytes(arg.as_bytes()).unwrap();
+            if !state.objects.contains_key(&input.handle)
+                || !state.objects.contains_key(&input.tail_handle)
+            {
+                return Err(Errno::ENOENT);
+            }
+            // SAFETY: rebuild pointed `data_ptr` and `tail_ptr` at host buffers of those lengths.
+            let data = unsafe { structs::<u8>(input.data_ptr, input.data_len) };
+            // SAFETY: rebuild pointed `tail_ptr` at a host buffer of `tail_len` bytes.
+            let tail = unsafe { structs::<u8>(input.tail_ptr, input.tail_len) };
+            lock(&self.union_ops).push(SeenUnionOp {
+                handle: input.handle,
+                tail_handle: input.tail_handle,
+                data,
+                tail,
+            });
+            if let Some(errno) = lock(&self.fail_next).take() {
+                return Err(errno);
+            }
+            let out = *lock(&self.union_out);
+            arg.as_mut_bytes()[..size_of::<UnionOpOut>()].copy_from_slice(out.as_bytes());
+            Ok(())
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The struct must point to its rebuilt pointer tree and trailing blob.
+    unsafe fn pointer_tree(&self, args: &mut [u8]) -> Result<(), Errno> {
+        self.fake.update(args, |state, tree: &mut PointerTree| {
+            // SAFETY: rebuild allocated a table of `num_groups` host pointers.
+            let group_ptrs = unsafe { structs::<u64>(tree.groups, tree.num_groups) };
+            let mut groups = Vec::new();
+            for group_ptr in group_ptrs {
+                // SAFETY: each entry points to one rebuilt `PointerGroup`.
+                let [group]: [PointerGroup; 1] = unsafe { structs::<PointerGroup>(group_ptr, 1) }
+                    .try_into()
+                    .unwrap();
+                if !state.objects.contains_key(&group.handle) {
+                    return Err(Errno::ENOENT);
+                }
+                // SAFETY: rebuild allocated `num_items` contiguous `PointerItem`s.
+                let items = unsafe { structs::<PointerItem>(group.items, group.num_items) };
+                let mut seen_items = Vec::new();
+                for item in items {
+                    // SAFETY: rebuild allocated `data_len` bytes for each item blob.
+                    let data = unsafe { structs::<u8>(item.data, item.data_len) };
+                    seen_items.push((item.tag, data));
+                }
+                groups.push(SeenGroup {
+                    handle: group.handle,
+                    items: seen_items,
+                });
+            }
+            // SAFETY: rebuild allocated `tail_len` bytes for the trailing blob.
+            let tail = unsafe { structs::<u8>(tree.tail_blob, tree.tail_len) };
+            lock(&self.pointer_trees).push(SeenPointerTree { groups, tail });
+            if let Some(errno) = lock(&self.fail_next).take() {
+                return Err(errno);
+            }
+            Ok(())
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The struct must point to its rebuilt pointer array of `SubmitRecord`s and their payloads.
+    unsafe fn record_submit(&self, args: &mut [u8]) -> Result<(), Errno> {
+        self.fake.update(args, |state, arg: &mut RecordSubmit| {
+            let input = RecordSubmitIn::read_from_bytes(arg.as_bytes()).unwrap();
+            if !state.queues.contains(&input.queue) {
+                return Err(Errno::ENOENT);
+            }
+            // SAFETY: rebuild allocated a table of `num_records` host pointers.
+            let rec_ptrs = unsafe { structs::<u64>(input.records, input.num_records) };
+            let mut batches = Vec::new();
+            let mut waited = Vec::new();
+            let mut signalled = Vec::new();
+            for rec_ptr in rec_ptrs {
+                // SAFETY: each table entry points to one rebuilt `SubmitRecord`.
+                let [record]: [SubmitRecord; 1] = unsafe { structs::<SubmitRecord>(rec_ptr, 1) }
+                    .try_into()
+                    .unwrap();
+                match record.kind {
+                    RECORD_KIND_BATCH => {
+                        // SAFETY: rebuild allocated `record.count` `BatchInfo` entries.
+                        let entries = unsafe { structs::<BatchInfo>(record.payload, record.count) };
+                        for entry in &entries {
+                            if !state.objects.contains_key(&entry.handle) {
+                                return Err(Errno::ENOENT);
+                            }
+                        }
+                        batches.extend(entries);
+                    }
+                    RECORD_KIND_WAIT => {
+                        // SAFETY: rebuild allocated `record.count` `SyncPoint` wait entries.
+                        let entries = unsafe { structs::<SyncPoint>(record.payload, record.count) };
+                        for entry in entries {
+                            if !state.syncobjs.contains_key(&entry.handle) {
+                                return Err(Errno::ENOENT);
+                            }
+                            state.waited.push((entry.handle, entry.point));
+                            waited.push((entry.handle, entry.point));
+                        }
+                    }
+                    RECORD_KIND_SIGNAL => {
+                        // SAFETY: rebuild allocated `record.count` `SyncPoint` signal entries.
+                        let entries = unsafe { structs::<SyncPoint>(record.payload, record.count) };
+                        for entry in entries {
+                            if !state.syncobjs.contains_key(&entry.handle) {
+                                return Err(Errno::ENOENT);
+                            }
+                            state.submitted.push((entry.handle, entry.point));
+                            signalled.push((entry.handle, entry.point));
+                        }
+                    }
+                    _ => return Err(Errno::EINVAL),
+                }
+            }
+            lock(&self.record_submits).push(SeenRecordSubmit {
+                queue: input.queue,
+                batches,
+                waited,
+                signalled,
+            });
+            if let Some(errno) = lock(&self.fail_next).take() {
+                return Err(errno);
+            }
+            let out = RecordSubmitOut {
+                seq: *lock(&self.record_submit_seq),
+            };
+            arg.as_mut_bytes()[..size_of::<RecordSubmitOut>()].copy_from_slice(out.as_bytes());
+            Ok(())
+        })
     }
 
     /// # Safety
@@ -116,6 +325,12 @@ impl DeviceFile for StandInNode {
             IOCTL_VA => unsafe { self.va(args) },
             // SAFETY: the rebuild points the struct at its entries.
             IOCTL_SUBMIT => unsafe { self.submit(args) },
+            // SAFETY: the rebuild points the struct at its input buffers.
+            IOCTL_UNION_OP => unsafe { self.union_op(args) },
+            // SAFETY: the rebuild points the struct at its nested pointer tree and blob.
+            IOCTL_POINTER_TREE => unsafe { self.pointer_tree(args) },
+            // SAFETY: the rebuild points the struct at its record pointer table and payloads.
+            IOCTL_RECORD_SUBMIT => unsafe { self.record_submit(args) },
             // SAFETY: the caller vouches for the argument.
             _ => return unsafe { fake.ioctl(cmd, arg) },
         };

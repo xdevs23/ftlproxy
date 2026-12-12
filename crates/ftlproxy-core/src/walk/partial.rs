@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
-use super::{Dir, Field, Link, Name, Report, Rule, SubmittedWork, Syncs, Visitor, Walk};
+use super::{
+    Dir, Field, Link, Name, RecordList, Report, Rule, SubmittedWork, Syncs, Visitor, Walk,
+};
 
 /// A visitor that handles only the names of a walk, the lengths that the callee reports and the
 /// rules that the call breaks, and leaves every other field as it is. A name, a bind into the VM
@@ -76,11 +78,24 @@ impl<P: PartialVisitor> Visitor for P {
         Ok(())
     }
 
+    fn pointers<W: Walk>(&mut self, _: &mut u64, _: u32) -> Result<(), P::Error> {
+        Ok(())
+    }
+
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), P::Error> {
         Ok(())
     }
 
     fn syncs<S: Syncs>(
+        &mut self,
+        _: &mut u64,
+        _: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), P::Error> {
+        Ok(())
+    }
+
+    fn record_list<R: RecordList>(
         &mut self,
         _: &mut u64,
         _: &mut u32,

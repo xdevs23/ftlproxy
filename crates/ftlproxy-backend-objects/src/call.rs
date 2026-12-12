@@ -4,7 +4,7 @@ use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
     Binding, BoundObject, Completion, Dir, DriverQueueState, Feature, Field, Ioctl, Link, Name,
-    PartialVisitor, Queue, Residence, Rule, SubmittedWork, Syncs, Visitor, VmRef, Walk,
+    PartialVisitor, Queue, RecordList, Residence, Rule, SubmittedWork, Syncs, Visitor, VmRef, Walk,
 };
 use ftlproxy_executor::{CallError, Denied, DeniedUse};
 use ftlproxy_walk::sent::{self, SentSegments};
@@ -157,6 +157,23 @@ impl<'a> Sent<'a> {
         }
         Ok(runs)
     }
+
+    fn record_exec(&mut self, work: SubmittedWork) {
+        if let SubmittedWork::Exec {
+            queue,
+            completion,
+            writes_user_fences,
+            ..
+        } = work
+        {
+            self.call.exec = QueueId::new(queue).map(|queue| Exec {
+                queue,
+                completion,
+                writes_user_fences,
+                user_fence: None,
+            });
+        }
+    }
 }
 
 impl<'a> SentSegments<'a> for Sent<'a> {
@@ -194,6 +211,10 @@ impl Visitor for Sent<'_> {
         sent::array::<W, _>(self, count, dir)
     }
 
+    fn pointers<W: Walk>(&mut self, _: &mut u64, count: u32) -> Result<(), Rejected> {
+        sent::pointers::<W, _>(self, count)
+    }
+
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Rejected> {
         sent::chain(self)
     }
@@ -204,26 +225,23 @@ impl Visitor for Sent<'_> {
         count: &mut u32,
         work: SubmittedWork,
     ) -> Result<(), Rejected> {
-        if let SubmittedWork::Exec {
-            queue,
-            completion,
-            writes_user_fences,
-            ..
-        } = work
-        {
-            self.call.exec = QueueId::new(queue).map(|queue| Exec {
-                queue,
-                completion,
-                writes_user_fences,
-                user_fence: None,
-            });
-        }
+        self.record_exec(work);
         if let Some(entries) = sent::syncs(self, *count)?
             && self.call.exec.is_some()
         {
             walk_each::<S, _>(entries, self).map_err(|error| error.or_size(Rejected::Malformed))?;
         }
         Ok(())
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        _: &mut u64,
+        count: &mut u32,
+        work: SubmittedWork,
+    ) -> Result<(), Rejected> {
+        self.record_exec(work);
+        sent::record_list::<R, _>(self, *count, work)
     }
 
     fn user_fence(&mut self, addr: &mut u64, value: &mut u64) -> Result<(), Rejected> {

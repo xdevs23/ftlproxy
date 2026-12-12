@@ -17,9 +17,11 @@ use ftlproxy_executor::{
 };
 use ftlproxy_file_vm_stand_in::StandIn;
 use ftlproxy_file_vm_stand_in::uapi::{
-    GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE,
-    IOCTL_QUEUE_DESTROY, IOCTL_SUBMIT, IOCTL_VA, QueueCreate, QueueDestroy, Submit, VA_OP_MAP,
-    VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va, VaOp,
+    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE,
+    IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_RECORD_SUBMIT, IOCTL_SUBMIT, IOCTL_VA,
+    QueueCreate, QueueDestroy, RECORD_KIND_BATCH, RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn,
+    RecordSubmitOut, Submit, SubmitRecord, SyncPoint, VA_OP_MAP, VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va,
+    VaOp,
 };
 use ftlproxy_residency::Residency;
 use ftlproxy_residency_direct::Direct;
@@ -54,6 +56,7 @@ enum Seen {
         ops: Vec<VaOp>,
     },
     Unbind(SessionVm, Range<u64>),
+    Write(Vec<u32>),
     ReadChanged(Vec<u32>),
     Hold,
     Resume,
@@ -75,6 +78,7 @@ struct StandInSession {
     objects: u32,
     points: u64,
     changes: HashMap<u32, (u64, Vec<u8>)>,
+    record_submit_seq: u64,
 }
 
 impl Session for StandInSession {
@@ -87,6 +91,11 @@ impl Session for StandInSession {
             SessionRequest::Call { nr, args, .. } => {
                 self.seen.push(Seen::Call(nr));
                 Ok(SessionReply::Executed(self.execute(nr, args)))
+            }
+            SessionRequest::Write(changes) => {
+                let objects = changes.iter().map(|change| change.object.get()).collect();
+                self.seen.push(Seen::Write(objects));
+                Ok(SessionReply::Done)
             }
             SessionRequest::ReadChanged(ranges) => {
                 let ranges: Vec<_> = ranges.iter().collect();
@@ -120,6 +129,13 @@ impl StandInSession {
         } else if nr == ioc_nr(IOCTL_SUBMIT) {
             self.points += 1;
             fence = Some(point(self.points));
+        } else if nr == ioc_nr(IOCTL_RECORD_SUBMIT) {
+            self.points += 1;
+            fence = Some(point(self.points));
+            let out = RecordSubmitOut {
+                seq: self.record_submit_seq,
+            };
+            args[..size_of::<RecordSubmitOut>()].copy_from_slice(out.as_bytes());
         }
         let called = Called {
             result: Ok(Vec::new()),
@@ -518,4 +534,81 @@ fn an_object_private_to_the_vm_of_the_file_binds_into_it() {
             ..
         }]
     ));
+}
+
+#[test]
+fn record_list_exec_syncs_mirrored_guest_ram_and_returns_union_scalar() {
+    let mut setup = FileVmSetup::mirrored(Some(Completion::Syncobj));
+    let object = setup.create(RAM);
+    setup.va(&[map(object, 0x10_0000)]).unwrap();
+    let queue = setup.queue().unwrap();
+    setup.forget_seen();
+
+    setup
+        .memory
+        .write_slice(&[0x5A; 8], GuestAddress(RAM))
+        .unwrap();
+
+    let records = [
+        SubmitRecord {
+            kind: RECORD_KIND_BATCH,
+            count: 1,
+            payload: 0,
+        },
+        SubmitRecord {
+            kind: RECORD_KIND_WAIT,
+            count: 1,
+            payload: 0,
+        },
+    ];
+    let batch = [BatchInfo {
+        handle: object,
+        pad: 0,
+        address: 0x10_0000,
+    }];
+    let wait = [SyncPoint {
+        handle: queue.get(),
+        pad: 0,
+        point: 1,
+    }];
+    let mut segments = Vec::new();
+    segment::append(&mut segments, records.as_bytes()).unwrap();
+    segment::append(&mut segments, batch.as_bytes()).unwrap();
+    segment::append(&mut segments, wait.as_bytes()).unwrap();
+
+    let seq = 0x0000_0003_0000_00CC;
+    setup.executor.record_submit_seq = seq;
+    let input = RecordSubmitIn {
+        queue: queue.get(),
+        num_records: 2,
+        records: 0,
+    };
+    let arg = RecordSubmit::read_from_bytes(input.as_bytes()).unwrap();
+    let (returned, returned_fence) = setup
+        .forward(IOCTL_RECORD_SUBMIT, &arg, &segments, None)
+        .unwrap();
+    assert_eq!(returned_fence, Some(point(1)));
+    let out = RecordSubmitOut::read_from_bytes(&returned.as_bytes()[..8]).unwrap();
+    assert_eq!(out.seq, seq);
+    assert_eq!(
+        setup.seen(),
+        [
+            Seen::Write(vec![object]),
+            Seen::Call(ioc_nr(IOCTL_RECORD_SUBMIT))
+        ],
+        "Mirrored writes dirty guest RAM before record_list exec"
+    );
+
+    assert_eq!(
+        setup.executor.changes.insert(object, (8, vec![0x7E; 8])),
+        None
+    );
+    let signalled = [SessionEvent::FenceSignalled(point(1))];
+    assert_eq!(setup.report(&signalled), signalled);
+    assert_eq!(
+        setup.seen(),
+        [Seen::ReadChanged(vec![object]), Seen::Hold, Seen::Resume],
+        "Mirrored reads back changed object pages when record_list exec completes"
+    );
+    assert_eq!(setup.guest(RAM, 16), [[0x5A; 8], [0x7E; 8]].concat());
 }

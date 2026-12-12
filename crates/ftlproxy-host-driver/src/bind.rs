@@ -100,7 +100,13 @@ pub trait MemoryBinder: Send {
     ///
     /// Fails with [`MemoryBindError`], with a refused bind for a VM that the files of the driver
     /// do not have.
-    fn bind(&self, vm: SessionVm, maps: &[MemoryMap]) -> Result<(), MemoryBindError>;
+    fn bind(&mut self, vm: SessionVm, maps: &[MemoryMap]) -> Result<(), MemoryBindError>;
+
+    /// # Errors
+    ///
+    /// Fails with [`BindError`], refused with `EOPNOTSUPP` for a driver without binds of the host,
+    /// and with `EINVAL` for a VM that the files of the driver do not have.
+    fn unbind(&mut self, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

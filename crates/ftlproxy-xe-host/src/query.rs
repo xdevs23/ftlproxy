@@ -3,6 +3,7 @@
 use std::num::NonZeroU64;
 
 use ftlproxy_core::rewrite::Malformed;
+use ftlproxy_host_driver::region::region_size_for_vram;
 use ftlproxy_host_driver::unknown_device::UnknownDevice;
 use ftlproxy_host_driver::{DeviceFile, call};
 use ftlproxy_uapi_xe::{
@@ -86,15 +87,10 @@ pub fn mem_regions(data: &[u8]) -> Result<impl Iterator<Item = DrmXeMemRegion> +
 pub(crate) fn region_size(data: &[u8]) -> Result<Option<NonZeroU64>, Malformed> {
     let vram = DRM_XE_MEM_REGION_CLASS_VRAM;
     let mut regions = mem_regions(data)?.filter(|region| u32::from(region.mem_class) == vram);
-    let total = regions.try_fold(0u64, |sum, region| sum.checked_add(region.total_size));
-    match total.ok_or(Malformed)? {
-        0 => Ok(None),
-        total => total
-            .checked_next_power_of_two()
-            .and_then(|size| size.checked_mul(2))
-            .map(NonZeroU64::new)
-            .ok_or(Malformed),
-    }
+    let total = regions
+        .try_fold(0u64, |sum, region| sum.checked_add(region.total_size))
+        .ok_or(Malformed)?;
+    region_size_for_vram(total).map_err(|_| Malformed)
 }
 
 #[cfg(test)]
