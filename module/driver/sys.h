@@ -4,7 +4,11 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_syncobj.h>
+#if __has_include(<drm/drm_timeout.h>)
+#include <drm/drm_timeout.h>
+#else
 #include <drm/drm_utils.h>
+#endif
 #include <linux/completion.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-chain.h>
