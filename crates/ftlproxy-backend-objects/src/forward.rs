@@ -20,6 +20,13 @@ pub struct Forwarded {
     pub ended: Vec<SessionEvent>,
 }
 
+#[derive(Clone, Copy)]
+struct Completed<'a> {
+    nr: u32,
+    sent_args: &'a [u8],
+    executed: &'a Executed<Vec<u8>>,
+}
+
 impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
     /// # Errors
     ///
@@ -83,7 +90,17 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             self.forward_call(session, nr, args, segments, &call)?
         };
         let ended = match executed.called.result {
-            Ok(_) => self.record(session, memory, nr, &executed, call, new)?,
+            Ok(_) => self.record(
+                session,
+                memory,
+                Completed {
+                    nr,
+                    sent_args: args,
+                    executed: &executed,
+                },
+                call,
+                new,
+            )?,
             Err(_) => Vec::new(),
         };
         Ok(Forwarded { executed, ended })
@@ -234,17 +251,22 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         &mut self,
         session: &mut S,
         memory: &GuestMemoryMmap,
-        nr: u32,
-        executed: &Executed<Vec<u8>>,
+        completed: Completed<'_>,
         call: Call,
         new: Option<Box<dyn Resident>>,
     ) -> Result<Vec<SessionEvent>, CallFailure> {
-        let mut returned = Returned::default();
+        let Completed {
+            nr,
+            sent_args,
+            executed,
+        } = completed;
+        let mut returned_bytes = executed.called.args.clone();
+        let mut returned = Returned::new(&mut returned_bytes);
         if call.exec.is_none() {
-            let created = self.registry.ioctl::<Returned>(nr);
+            let created = self.registry.ioctl::<Returned<'_>>(nr);
             let created = created.ok_or(CallFailure::Refused(Errno::EIO))?;
             created
-                .walk(&mut executed.called.args.clone(), &mut returned)
+                .walk(&mut sent_args.to_vec(), &mut returned)
                 .map_err(|_| CallFailure::Refused(Errno::EIO))?;
         }
         let diverged = |created| Failure::RecordsDiverged { nr, created };

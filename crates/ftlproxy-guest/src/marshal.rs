@@ -3,6 +3,7 @@
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 
+use ftlproxy_core::rewrite::ClockId;
 use ftlproxy_core::walk::{
     Binding, BoundObject, CallerMemory, CallerSpan, Completion, Dir, Field, Link, MemoryObject,
     Name, Queue, RecordList, Residence, Rule, SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk,
@@ -13,8 +14,8 @@ use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_wire::{Buffer, Errno};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
-use crate::UserMemory;
 use crate::file::{File, VmMap};
+use crate::{Facts, UserMemory};
 
 /// Walks a copy of the arguments that is sent: reads the bytes that are sent to the host out of the
 /// caller's memory into a segment list, replaces every pointer with 0, puts the ids of the backend
@@ -32,6 +33,7 @@ pub struct Marshal<'a, 'o, M, B, F> {
     memory: &'a mut M,
     segments: &'a mut B,
     file: &'a mut F,
+    facts: &'a mut dyn Facts,
     page_size: NonZeroU64,
     returned: usize,
     pass: Pass<'a, 'o, F>,
@@ -115,19 +117,20 @@ pub struct UserFence {
 
 impl<'a, 'o, M: UserMemory, B: Buffer + Default, F: File> Marshal<'a, 'o, M, B, F> {
     /// A marshaller for `pass` that reads `memory` and appends to the segment list `segments`,
-    /// with the objects, syncobjs and VMs of `file`, on a machine with pages of `page_size`
-    /// bytes.
+    /// with the objects, syncobjs and VMs of `file` and the guest facts `facts`.
     pub fn new(
         memory: &'a mut M,
         segments: &'a mut B,
         file: &'a mut F,
-        page_size: NonZeroU64,
+        facts: &'a mut dyn Facts,
         pass: Pass<'a, 'o, F>,
     ) -> Marshal<'a, 'o, M, B, F> {
+        let page_size = facts.page_size();
         Marshal {
             memory,
             segments,
             file,
+            facts,
             page_size,
             returned: 0,
             pass,
@@ -200,6 +203,15 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
     type Error = Errno;
 
     fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn deadline(&mut self, timeout_ns: &mut u64) -> Result<(), Errno> {
+        if *timeout_ns == 0 || *timeout_ns == u64::MAX {
+            return Ok(());
+        }
+        let now = self.facts.clock(ClockId::Monotonic)?;
+        *timeout_ns = (*timeout_ns).saturating_sub(now).min(u64::MAX - 1);
         Ok(())
     }
 
@@ -364,6 +376,7 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
                 memory: &mut *self.memory,
                 segments: &mut nested_segments,
                 file: &mut *self.file,
+                facts: &mut *self.facts,
                 page_size: self.page_size,
                 returned: self.returned,
                 pass,
@@ -878,6 +891,10 @@ impl<M: UserMemory, F: File> Visitor for Unmarshal<'_, M, F> {
 
     fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
         Ok(())
+    }
+
+    fn deadline(&mut self, timeout_ns: &mut u64) -> Result<(), Errno> {
+        self.keep(timeout_ns)
     }
 
     fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Errno> {

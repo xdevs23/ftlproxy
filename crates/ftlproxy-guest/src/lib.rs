@@ -142,12 +142,11 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         return Err(Errno::EINVAL);
     }
     let rewrite = driver.rewrite(driver.operation(nr, args).ok_or(Errno::EINVAL)?);
-    let page_size = facts.page_size();
-    confirm_lengths::<D, K, F, M, B>(driver, backend, file, memory, page_size, nr, args)?;
+    confirm_lengths::<D, K, F, M, B>(driver, backend, file, memory, facts, nr, args)?;
     let mut memory_objects =
         |file: &mut F, memory| caller_memory_object::<D, K, F, B>(driver, backend, file, memory);
     let pass = Pass::Sent(&mut memory_objects);
-    let marshalled = marshal::<D, F, M, B>(driver, file, memory, page_size, nr, args, pass)?;
+    let marshalled = marshal::<D, F, M, B>(driver, file, memory, facts, nr, args, pass)?;
     let Marshalled {
         args: sent,
         mut segments,
@@ -303,7 +302,7 @@ fn confirm_lengths<D: Driver, K: Backend, F: File, M: UserMemory, B: Buffer + De
     backend: &mut K,
     file: &mut F,
     memory: &mut M,
-    page_size: NonZeroU64,
+    facts: &mut dyn Facts,
     nr: u32,
     args: &[u8],
 ) -> Result<(), Errno> {
@@ -317,8 +316,7 @@ fn confirm_lengths<D: Driver, K: Backend, F: File, M: UserMemory, B: Buffer + De
     if !asked.claims() {
         return Ok(());
     }
-    let marshalled =
-        marshal::<D, F, M, B>(driver, file, memory, page_size, nr, &ask, Pass::Lengths)?;
+    let marshalled = marshal::<D, F, M, B>(driver, file, memory, facts, nr, &ask, Pass::Lengths)?;
     let call = Call {
         session: backend.session()?,
         nr,
@@ -351,7 +349,7 @@ fn marshal<D: Driver, F: File, M: UserMemory, B: Buffer + Default>(
     driver: &D,
     file: &mut F,
     memory: &mut M,
-    page_size: NonZeroU64,
+    facts: &mut dyn Facts,
     nr: u32,
     args: &[u8],
     pass: Pass<'_, '_, F>,
@@ -362,7 +360,7 @@ fn marshal<D: Driver, F: File, M: UserMemory, B: Buffer + Default>(
     let mut sent = B::default();
     sent.append(args).map_err(|_| Errno::ENOMEM)?;
     let mut segments = B::default();
-    let mut marshaller = Marshal::new(memory, &mut segments, file, page_size, pass);
+    let mut marshaller = Marshal::new(memory, &mut segments, file, facts, pass);
     marshal
         .walk(&mut sent, &mut marshaller)
         .map_err(|error| error.or_size(Errno::EINVAL))?;
@@ -414,8 +412,9 @@ fn create_in_guest_ram<D: Driver, K: Backend, F: File, B: Buffer + Default>(
 ) -> Result<(), Errno> {
     let mut no_memory_objects = |_: &mut F, _| Err(Errno::EINVAL);
     let pass = Pass::Sent(&mut no_memory_objects);
+    let mut facts = PageSizeOnly(page_size);
     let marshalled =
-        marshal::<D, F, NoMemory, B>(driver, file, &mut NoMemory, page_size, nr, args, pass)?;
+        marshal::<D, F, NoMemory, B>(driver, file, &mut NoMemory, &mut facts, nr, args, pass)?;
     let Some(New::Object(NewObject {
         residence: Residence::GuestRam,
         ..
@@ -437,6 +436,26 @@ fn create_in_guest_ram<D: Driver, K: Backend, F: File, B: Buffer + Default>(
     }
     args.copy_from_slice(returned);
     Ok(())
+}
+
+struct PageSizeOnly(NonZeroU64);
+
+impl Facts for PageSizeOnly {
+    fn page_size(&self) -> NonZeroU64 {
+        self.0
+    }
+
+    fn ram(&self) -> u64 {
+        0
+    }
+
+    fn ram_used(&self) -> u64 {
+        0
+    }
+
+    fn clock(&mut self, _: ClockId) -> Result<u64, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 struct NoMemory;

@@ -363,10 +363,28 @@ fn bytes_of<T>(count: u32) -> Result<usize, Errno> {
         .ok_or(Errno::EINVAL)
 }
 
+fn monotonic_ns() -> Result<u64, Errno> {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(now.tv_sec).map_err(|_| Errno::EIO)?;
+    let nsecs = u64::try_from(now.tv_nsec).map_err(|_| Errno::EIO)?;
+    secs.checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(nsecs))
+        .ok_or(Errno::EIO)
+}
+
 impl Visitor for Rebuild<'_> {
     type Error = Stop;
 
     fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn deadline(&mut self, timeout_ns: &mut u64) -> Result<(), Stop> {
+        if *timeout_ns == 0 || *timeout_ns == u64::MAX {
+            return Ok(());
+        }
+        let host_now = monotonic_ns()?;
+        *timeout_ns = host_now.saturating_add(*timeout_ns);
         Ok(())
     }
 
@@ -597,6 +615,10 @@ impl Visitor for Nested<'_, '_> {
         Ok(())
     }
 
+    fn deadline(&mut self, timeout_ns: &mut u64) -> Result<(), Stop> {
+        self.rebuild.deadline(timeout_ns)
+    }
+
     fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Stop> {
         self.rebuild.must_be_zero(field)
     }
@@ -702,6 +724,10 @@ impl Visitor for Collect<'_> {
 
     fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
         Ok(())
+    }
+
+    fn deadline(&mut self, timeout_ns: &mut u64) -> Result<(), Errno> {
+        self.returned_args.copy(timeout_ns).ok_or(Errno::EIO)
     }
 
     fn must_be_zero<T: Field>(&mut self, _: &T) -> Result<(), Errno> {

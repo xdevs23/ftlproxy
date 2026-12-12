@@ -348,6 +348,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "ftlproxy-amdgpu"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-core",
+ "ftlproxy-uapi",
+ "ftlproxy-uapi-amdgpu",
+ "ftlproxy-walk",
+ "ftlproxy-wire",
+ "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-amdgpu-host"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-amdgpu",
+ "ftlproxy-core",
+ "ftlproxy-host-driver",
+ "ftlproxy-log",
+ "ftlproxy-uapi",
+ "ftlproxy-uapi-amdgpu",
+ "ftlproxy-wire",
+ "serde",
+ "serde_json",
+ "zerocopy",
+]
+
+[[package]]
 name = "ftlproxy-async-fd"
 version = "0.1.0"
 dependencies = [
@@ -1076,6 +1104,14 @@ name = "ftlproxy-uapi"
 version = "0.1.0"
 
 [[package]]
+name = "ftlproxy-uapi-amdgpu"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-uapi",
+ "zerocopy",
+]
+
+[[package]]
 name = "ftlproxy-uapi-xe"
 version = "0.1.0"
 dependencies = [
@@ -1087,6 +1123,7 @@ dependencies = [
 name = "ftlproxy-vendors"
 version = "0.1.0"
 dependencies = [
+ "ftlproxy-amdgpu",
  "ftlproxy-build-script",
  "ftlproxy-core",
  "ftlproxy-uapi",
@@ -1097,6 +1134,7 @@ dependencies = [
 name = "ftlproxy-vendors-host"
 version = "0.1.0"
 dependencies = [
+ "ftlproxy-amdgpu-host",
  "ftlproxy-build-script",
  "ftlproxy-core",
  "ftlproxy-host-driver",
@@ -1111,12 +1149,24 @@ dependencies = [
 name = "ftlproxy-vendors-tests"
 version = "0.1.0"
 dependencies = [
+ "ftlproxy-amdgpu",
+ "ftlproxy-backend-objects",
+ "ftlproxy-core",
+ "ftlproxy-exec-local",
+ "ftlproxy-executor",
+ "ftlproxy-guest",
  "ftlproxy-host-driver",
+ "ftlproxy-residency",
+ "ftlproxy-residency-mirrored",
  "ftlproxy-uapi",
+ "ftlproxy-uapi-amdgpu",
  "ftlproxy-uapi-xe",
  "ftlproxy-vendors-host",
+ "ftlproxy-vm",
  "ftlproxy-wire",
  "ftlproxy-xe",
+ "rustix",
+ "vm-memory",
  "zerocopy",
 ]
 

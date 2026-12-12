@@ -11,6 +11,7 @@ use super::{Dir, Field, Link, Name, RecordList, Rule, SubmittedWork, Syncs, Visi
 #[derive(Debug, PartialEq)]
 pub(crate) enum Seen {
     Scalar(u64),
+    Deadline(u64),
     Blob(u64, u32, Dir),
     Reserved,
     Named(u32, Name),
@@ -26,6 +27,11 @@ impl Visitor for Recorder {
     fn scalar<T: Field>(&mut self, field: &mut T) -> Result<(), ()> {
         let value = u32::read_from_bytes(field.as_bytes()).unwrap();
         self.0.push(Seen::Scalar(value.into()));
+        Ok(())
+    }
+
+    fn deadline(&mut self, timeout_ns: &mut u64) -> Result<(), ()> {
+        self.0.push(Seen::Deadline(*timeout_ns));
         Ok(())
     }
 

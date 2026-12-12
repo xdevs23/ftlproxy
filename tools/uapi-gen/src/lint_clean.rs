@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use quote::quote;
+use syn::parse::{Parse, ParseStream};
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Attribute, BinOp, Expr, ExprArray, ExprBinary, ExprIndex, Field, File, Ident, Item, ItemConst,
-    ItemImpl, ItemStruct, ItemType, ItemUnion, LitInt, Stmt, Visibility, parse_quote,
+    Attribute, BinOp, Expr, ExprArray, ExprBinary, ExprIndex, Field, Fields, FieldsNamed, File,
+    Ident, Item, ItemConst, ItemImpl, ItemStruct, ItemType, ItemUnion, LitInt, Path, Stmt, Token,
+    Visibility, parse_quote,
 };
 
 const MIN_DIGITS_TO_SEPARATE: usize = 6;
 
 pub(crate) fn satisfy_lints(file: &mut File) -> syn::Result<()> {
-    let mut rewrite = Rewrite { error: None };
+    let mut rewrite = Rewrite {
+        error: None,
+        renamed_fields: Vec::new(),
+    };
     rewrite.visit_file_mut(file);
     rewrite.error.map_or(Ok(()), Err)
 }
 
 struct Rewrite {
     error: Option<syn::Error>,
+    renamed_fields: Vec<((String, String), Ident)>,
 }
 
 impl Rewrite {
@@ -39,7 +46,7 @@ impl VisitMut for Rewrite {
                 .retain(|attribute| !attribute.path().is_ident("allow"));
             if let Expr::Block(block) = &mut *item.expr {
                 for statement in &mut block.block.stmts {
-                    match layout_assert(statement) {
+                    match layout_assert(statement, &self.renamed_fields) {
                         Ok(assert) => *statement = assert,
                         Err(error) => self.fail(error),
                     }
@@ -53,11 +60,15 @@ impl VisitMut for Rewrite {
 
     fn visit_item_struct_mut(&mut self, item: &mut ItemStruct) {
         document(&mut item.attrs, &item.vis, "struct", &item.ident);
+        if let Fields::Named(named) = &mut item.fields {
+            rename_underscore_fields(&item.ident, named, &mut self.renamed_fields);
+        }
         visit_mut::visit_item_struct_mut(self, item);
     }
 
     fn visit_item_union_mut(&mut self, item: &mut ItemUnion) {
         document(&mut item.attrs, &item.vis, "union", &item.ident);
+        rename_underscore_fields(&item.ident, &mut item.fields, &mut self.renamed_fields);
         visit_mut::visit_item_union_mut(self, item);
     }
 
@@ -90,7 +101,10 @@ fn is_default_impl(item: &Item) -> bool {
     )
 }
 
-fn layout_assert(statement: &Stmt) -> syn::Result<Stmt> {
+fn layout_assert(
+    statement: &Stmt,
+    renamed_fields: &[((String, String), Ident)],
+) -> syn::Result<Stmt> {
     let Stmt::Expr(Expr::Index(ExprIndex { expr, index, .. }), Some(_)) = statement else {
         return Err(syn::Error::new_spanned(statement, "not a layout check"));
     };
@@ -109,7 +123,100 @@ fn layout_assert(statement: &Stmt) -> syn::Result<Stmt> {
     let [message] = elems.iter().collect::<Vec<_>>()[..] else {
         return Err(syn::Error::new_spanned(elems, "not one message"));
     };
+    let mut left = (**left).clone();
+    rewrite_offset_of(&mut left, renamed_fields);
     Ok(parse_quote!(assert!(#left == #right, #message);))
+}
+
+struct OffsetOfArgs {
+    ty: Path,
+    _comma: Token![,],
+    field: Ident,
+}
+
+impl Parse for OffsetOfArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        Ok(Self {
+            ty: input.parse()?,
+            _comma: input.parse()?,
+            field: input.parse()?,
+        })
+    }
+}
+
+fn rewrite_offset_of(expr: &mut Expr, renamed_fields: &[((String, String), Ident)]) {
+    let Expr::Macro(expr_macro) = expr else {
+        return;
+    };
+    if expr_macro
+        .mac
+        .path
+        .segments
+        .last()
+        .is_none_or(|segment| segment.ident != "offset_of")
+    {
+        return;
+    }
+    let Ok(args) = syn::parse2::<OffsetOfArgs>(expr_macro.mac.tokens.clone()) else {
+        return;
+    };
+    let Some(ty_name) = args
+        .ty
+        .segments
+        .last()
+        .map(|segment| segment.ident.to_string())
+    else {
+        return;
+    };
+    let field_name = args.field.to_string();
+    if let Some((_, new_field)) = renamed_fields
+        .iter()
+        .find(|((ty, field), _)| *ty == ty_name && *field == field_name)
+    {
+        let ty = args.ty;
+        expr_macro.mac.tokens = quote!(#ty, #new_field);
+    }
+}
+
+fn rename_underscore_fields(
+    type_name: &Ident,
+    fields: &mut FieldsNamed,
+    renamed_fields: &mut Vec<((String, String), Ident)>,
+) {
+    let mut taken: Vec<String> = fields
+        .named
+        .iter()
+        .filter_map(|field| field.ident.as_ref().map(ToString::to_string))
+        .collect();
+    for field in &mut fields.named {
+        if !matches!(field.vis, Visibility::Public(_)) {
+            continue;
+        }
+        let Some(ident) = &mut field.ident else {
+            continue;
+        };
+        let old = ident.to_string();
+        if !old.starts_with('_') {
+            continue;
+        }
+        let mut candidate = strip_leading_underscores(&old);
+        while syn::parse_str::<Ident>(&candidate).is_err() || taken.contains(&candidate) {
+            candidate.push('_');
+        }
+        taken.push(candidate.clone());
+        let new_ident = Ident::new(&candidate, ident.span());
+        renamed_fields.push(((type_name.to_string(), old), new_ident.clone()));
+        *ident = new_ident;
+    }
+}
+
+fn strip_leading_underscores(name: &str) -> String {
+    let stripped = name.trim_start_matches('_');
+    if stripped.is_empty() || stripped.starts_with(|ch: char| ch.is_ascii_digit()) {
+        format!("field_{stripped}")
+    } else {
+        stripped.to_owned()
+    }
 }
 
 fn document(attributes: &mut Vec<Attribute>, visibility: &Visibility, kind: &str, name: &Ident) {
@@ -217,6 +324,32 @@ mod tests {
             #[doc = " The struct `A`."]
             pub struct A;
             impl Clone for B { fn clone(&self) -> Self { Self } }
+        "#;
+        assert_eq!(rewritten(code), parsed(expected));
+    }
+
+    #[test]
+    fn public_underscore_fields_are_renamed_with_their_offset_checks() {
+        let code = r#"
+            pub struct S { pub _pad: u32, pub pad: u32, pub __bindgen_padding_0: [u8; 4] }
+            #[allow(clippy::unnecessary_operation, clippy::identity_op)]
+            const _: () = {
+                ["Offset of field: S::_pad"][::core::mem::offset_of!(S, _pad) - 0usize];
+            };
+        "#;
+        let expected = r#"
+            #[doc = " The struct `S`."]
+            pub struct S {
+                #[doc = " The field `pad_`."]
+                pub pad_: u32,
+                #[doc = " The field `pad`."]
+                pub pad: u32,
+                #[doc = " The field `bindgen_padding_0`."]
+                pub bindgen_padding_0: [u8; 4],
+            }
+            const _: () = {
+                assert!(::core::mem::offset_of!(S, pad_) == 0usize, "Offset of field: S::_pad");
+            };
         "#;
         assert_eq!(rewritten(code), parsed(expected));
     }

@@ -3,9 +3,14 @@
 use std::slice;
 use std::sync::Arc;
 
+use ftlproxy_amdgpu::DRIVER_NAME as AMDGPU_DRIVER_NAME;
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
 use ftlproxy_host_driver::copy::CopyFailure;
 use ftlproxy_host_driver::{HostDriver, Node};
+use ftlproxy_uapi_amdgpu::{
+    AMDGPU_VA_OP_CLEAR, DRM_IOCTL_AMDGPU_GEM_MMAP, DRM_IOCTL_AMDGPU_GEM_VA, DrmAmdgpuGemMmap,
+    DrmAmdgpuGemMmapIn, DrmAmdgpuGemVa,
+};
 use ftlproxy_uapi_xe::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_GEM_MMAP_OFFSET, DRM_IOCTL_XE_VM_BIND,
     DRM_XE_DEVICE_QUERY_GT_LIST, DrmXeDeviceQuery, DrmXeGemMmapOffset, DrmXeVmBind,
@@ -22,6 +27,10 @@ const FAILURE: Errno = Errno::EIO;
 
 fn xe_vendor() -> Vendor {
     Vendor::from_drm_name(DRIVER_NAME.as_bytes()).unwrap()
+}
+
+fn amdgpu_vendor() -> Vendor {
+    Vendor::from_drm_name(AMDGPU_DRIVER_NAME.as_bytes()).unwrap()
 }
 
 fn gt_list_query() -> Issued {
@@ -99,4 +108,46 @@ fn the_host_driver_passes_the_node_to_its_vendor_for_a_copy_engine() {
     };
     assert_eq!(engine.err(), Some(failed));
     assert_eq!(node.issued(), [gt_list_query()]);
+}
+
+#[test]
+fn the_host_driver_routes_amdgpu_mmap_offset_and_memory_binder() {
+    let node = FailingNode::new(FAILURE);
+    assert_eq!(amdgpu_vendor().mmap_offset(&node, 11), Err(FAILURE));
+    let mut asked = DrmAmdgpuGemMmap::default();
+    let input: &mut DrmAmdgpuGemMmapIn = zerocopy::transmute_mut!(&mut asked);
+    *input = DrmAmdgpuGemMmapIn { handle: 11, pad: 0 };
+    assert_eq!(
+        node.issued(),
+        [Issued {
+            cmd: DRM_IOCTL_AMDGPU_GEM_MMAP,
+            arg: asked.as_bytes().to_vec(),
+        }]
+    );
+
+    let node = Arc::new(FailingNode::new(FAILURE));
+    let shared: Arc<dyn Node> = node.clone();
+    assert!(amdgpu_vendor().copy_engine(&shared).unwrap().is_none());
+    let mut binder = amdgpu_vendor().memory_binder(&shared).unwrap();
+    let span = 0x1000..0x3000;
+    assert_eq!(
+        binder.unbind(
+            SessionVm::Created(VmId::new(1).unwrap()),
+            slice::from_ref(&span)
+        ),
+        Err(BindError::Refused(Errno::EINVAL))
+    );
+    assert_eq!(node.issued(), []);
+
+    assert_eq!(
+        binder.unbind(SessionVm::OfFile, slice::from_ref(&span)),
+        Err(BindError::Refused(FAILURE))
+    );
+    let [issued]: [Issued; 1] = node.issued().try_into().unwrap();
+    assert_eq!(issued.cmd, DRM_IOCTL_AMDGPU_GEM_VA);
+    let va = DrmAmdgpuGemVa::read_from_bytes(&issued.arg).unwrap();
+    assert_eq!(
+        (va.operation, va.va_address, va.map_size),
+        (AMDGPU_VA_OP_CLEAR, 0x1000, 0x2000)
+    );
 }

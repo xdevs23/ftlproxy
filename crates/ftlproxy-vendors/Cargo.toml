@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ftlproxy-amdgpu.workspace = true
 ftlproxy-core.workspace = true
 ftlproxy-xe.workspace = true
 

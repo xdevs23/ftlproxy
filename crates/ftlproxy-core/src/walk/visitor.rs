@@ -38,6 +38,15 @@ pub trait Visitor: Sized {
     /// Fails with the error of the visitor.
     fn scalar<T: Field>(&mut self, field: &mut T) -> Result<(), Self::Error>;
 
+    /// An absolute `CLOCK_MONOTONIC` nanosecond deadline (`0` = poll, `u64::MAX` = infinite).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the visitor.
+    fn deadline(&mut self, timeout_ns: &mut u64) -> Result<(), Self::Error> {
+        self.scalar(timeout_ns)
+    }
+
     /// # Errors
     ///
     /// Fails with the error of the visitor.

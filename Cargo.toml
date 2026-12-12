@@ -60,6 +60,8 @@ wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 wayland-protocols-misc = { version = "=0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+ftlproxy-amdgpu = { path = "crates/ftlproxy-amdgpu" }
+ftlproxy-amdgpu-host = { path = "crates/ftlproxy-amdgpu-host" }
 ftlproxy-async-fd = { path = "crates/ftlproxy-async-fd" }
 ftlproxy-backend = { path = "crates/ftlproxy-backend" }
 ftlproxy-backend-hello-delay = { path = "crates/ftlproxy-backend-hello-delay" }
@@ -113,6 +115,7 @@ ftlproxy-spirv = { path = "crates/ftlproxy-spirv" }
 ftlproxy-test-relay = { path = "crates/ftlproxy-test-relay" }
 ftlproxy-thread-join = { path = "crates/ftlproxy-thread-join" }
 ftlproxy-uapi = { path = "crates/ftlproxy-uapi" }
+ftlproxy-uapi-amdgpu = { path = "crates/ftlproxy-uapi-amdgpu" }
 ftlproxy-uapi-xe = { path = "crates/ftlproxy-uapi-xe" }
 ftlproxy-vendors = { path = "crates/ftlproxy-vendors" }
 ftlproxy-vendors-host = { path = "crates/ftlproxy-vendors-host" }

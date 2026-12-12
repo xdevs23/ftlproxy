@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "mm", "std"] }
+rustix = { workspace = true, features = ["event", "fs", "mm", "std", "time"] }
 vm-memory = { workspace = true, features = ["backend-mmap"] }
 ftlproxy-core.workspace = true
 ftlproxy-exec-objects.workspace = true

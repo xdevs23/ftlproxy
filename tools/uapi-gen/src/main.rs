@@ -706,7 +706,7 @@ mod tests {
             .iter()
             .filter_map(|field| field.ident.as_ref().map(ToString::to_string))
             .collect();
-        assert_eq!(field_names, ["wide", "narrow", "__bindgen_padding_0"]);
+        assert_eq!(field_names, ["wide", "narrow", "bindgen_padding_0"]);
         assert!(
             padded
                 .attrs

@@ -81,6 +81,10 @@ impl Visitor for Infallible {
         match *self {}
     }
 
+    fn deadline(&mut self, _: &mut u64) -> Result<(), Infallible> {
+        match *self {}
+    }
+
     fn must_be_zero<T: Field>(&mut self, _: &T) -> Result<(), Infallible> {
         match *self {}
     }

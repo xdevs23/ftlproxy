@@ -53,6 +53,10 @@ impl<P: PartialVisitor> Visitor for P {
         Ok(())
     }
 
+    fn deadline(&mut self, _: &mut u64) -> Result<(), P::Error> {
+        Ok(())
+    }
+
     fn must_be_zero<T: Field>(&mut self, _: &T) -> Result<(), P::Error> {
         Ok(())
     }

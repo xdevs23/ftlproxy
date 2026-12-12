@@ -62,6 +62,11 @@ ftlproxy-vendors-host = "wiring"
 ftlproxy-vendors-tests = "wiring"
 
 [vendors]
+amdgpu = [
+  "ftlproxy-uapi-amdgpu",
+  "ftlproxy-amdgpu",
+  "ftlproxy-amdgpu-host",
+]
 xe = [
   "ftlproxy-uapi-xe",
   "ftlproxy-xe",

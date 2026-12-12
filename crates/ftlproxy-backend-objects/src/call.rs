@@ -8,7 +8,7 @@ use ftlproxy_core::walk::{
 };
 use ftlproxy_executor::{CallError, Denied, DeniedUse};
 use ftlproxy_walk::sent::{self, SentSegments};
-use ftlproxy_walk::walk_each;
+use ftlproxy_walk::{Counterpart, walk_each};
 use ftlproxy_wire::pages::{Entries, PageRun};
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
@@ -329,21 +329,79 @@ impl Visitor for Sent<'_> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Returned {
+pub(super) struct Returned<'a> {
+    counterpart: Counterpart<'a>,
     pub(super) object: Option<ObjectId>,
     pub(super) vm: Option<(VmId, Completion)>,
     pub(super) queue: Option<QueueId>,
 }
 
-impl PartialVisitor for Returned {
+impl<'a> Returned<'a> {
+    pub(super) fn new(returned_args: &'a mut [u8]) -> Returned<'a> {
+        Returned {
+            counterpart: Counterpart::new(returned_args),
+            object: None,
+            vm: None,
+            queue: None,
+        }
+    }
+}
+
+impl Visitor for Returned<'_> {
     type Error = Errno;
 
+    fn args<W: Walk>(&mut self, s: &mut W::Struct) -> Result<(), Errno> {
+        self.counterpart.place(s);
+        W::walk(s, self)
+    }
+
+    fn scalar<T: Field>(&mut self, _: &mut T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn must_be_zero<T: Field>(&mut self, _: &T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn reserved<T: Field>(&mut self, _: &T) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn blob(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn array<W: Walk>(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn pointers<W: Walk>(&mut self, _: &mut u64, _: u32) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn record_list<R: RecordList>(
+        &mut self,
+        _: &mut u64,
+        _: &mut u32,
+        _: SubmittedWork,
+    ) -> Result<(), Errno> {
+        Ok(())
+    }
+
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
+        let value = || self.counterpart.get(field).ok_or(Errno::EIO);
         match name {
-            Name::NewObject { .. } => self.object = ObjectId::new(*field),
-            Name::NewVm { completion } => self.vm = VmId::new(*field).map(|vm| (vm, completion)),
-            Name::NewQueue { .. } => self.queue = QueueId::new(*field),
+            Name::NewObject { .. } => self.object = ObjectId::new(value()?),
+            Name::NewVm { completion } => self.vm = VmId::new(value()?).map(|vm| (vm, completion)),
+            Name::NewQueue { .. } => self.queue = QueueId::new(value()?),
             _ => {}
         }
         Ok(())
