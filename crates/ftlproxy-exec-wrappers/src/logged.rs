@@ -16,7 +16,7 @@ use ftlproxy_walk::Counterpart;
 use ftlproxy_walk::sent::{self, SentSegments};
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
-    Executed, ExportId, ObjectId, Range, SessionReply, SessionRequest, VmId, Watch,
+    Executed, ExportId, ObjectId, Range, SessionReply, SessionRequest, SessionVm, Watch,
 };
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId, WireError};
 
@@ -114,7 +114,7 @@ impl<S: Session + ?Sized, R: Registry + Send> Session for LoggedSession<S, R> {
 
 impl<S: InProcessSession + ?Sized, R: Registry> InProcess for LoggedSession<S, R> {
     fn bind_memory(&mut self, bind: MemoryBind) -> Result<(), MemoryError> {
-        let (vm, writable) = (bind.vm.0.get(), bind.access == GpuAccess::ReadWrite);
+        let (vm, writable) = (bind.vm, bind.access == GpuAccess::ReadWrite);
         let runs = bind.runs.iter().map(|run| GpuBytes {
             addr: run.addr,
             len: run.len as u64,
@@ -155,11 +155,11 @@ impl<S: InProcessSession + ?Sized, R: Registry> InProcess for LoggedSession<S, R
         reply.map(drop)
     }
 
-    fn unbind(&mut self, vm: VmId, addr: u64, len: u64) -> Result<(), MemoryError> {
+    fn unbind(&mut self, vm: SessionVm, addr: u64, len: u64) -> Result<(), MemoryError> {
         let unbound = self.inner.unbind(vm, addr, len);
         self.log.write(Event::MemoryUnbound {
             session: self.inner.id().0,
-            vm: vm.0.get(),
+            vm,
             bytes: GpuBytes { addr, len },
             error: failure(&unbound),
         });

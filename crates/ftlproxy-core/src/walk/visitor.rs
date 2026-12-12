@@ -6,7 +6,7 @@ use crate::EngineClass;
 
 use super::{
     Binding, BoundObject, CallerSpan, Completion, Dir, Feature, Field, LengthOverflow, Link,
-    MemoryObject, Name, Queue, Report, Rule, SubmittedWork, SyncUse, Syncs, Walk,
+    MemoryObject, Name, Queue, Report, Rule, SubmittedWork, SyncUse, Syncs, VmRef, Walk,
 };
 
 /// The logic of one side, applied to every field a walk hands it.
@@ -97,11 +97,27 @@ pub trait Visitor: Sized {
         self.scalar(value)
     }
 
+    /// How the work of the VM `vm` completes, if the visitor tracks the VMs of the file.
+    ///
     /// # Errors
     ///
-    /// Fails with the error of the visitor.
-    fn completion(&mut self, _vm: u32, _unknown: Errno) -> Result<Option<Completion>, Self::Error> {
+    /// Fails with the error of the visitor, such as `unknown` for a VM that the file lacks.
+    fn completion(
+        &mut self,
+        _vm: VmRef,
+        _unknown: Errno,
+    ) -> Result<Option<Completion>, Self::Error> {
         Ok(None)
+    }
+
+    /// Makes known that the call binds into the implicit VM of the open DRM file, for a bind
+    /// whose struct names no VM, in the place of a [`Name::Vm`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the visitor, such as for a file without such a VM.
+    fn file_vm(&mut self) -> Result<(), Self::Error> {
+        Ok(())
     }
 
     /// # Errors

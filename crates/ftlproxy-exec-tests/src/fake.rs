@@ -235,7 +235,7 @@ impl FakeNode {
         }
     }
 
-    fn update<T: FromBytes + IntoBytes + Immutable + KnownLayout>(
+    pub(crate) fn update<T: FromBytes + IntoBytes + Immutable + KnownLayout>(
         &self,
         args: &mut [u8],
         apply: impl FnOnce(&mut State, &mut T) -> Result<(), Errno>,
@@ -248,7 +248,7 @@ impl FakeNode {
 }
 
 impl State {
-    fn next(&mut self) -> u32 {
+    pub(crate) fn next(&mut self) -> u32 {
         self.last = self.last.max(FIRST_HANDLE - 1) + 1;
         self.last
     }
@@ -571,7 +571,7 @@ fn signal(eventfd: &OwnedFd) {
 /// # Safety
 ///
 /// `ptr` must point to them, if `count` is not 0.
-unsafe fn structs<T: FromBytes>(ptr: u64, count: u32) -> Vec<T> {
+pub(crate) unsafe fn structs<T: FromBytes>(ptr: u64, count: u32) -> Vec<T> {
     if count == 0 {
         return Vec::new();
     }

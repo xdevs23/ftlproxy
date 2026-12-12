@@ -5,7 +5,8 @@ use ftlproxy_executor::Denied;
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
-use ftlproxy_xe::nr::{GEM_CREATE, VM_CREATE};
+use ftlproxy_xe::nr::{EXEC_QUEUE_CREATE, GEM_CREATE, VM_CREATE};
+use zerocopy::IntoBytes;
 
 use super::setup::Setup;
 use crate::no_extensions;
@@ -41,5 +42,35 @@ fn a_use_that_the_policy_denies_fails_with_the_reason() {
         panic!("{failed:?}");
     };
     assert_eq!(denied.to_string(), "the use VmCreateFlag(4) is not allowed");
+    assert_eq!(setup.seen(), []);
+}
+
+#[test]
+fn creating_a_queue_for_an_unknown_vm_fails_with_the_error_of_the_walk() {
+    let mut setup = Setup::new();
+    let create = DrmXeExecQueueCreate {
+        width: 1,
+        num_placements: 1,
+        vm_id: 99,
+        ..Default::default()
+    };
+    let mut segments = no_extensions();
+    ftlproxy_wire::segment::append(
+        &mut segments,
+        DrmXeEngineClassInstance::default().as_bytes(),
+    )
+    .unwrap();
+    let failed = setup.call(EXEC_QUEUE_CREATE, &create, &segments, None);
+    assert!(
+        matches!(
+            failed,
+            Err(Failure::Refused {
+                nr: EXEC_QUEUE_CREATE,
+                errno: Errno::ENOENT,
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
     assert_eq!(setup.seen(), []);
 }

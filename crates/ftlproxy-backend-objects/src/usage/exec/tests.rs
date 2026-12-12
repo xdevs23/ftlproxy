@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 
 use ftlproxy_core::walk::Binding;
-use ftlproxy_wire::session::{QueueId, VmId};
+use ftlproxy_wire::session::{QueueId, SessionVm, VmId};
 
 use super::RepeatedExec;
 use crate::usage::tests::{EVERY, NONE, fence, map, object, usage};
@@ -12,7 +12,7 @@ use crate::usage::tests::{EVERY, NONE, fence, map, object, usage};
 fn an_exec_with_the_point_of_one_whose_work_did_not_complete_is_refused() {
     let mut usage = usage();
     usage.submitted(fence(1), EVERY).unwrap();
-    let vm = VmId::new(7).unwrap();
+    let vm = SessionVm::Created(VmId::new(7).unwrap());
     usage.reserve(vm, 1).unwrap();
     usage.bound(vm, vec![(Some(object(3)), map(0x2000, true))]);
     assert!(matches!(
@@ -30,7 +30,7 @@ fn a_completion_brings_back_what_the_execs_up_to_its_point_could_write_then() {
     usage.submitted(fence(1), EVERY).unwrap();
     usage.submitted(fence(2), EVERY).unwrap();
     usage.bound(
-        VmId::new(7).unwrap(),
+        SessionVm::Created(VmId::new(7).unwrap()),
         vec![(
             None,
             Binding::Unmap {
@@ -62,7 +62,7 @@ fn an_exec_without_a_point_gets_a_number_that_grows_with_each_exec() {
 #[test]
 fn an_exec_records_the_synced_objects_and_needs_a_watch_until_they_came_back() {
     let mut usage = usage();
-    let vm = VmId::new(7).unwrap();
+    let vm = SessionVm::Created(VmId::new(7).unwrap());
     usage.reserve(vm, 1).unwrap();
     usage.bound(vm, vec![(Some(object(3)), map(0x2000, true))]);
     let queue = fence(1).queue;

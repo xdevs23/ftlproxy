@@ -17,7 +17,7 @@ use ftlproxy_host_driver::{HostDriver, page_size};
 use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, LogFile};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vendors_host::Vendor;
-use ftlproxy_wire::session::{ExportId, ObjectId, VmId};
+use ftlproxy_wire::session::{ExportId, ObjectId, SessionVm, VmId};
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
@@ -289,7 +289,7 @@ fn the_log_records_each_operation_for_a_backend_in_the_process_with_its_result()
     let log = file.log();
     let executor = Logged::new(Policed::new(fake_xe(), xe_vendor()), log.clone(), Xe);
     let mut session = executor.open_in_process(discard_events()).unwrap();
-    let vm = VmId(NonZeroU32::new(9).unwrap());
+    let vm = SessionVm::Created(VmId(NonZeroU32::new(9).unwrap()));
     let bind = MemoryBind {
         vm,
         runs: Vec::new(),
@@ -313,14 +313,14 @@ fn the_log_records_each_operation_for_a_backend_in_the_process_with_its_result()
         [
             Event::MemoryBound {
                 session,
-                vm: 9,
+                vm,
                 runs: Vec::new(),
                 writable: false,
                 error: Some(unknown.to_string()),
             },
             Event::MemoryUnbound {
                 session,
-                vm: 9,
+                vm,
                 bytes: GpuBytes {
                     addr: 4096,
                     len: 8192
@@ -347,7 +347,7 @@ fn the_log_records_a_bind_call_by_the_ioctl_number_that_it_names() {
     let nr = WAIT_USER_FENCE;
     let call = BindCall {
         nr,
-        vm: VmId(NonZeroU32::new(9).unwrap()),
+        vm: SessionVm::Created(VmId(NonZeroU32::new(9).unwrap())),
         changes: Vec::new(),
         args: &[],
         segments: &[],
@@ -381,7 +381,7 @@ mod held {
     use ftlproxy_exec_held::{Held, HoldMessage, HoldStream};
     use ftlproxy_executor::{BindCall, Executor, InProcessExecutor, discard_events};
     use ftlproxy_uapi_xe::DRM_XE_DEVICE_QUERY_CONFIG;
-    use ftlproxy_wire::session::{ObjectId, Range, VmId};
+    use ftlproxy_wire::session::{ObjectId, Range, SessionVm, VmId};
     use ftlproxy_xe::nr::DEVICE_QUERY;
     use ftlproxy_xe::nr::WAIT_USER_FENCE;
     use zerocopy::IntoBytes;
@@ -430,7 +430,7 @@ mod held {
         let call = thread::spawn(move || {
             let call = BindCall {
                 nr,
-                vm: VmId(NonZeroU32::new(9).unwrap()),
+                vm: SessionVm::Created(VmId(NonZeroU32::new(9).unwrap())),
                 changes: Vec::new(),
                 args: &[],
                 segments: &[],

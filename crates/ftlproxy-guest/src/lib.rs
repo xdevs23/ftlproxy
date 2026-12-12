@@ -54,7 +54,9 @@ pub mod share;
 pub mod timeline;
 pub mod wait;
 
-pub use file::{CallerObject, File, Object, Shared, Submitted, Vm, VmMap, Wait, shared};
+pub use file::{
+    CallerObject, File, Object, Shared, Submitted, Vm, VmMap, Wait, enter_file_vm, shared,
+};
 pub use marshal::{Intents, Marshal, MemoryObjects, New, NewObject, Pass, Unmarshal, UserFence};
 pub use wait::Waits;
 

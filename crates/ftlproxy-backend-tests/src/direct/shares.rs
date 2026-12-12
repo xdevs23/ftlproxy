@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ftlproxy_backend_objects::Shares;
 use ftlproxy_uapi_xe::DRM_XE_VM_BIND_OP_MAP;
-use ftlproxy_wire::session::{ExportId, ObjectId, VmId};
+use ftlproxy_wire::session::{ExportId, ObjectId, SessionVm, VmId};
 use ftlproxy_wire::{SessionId, ShareId};
 use ftlproxy_xe::nr::VM_BIND;
 
@@ -76,7 +76,7 @@ fn an_object_in_guest_ram_is_shared_through_its_pages_alone() {
     assert_eq!(
         exporter.seen(),
         [RecordedRequest::Unbind(
-            VmId::new(exporting_vm).unwrap(),
+            SessionVm::Created(VmId::new(exporting_vm).unwrap()),
             0x8000..0xa000
         )]
     );

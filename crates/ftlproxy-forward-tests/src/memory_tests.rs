@@ -5,7 +5,7 @@ use core::num::NonZeroU64;
 use ftlproxy_guest::{UserMemory, forward};
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
-use ftlproxy_wire::session::{ObjectId, QueueId, VmId};
+use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_wire::{Errno, SessionId};
 use ftlproxy_xe::nr::{GEM_CREATE, VM_CREATE};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -18,6 +18,7 @@ mod binds;
 mod creates;
 mod execs;
 mod file;
+mod file_vm;
 mod host;
 mod shares;
 mod userptr;
@@ -115,7 +116,7 @@ impl Setup {
     }
 
     fn objects(&self, vm: u32) -> Vec<Option<ObjectId>> {
-        let mappings = self.file.vms[&VmId::new(vm).unwrap()].bindings.mappings();
+        let mappings = self.file.vms[&created_vm(vm)].bindings.mappings();
         mappings
             .iter()
             .map(|m| m.object.as_ref().map(|object| object.id(CREATOR).unwrap()))
@@ -134,6 +135,10 @@ impl Setup {
         self.forward_by(caller, VM_CREATE, &mut create).unwrap();
         create.vm_id
     }
+}
+
+fn created_vm(raw: u32) -> SessionVm {
+    SessionVm::Created(VmId::new(raw).unwrap())
 }
 
 fn id(raw: u32) -> ObjectId {

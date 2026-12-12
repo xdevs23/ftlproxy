@@ -7,7 +7,7 @@ use core::num::NonZeroU32;
 
 use ftlproxy_core::walk::{
     Backing, Binding, BoundObject, CallerSpan, Completion, Dir, Fit, MemoryObject, Name, Report,
-    SubmittedWork, Visitor, Walk,
+    SubmittedWork, Visitor, VmRef, Walk,
 };
 use ftlproxy_uapi_xe::{
     DRM_XE_MAX_SYNCS, DRM_XE_MEM_RANGE_ATTR_ATOMIC, DRM_XE_MEM_RANGE_ATTR_PAT,
@@ -75,7 +75,7 @@ impl Walk for VmBind {
 
     fn walk<V: Visitor>(s: &mut DrmXeVmBind, v: &mut V) -> Result<(), V::Error> {
         v.must_be_zero(&s.extensions)?;
-        let completion = v.completion(s.vm_id, Errno::EINVAL)?;
+        let completion = v.completion(VmRef::Created(s.vm_id), Errno::EINVAL)?;
         v.names(
             &mut s.vm_id,
             Name::Vm {

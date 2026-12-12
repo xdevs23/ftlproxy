@@ -11,7 +11,7 @@ use ftlproxy_executor::{
 use ftlproxy_host_driver::bind::MemoryBindError;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::session::{
-    Executed, ExportId, Fence, ObjectId, QueueId, SessionReply, SessionRequest, VmId, Watch,
+    Executed, ExportId, Fence, ObjectId, QueueId, SessionReply, SessionRequest, SessionVm, Watch,
 };
 use ftlproxy_wire::{Called, Errno, SessionId};
 use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_CREATE, GEM_CREATE, VM_CREATE};
@@ -32,7 +32,7 @@ pub(super) enum RecordedRequest {
         unmaps: Vec<Range<u64>>,
         operations: u32,
     },
-    Unbind(VmId, Range<u64>),
+    Unbind(SessionVm, Range<u64>),
     MemoryWatch(usize),
     Watch,
     Read,
@@ -164,7 +164,7 @@ impl InProcess for RecordingSession {
         Ok(())
     }
 
-    fn unbind(&mut self, vm: VmId, addr: u64, len: u64) -> Result<(), MemoryError> {
+    fn unbind(&mut self, vm: SessionVm, addr: u64, len: u64) -> Result<(), MemoryError> {
         self.seen
             .push(RecordedRequest::Unbind(vm, addr..addr + len));
         Ok(())

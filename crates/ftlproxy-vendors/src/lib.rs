@@ -45,7 +45,11 @@
 //! - It maps the engine classes of its uAPI onto [`EngineClass`]. A class outside them arrives as
 //!   `EngineClass::Unknown`. A new kind of work changes the plan language and is a separate
 //!   change.
-//! - Each queue and bind uses a VM that an ioctl of the file created.
+//!
+//! A queue or a bind of the driver uses a VM that an ioctl of the file created, or the implicit VM
+//! that each open DRM file of the driver owns: its walks name that VM as [`VmRef::OfFile`] for a
+//! new queue and through [`Visitor::file_vm`] for a bind, and [`Registry::file_vm`] states how its
+//! work completes.
 //!
 //! A driver that does not fit changes the shared concept first, in a change of its own.
 //!
@@ -56,6 +60,9 @@
 //! [`EngineClass`]: ftlproxy_core::EngineClass
 //! [`Policy`]: ftlproxy_core::policy::Policy
 //! [`Registry`]: ftlproxy_core::walk::Registry
+//! [`Registry::file_vm`]: ftlproxy_core::walk::Registry::file_vm
+//! [`Visitor::file_vm`]: ftlproxy_core::walk::Visitor::file_vm
+//! [`VmRef::OfFile`]: ftlproxy_core::walk::VmRef::OfFile
 
 #![no_std]
 #![forbid(unsafe_code)]

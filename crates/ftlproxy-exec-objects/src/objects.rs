@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::mem;
-use std::num::NonZeroU32;
 use std::ops::Range as Span;
 use std::sync::Arc;
 
@@ -9,7 +8,7 @@ use ftlproxy_host_driver::copy::{ObjectHandle, Part};
 use ftlproxy_host_driver::{Mapped, Node};
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{
-    CHANGE_BLOCK, Change, ChangeList, Changes, JoinedChanges, ObjectId, Range, RangeList,
+    CHANGE_BLOCK, Change, ChangeList, Changes, JoinedChanges, ObjectId, Range, RangeList, SessionVm,
 };
 use ftlproxy_wire::span::cut_at_multiples;
 
@@ -30,7 +29,7 @@ pub struct Objects {
 struct Object {
     handle: u32,
     size: u64,
-    vm: Option<NonZeroU32>,
+    vm: Option<SessionVm>,
     export_refused: Option<Errno>,
     mapping: Option<Arc<dyn Mapped>>,
     shadow: Shadow,
@@ -67,7 +66,7 @@ impl Objects {
         &mut self,
         handle: u32,
         size: u64,
-        vm: Option<NonZeroU32>,
+        vm: Option<SessionVm>,
         export_refused: Option<Errno>,
     ) -> Result<ObjectId, Errno> {
         let id = self.table.insert(Object {
@@ -136,6 +135,15 @@ impl Objects {
     /// Fails with `ENOENT` for an object that the session lacks.
     pub fn size(&self, id: ObjectId) -> Result<u64, Errno> {
         Ok(self.table.get(id.get())?.size)
+    }
+
+    /// The VM that the object is private to, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` for an object that the session lacks.
+    pub fn vm(&self, id: ObjectId) -> Result<Option<SessionVm>, Errno> {
+        Ok(self.table.get(id.get())?.vm)
     }
 
     pub fn remove(&mut self, id: ObjectId) {

@@ -44,6 +44,7 @@ macro_rules! vendors {
             use ::ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait};
             use ::ftlproxy_log::CountedEngine;
             use ::ftlproxy_wire::Errno;
+            use ::ftlproxy_wire::session::SessionVm;
             use ::serde_json::Value;
 
             impl Policy for Vendor {
@@ -112,7 +113,7 @@ macro_rules! vendors {
                 fn unbind(
                     &self,
                     node: &dyn Node,
-                    vm: u32,
+                    vm: SessionVm,
                     spans: &[Range<u64>],
                 ) -> Result<(), BindError> {
                     match (self.0, node, vm, spans) {

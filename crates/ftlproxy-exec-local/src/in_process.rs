@@ -13,7 +13,7 @@ use ftlproxy_executor::{
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError, MemoryBinder, MemoryMap};
 use ftlproxy_host_driver::{HostVendorDriver, Mapped, Node};
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::{Executed, ObjectId, VmId, Watch};
+use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
 use vm_memory::{Bytes, MmapRegion, VolatileMemory};
 
 use super::LocalSession;
@@ -100,7 +100,7 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
             .map_err(Into::into)
     }
 
-    fn unbind(&mut self, vm: VmId, addr: u64, len: u64) -> Result<(), MemoryError> {
+    fn unbind(&mut self, vm: SessionVm, addr: u64, len: u64) -> Result<(), MemoryError> {
         let id = self.vm(vm)?;
         let span = whole_pages(addr, len, self.state.page).ok_or(MemoryError::UnbindRange)?;
         let state = &mut self.state;
@@ -129,15 +129,14 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
 }
 
 impl<V: HostVendorDriver> LocalSession<V> {
-    fn vm(&mut self, vm: VmId) -> Result<u32, MemoryError> {
+    fn vm(&mut self, vm: SessionVm) -> Result<SessionVm, MemoryError> {
         if self.lost() {
             return Err(MemoryError::Lost);
         }
-        let id = vm.0.get();
-        if !self.state.has_vm(id) {
+        if !self.state.vms.contains_key(&vm) {
             return Err(MemoryError::UnknownVm(vm));
         }
-        Ok(id)
+        Ok(vm)
     }
 }
 
@@ -185,11 +184,11 @@ impl Mapped for ProcessMapping {
 
 pub(super) struct BoundMemory {
     unbind: Box<UnbindSpans>,
-    vms: HashMap<u32, BTreeMap<u64, BoundRun>>,
-    unknown: HashMap<u32, Vec<MemoryRun>>,
+    vms: HashMap<SessionVm, BTreeMap<u64, BoundRun>>,
+    unknown: HashMap<SessionVm, Vec<MemoryRun>>,
 }
 
-type UnbindSpans = dyn Fn(u32, &[Span<u64>]) -> Result<(), BindError> + Send;
+type UnbindSpans = dyn Fn(SessionVm, &[Span<u64>]) -> Result<(), BindError> + Send;
 
 struct BoundRun {
     end: u64,
@@ -205,7 +204,7 @@ impl BoundMemory {
         }
     }
 
-    pub(super) fn record(&mut self, vm: u32, runs: Vec<MemoryRun>) {
+    pub(super) fn record(&mut self, vm: SessionVm, runs: Vec<MemoryRun>) {
         let ranges = self.vms.entry(vm).or_default();
         for run in runs {
             let end = run.addr + run.len as u64;
@@ -220,11 +219,11 @@ impl BoundMemory {
         }
     }
 
-    pub(super) fn retain_unknown(&mut self, vm: u32, runs: Vec<MemoryRun>) {
+    pub(super) fn retain_unknown(&mut self, vm: SessionVm, runs: Vec<MemoryRun>) {
         self.unknown.entry(vm).or_default().extend(runs);
     }
 
-    pub(super) fn apply(&mut self, vm: u32, changes: Vec<MemoryChange>) {
+    pub(super) fn apply(&mut self, vm: SessionVm, changes: Vec<MemoryChange>) {
         for change in changes {
             match change {
                 MemoryChange::Map(run) => self.record(vm, vec![run]),
@@ -233,13 +232,13 @@ impl BoundMemory {
         }
     }
 
-    pub(super) fn release(&mut self, vm: u32, unmapped: &Span<u64>) {
+    pub(super) fn release(&mut self, vm: SessionVm, unmapped: &Span<u64>) {
         if let Some(ranges) = self.vms.get_mut(&vm) {
             release(ranges, unmapped);
         }
     }
 
-    pub(super) fn release_vm(&mut self, vm: u32) {
+    pub(super) fn release_vm(&mut self, vm: SessionVm) {
         let _gone = self.vms.remove(&vm);
         let _unknown = self.unknown.remove(&vm);
     }
@@ -279,7 +278,7 @@ impl Drop for BoundMemory {
 
 fn unbind_at_drop(
     unbind: &UnbindSpans,
-    vm: u32,
+    vm: SessionVm,
     ranges: BTreeMap<u64, BoundRun>,
     runs: Vec<MemoryRun>,
 ) {

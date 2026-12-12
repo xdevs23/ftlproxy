@@ -5,15 +5,17 @@
 //!
 //! The DRM core of the guest stores the handles of the objects and the syncobjs of a file, and the
 //! module provides them through [`File`]. A handle never crosses to the host: a call refers to an
-//! object by the id that the backend gave it. The VMs have the ids that the host gave them, and
-//! their binding records follow the binds of the file, each mapping with the object that it maps.
+//! object by the id that the backend gave it. The VMs that ioctls created have the ids that the
+//! host gave them, and a file of a driver with an implicit VM of the file has that VM from the
+//! start, as [`enter_file_vm`] enters it. The binding records of each VM follow the binds of the
+//! file, each mapping with the object that it maps.
 //! The queues have the ids that the host gave them as well, each with the timeline whose points
 //! the fences of its work are.
 
 use ftlproxy_core::driver::DriverState;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
+use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Registry};
 use ftlproxy_vm::{Bindings, List};
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId, VmId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm};
 use ftlproxy_wire::{Buffer, Errno, OutOfMemory, SessionId};
 
 use crate::NewObject;
@@ -212,13 +214,14 @@ pub enum Submitted {
 /// An object of the file `F` as the binding records of its VMs have it.
 pub type Object<F> = <<<F as File>::Vms as VmMap>::Mappings as List>::Object;
 
-/// The VMs of a guest file by their ids.
+/// The VMs of a guest file: the ones that ioctls created by their ids, and the implicit VM of the
+/// file.
 pub trait VmMap {
     /// The storage of the binding records of each VM.
     type Mappings: List;
 
     /// The VM `vm`, if the file has it.
-    fn get(&mut self, vm: VmId) -> Option<&mut Vm<Self::Mappings>>;
+    fn get(&mut self, vm: SessionVm) -> Option<&mut Vm<Self::Mappings>>;
 
     /// # Errors
     ///
@@ -228,10 +231,24 @@ pub trait VmMap {
     /// # Errors
     ///
     /// Fails when the room was not made.
-    fn insert(&mut self, vm: VmId, completion: Completion) -> Result<(), OutOfMemory>;
+    fn insert(&mut self, vm: SessionVm, completion: Completion) -> Result<(), OutOfMemory>;
 
     /// Removes the VM `vm`.
-    fn remove(&mut self, vm: VmId);
+    fn remove(&mut self, vm: SessionVm);
+}
+
+/// Enters the implicit VM of the file into `vms`, the VMs of a guest file that opens, when the
+/// driver of `registry` has one, so that the queues and the binds of the file find it.
+///
+/// # Errors
+///
+/// Fails without memory for the VM.
+pub fn enter_file_vm<R: Registry, V: VmMap>(registry: &R, vms: &mut V) -> Result<(), OutOfMemory> {
+    let Some(completion) = registry.file_vm() else {
+        return Ok(());
+    };
+    vms.reserve()?;
+    vms.insert(SessionVm::OfFile, completion)
 }
 
 /// A VM of a guest file.

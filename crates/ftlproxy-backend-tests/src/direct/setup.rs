@@ -8,7 +8,7 @@ use ftlproxy_backend_region::{Region, SessionIds};
 use ftlproxy_backend_region_fake::{self as fake, Fake, FakeKernelVhost};
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
-use ftlproxy_core::walk::{Feature, Ioctl, Operation, Registry, Visitor};
+use ftlproxy_core::walk::{Completion, Feature, Ioctl, Operation, Registry, Visitor};
 use ftlproxy_executor::{CallError, InProcessSession};
 use ftlproxy_log::LogFile;
 use ftlproxy_residency_direct::Direct;
@@ -50,6 +50,10 @@ impl Registry for Counting {
     fn ioctl<V: Visitor>(&self, nr: u32) -> Option<Ioctl<V>> {
         let _earlier_walks_read_from_the_total = self.0.fetch_add(1, Ordering::Relaxed);
         xe_vendor().ioctl(nr)
+    }
+
+    fn file_vm(&self) -> Option<Completion> {
+        xe_vendor().file_vm()
     }
 }
 

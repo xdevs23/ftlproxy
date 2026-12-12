@@ -453,6 +453,7 @@ dependencies = [
  "ftlproxy-backend-test-support",
  "ftlproxy-core",
  "ftlproxy-executor",
+ "ftlproxy-file-vm-stand-in",
  "ftlproxy-host-driver",
  "ftlproxy-log",
  "ftlproxy-mutex-lock",
@@ -643,6 +644,7 @@ dependencies = [
  "ftlproxy-exec-transport",
  "ftlproxy-exec-wrappers",
  "ftlproxy-executor",
+ "ftlproxy-file-vm-stand-in",
  "ftlproxy-host-driver",
  "ftlproxy-log",
  "ftlproxy-mutex-lock",
@@ -701,10 +703,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ftlproxy-file-vm-stand-in"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-core",
+ "ftlproxy-host-driver",
+ "ftlproxy-log",
+ "ftlproxy-uapi",
+ "ftlproxy-wire",
+ "zerocopy",
+]
+
+[[package]]
 name = "ftlproxy-forward-tests"
 version = "0.1.0"
 dependencies = [
  "ftlproxy-core",
+ "ftlproxy-file-vm-stand-in",
  "ftlproxy-guest",
  "ftlproxy-uapi",
  "ftlproxy-uapi-xe",
@@ -841,6 +856,7 @@ version = "0.1.0"
 dependencies = [
  "ftlproxy-causes",
  "ftlproxy-core",
+ "ftlproxy-wire",
  "serde",
  "serde_json",
  "tempfile",

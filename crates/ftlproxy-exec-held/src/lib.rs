@@ -13,7 +13,7 @@ use ftlproxy_executor::{
 };
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::{
-    Executed, ExportId, ObjectId, SessionReply, SessionRequest, VmId, Watch,
+    Executed, ExportId, ObjectId, SessionReply, SessionRequest, SessionVm, Watch,
 };
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
 use serde::{Deserialize, Serialize};
@@ -165,7 +165,7 @@ impl<S: InProcessSession + ?Sized> InProcess for HeldSession<S> {
         self.inner.watch_memory(watch, memory)
     }
 
-    fn unbind(&mut self, vm: VmId, addr: u64, len: u64) -> Result<(), MemoryError> {
+    fn unbind(&mut self, vm: SessionVm, addr: u64, len: u64) -> Result<(), MemoryError> {
         self.inner.unbind(vm, addr, len)
     }
 

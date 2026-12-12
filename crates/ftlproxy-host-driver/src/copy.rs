@@ -2,9 +2,9 @@
 
 use std::error::Error;
 use std::fmt;
-use std::num::NonZeroU32;
 
 use ftlproxy_wire::Errno;
+use ftlproxy_wire::session::SessionVm;
 
 pub trait CopyEngine: Send {
     /// # Errors
@@ -44,7 +44,7 @@ impl Error for CopyFailure {}
 pub struct ObjectHandle {
     pub handle: u32,
     pub size: u64,
-    pub vm: Option<NonZeroU32>,
+    pub vm: Option<SessionVm>,
 }
 
 pub struct Part<B> {

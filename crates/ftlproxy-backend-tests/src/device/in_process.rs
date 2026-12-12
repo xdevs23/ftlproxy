@@ -12,7 +12,7 @@ use ftlproxy_residency_direct::Direct;
 use ftlproxy_uapi_xe::{
     DRM_XE_VM_CREATE_FLAG_FAULT_MODE, DRM_XE_VM_CREATE_FLAG_LR_MODE, DrmXeVmCreate,
 };
-use ftlproxy_wire::session::{Executed, ObjectId, VmId, Watch};
+use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
 use ftlproxy_wire::{Call, Errno, Request};
 use ftlproxy_xe::nr::VM_CREATE;
 use zerocopy::IntoBytes;
@@ -40,7 +40,7 @@ impl InProcess for FakeSession {
         unreachable!("no test in direct mode watches memory")
     }
 
-    fn unbind(&mut self, _: VmId, _: u64, _: u64) -> Result<(), MemoryError> {
+    fn unbind(&mut self, _: SessionVm, _: u64, _: u64) -> Result<(), MemoryError> {
         unreachable!("no test in direct mode unbinds")
     }
 

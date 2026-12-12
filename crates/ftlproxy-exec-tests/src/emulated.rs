@@ -13,7 +13,7 @@ use ftlproxy_host_driver::sweep::{Recorded, Replied};
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi::ioc_nr;
 use ftlproxy_uapi_xe::*;
-use ftlproxy_wire::session::{ChangeList, ObjectId, Range, VmId};
+use ftlproxy_wire::session::{ChangeList, ObjectId, Range, SessionVm, VmId};
 use ftlproxy_wire::{Errno, PciConfigHeader};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
@@ -22,6 +22,8 @@ use rustix::fs::{SealFlags, fcntl_get_seals};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::no_extensions;
+
+mod file_vm;
 
 const GEM_CLOSE: u32 = ioc_nr(DRM_IOCTL_GEM_CLOSE);
 const PAGE: u64 = 4096;
@@ -223,13 +225,13 @@ fn a_bind_call_emulates_the_ioctl_that_it_names() {
     };
     let destroyed = session.bind_call(BindCall {
         nr: VM_DESTROY,
-        vm: VmId::new(vm).unwrap(),
+        vm: SessionVm::Created(VmId::new(vm).unwrap()),
         changes: Vec::new(),
         args: destroy.as_bytes(),
         segments: &[],
     });
     assert_eq!(destroyed.unwrap().called.result, Ok(Vec::new()));
-    let vm = VmId::new(vm).unwrap();
+    let vm = SessionVm::Created(VmId::new(vm).unwrap());
     assert_eq!(
         session.unbind(vm, 0, PAGE),
         Err(MemoryError::UnknownVm(vm)),

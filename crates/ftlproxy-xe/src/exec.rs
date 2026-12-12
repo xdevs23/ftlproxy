@@ -8,7 +8,7 @@ use core::num::TryFromIntError;
 
 use ftlproxy_core::EngineClass;
 use ftlproxy_core::walk::{
-    Completion, Dir, DriverQueueState, Link, Name, SubmittedWork, Visitor, Walk,
+    Completion, Dir, DriverQueueState, Link, Name, SubmittedWork, Visitor, VmRef, Walk,
 };
 use ftlproxy_uapi_xe::{
     DRM_XE_ENGINE_CLASS_COMPUTE, DRM_XE_ENGINE_CLASS_COPY, DRM_XE_ENGINE_CLASS_RENDER,
@@ -59,7 +59,7 @@ impl Walk for ExecQueueCreate {
             Use::ExecQueueFlag,
         )?;
         let new = Name::NewQueue {
-            vm: s.vm_id,
+            vm: VmRef::Created(s.vm_id),
             unknown: Errno::ENOENT,
             state: QueueWidth(s.width).into(),
         };

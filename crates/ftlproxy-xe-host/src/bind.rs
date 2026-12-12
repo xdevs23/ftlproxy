@@ -16,7 +16,7 @@ use ftlproxy_uapi_xe::{
     DrmXeVmBindOp,
 };
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::Compare;
+use ftlproxy_wire::session::{Compare, SessionVm};
 use ftlproxy_xe::sync::Sync;
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
@@ -94,6 +94,15 @@ impl BindOp {
 impl From<ObjectOp> for BindOp {
     fn from(op: ObjectOp) -> BindOp {
         BindOp(op.0)
+    }
+}
+
+/// The id of the VM `vm`: xe files have only the VMs that `VM_CREATE` makes, so a bind into an
+/// implicit VM of the file is refused as a bind into a VM that the file lacks.
+pub(crate) fn created_vm(vm: SessionVm) -> Result<u32, BindError> {
+    match vm {
+        SessionVm::Created(id) => Ok(id.get()),
+        SessionVm::OfFile => Err(BindError::Refused(Errno::EINVAL)),
     }
 }
 
@@ -234,7 +243,8 @@ impl UserptrBinder {
 }
 
 impl MemoryBinder for UserptrBinder {
-    fn bind(&self, vm: u32, maps: &[MemoryMap]) -> Result<(), MemoryBindError> {
+    fn bind(&self, vm: SessionVm, maps: &[MemoryMap]) -> Result<(), MemoryBindError> {
+        let vm = created_vm(vm).map_err(MemoryBindError::Bind)?;
         let ops: Vec<_> = (maps.iter())
             .map(|map| BindOp::map_memory(map, self.pat_index))
             .collect();

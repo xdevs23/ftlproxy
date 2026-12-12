@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-file-vm-stand-in"
+description = "A stand-in driver for tests whose queues and binds use the implicit VM of the open file, with its walks, its guest driver and its host half"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.ftlproxy]
+role = "test"
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+zerocopy.workspace = true

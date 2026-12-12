@@ -84,6 +84,7 @@ ftlproxy-exec-tests = { path = "crates/ftlproxy-exec-tests" }
 ftlproxy-exec-transport = { path = "crates/ftlproxy-exec-transport" }
 ftlproxy-exec-wrappers = { path = "crates/ftlproxy-exec-wrappers" }
 ftlproxy-executor = { path = "crates/ftlproxy-executor" }
+ftlproxy-file-vm-stand-in = { path = "crates/ftlproxy-file-vm-stand-in" }
 ftlproxy-forward-tests = { path = "crates/ftlproxy-forward-tests" }
 ftlproxy-guest = { path = "crates/ftlproxy-guest" }
 ftlproxy-guest-shares = { path = "crates/ftlproxy-guest-shares" }

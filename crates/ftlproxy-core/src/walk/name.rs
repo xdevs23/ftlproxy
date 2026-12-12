@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
-use core::num::NonZeroU32;
-
 use ftlproxy_wire::Errno;
+use ftlproxy_wire::session::{SessionVm, VmId};
 
 use super::{Completion, DriverQueueState};
 
@@ -19,8 +18,8 @@ pub enum Name {
         size: u64,
         /// Where the forwarder stores the pages of the object.
         residence: Residence,
-        /// The id of the VM that the object belongs to, the only one that may bind it, if any.
-        vm: Option<NonZeroU32>,
+        /// The VM that the object belongs to, the only one that may bind it, if any.
+        vm: Option<VmRef>,
         /// The error number for a `vm` that the caller lacks.
         unknown: Errno,
         /// The error number with which the driver refuses to export the object as a dma-buf, if
@@ -53,8 +52,8 @@ pub enum Name {
     },
     /// A new queue, whose id the callee writes.
     NewQueue {
-        /// The id of the VM of the queue.
-        vm: u32,
+        /// The VM of the queue.
+        vm: VmRef,
         /// The error number for a `vm` that the caller lacks.
         unknown: Errno,
         /// The state that the driver has for the queue, which the walks of the calls on the queue
@@ -75,4 +74,46 @@ pub enum Residence {
     GuestRam,
     /// On the host only, such as memory of the device.
     Host,
+}
+
+/// A VM that a field of a call names: one that an earlier ioctl of the file created, or the
+/// implicit VM of the open DRM file, which the queues and the binds of a driver without VM ids use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VmRef {
+    /// A VM that an earlier ioctl of the file created, by its id.
+    Created(u32),
+    /// The implicit VM that the open DRM file owns.
+    OfFile,
+}
+
+impl VmRef {
+    /// The VM of the session that the reference names: `None` for the id 0, which no driver
+    /// gives a VM.
+    #[must_use]
+    pub const fn session_vm(self) -> Option<SessionVm> {
+        match self {
+            VmRef::Created(id) => match VmId::new(id) {
+                Some(vm) => Some(SessionVm::Created(vm)),
+                None => None,
+            },
+            VmRef::OfFile => Some(SessionVm::OfFile),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_names_the_vm_of_the_session_that_it_refers_to() {
+        let created = VmId::new(7).map(SessionVm::Created);
+        assert_eq!(VmRef::Created(7).session_vm(), created);
+        assert_eq!(VmRef::OfFile.session_vm(), Some(SessionVm::OfFile));
+    }
+
+    #[test]
+    fn the_id_0_names_no_vm() {
+        assert_eq!(VmRef::Created(0).session_vm(), None);
+    }
 }

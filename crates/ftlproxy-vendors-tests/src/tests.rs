@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::slice;
 use std::sync::Arc;
 
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
@@ -11,6 +12,7 @@ use ftlproxy_uapi_xe::{
 };
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::Errno;
+use ftlproxy_wire::session::{SessionVm, VmId};
 use ftlproxy_xe::DRIVER_NAME;
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -61,12 +63,22 @@ fn the_host_driver_passes_the_node_to_its_vendor_for_a_binder_of_memory() {
 #[test]
 fn the_host_driver_passes_an_unbind_to_its_vendor() {
     let node = FailingNode::new(FAILURE);
-    let unbound = xe_vendor().unbind(&node, 5, &[0x1000..0x3000, 0x8000..0x9000]);
+    let vm = SessionVm::Created(VmId::new(5).unwrap());
+    let unbound = xe_vendor().unbind(&node, vm, &[0x1000..0x3000, 0x8000..0x9000]);
     assert_eq!(unbound, Err(BindError::Refused(FAILURE)));
     let [issued]: [Issued; 1] = node.issued().try_into().unwrap();
     assert_eq!(issued.cmd, DRM_IOCTL_XE_VM_BIND);
     let bind = DrmXeVmBind::read_from_bytes(&issued.arg).unwrap();
     assert_eq!((bind.vm_id, bind.num_binds), (5, 2));
+}
+
+#[test]
+fn an_unbind_from_an_implicit_vm_of_the_file_is_refused_without_an_ioctl_on_xe() {
+    let node = FailingNode::new(FAILURE);
+    let span = 0x1000..0x3000;
+    let unbound = xe_vendor().unbind(&node, SessionVm::OfFile, slice::from_ref(&span));
+    assert_eq!(unbound, Err(BindError::Refused(Errno::EINVAL)));
+    assert_eq!(node.issued(), []);
 }
 
 #[test]

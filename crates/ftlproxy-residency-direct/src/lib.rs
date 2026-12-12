@@ -11,7 +11,7 @@ use ftlproxy_residency::pages::{self, guest_mapping};
 use ftlproxy_residency::{ExecutorForm, New, Residency, Resident, Runs};
 use ftlproxy_vm::{Bindings, Mapping};
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::{ObjectId, VmId};
+use ftlproxy_wire::session::{ObjectId, SessionVm};
 use vm_memory::GuestMemoryMmap;
 
 pub struct Direct<V> {
@@ -65,7 +65,7 @@ impl<V: GuestBindRewrite + Send + Sync> Bind for Direct<V> {
         &self,
         args: &[u8],
         segments: &[u8],
-        vm: VmId,
+        vm: SessionVm,
         context: BindContext<'_>,
     ) -> Result<Rewritten, Errno> {
         let BindContext {

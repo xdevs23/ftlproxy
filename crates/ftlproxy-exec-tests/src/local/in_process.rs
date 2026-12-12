@@ -18,7 +18,9 @@ use ftlproxy_uapi_xe::{
     DRM_XE_VM_BIND_OP_MAP_USERPTR, DRM_XE_VM_BIND_OP_UNMAP, DrmXeGt, DrmXeVmBind, DrmXeVmBindOp,
     DrmXeVmDestroy,
 };
-use ftlproxy_wire::session::{Compare, Executed, ObjectId, SessionEvent, VmId, Watch, WatchId};
+use ftlproxy_wire::session::{
+    Compare, Executed, ObjectId, SessionEvent, SessionVm, VmId, Watch, WatchId,
+};
 use ftlproxy_wire::{Errno, SessionId};
 use ftlproxy_xe::nr::{VM_BIND, WAIT_USER_FENCE};
 use vm_memory::{FileOffset, MmapRegion};
@@ -48,8 +50,8 @@ fn session() -> (Arc<FakeNode>, LocalSession, u32) {
     (node, session, vm)
 }
 
-fn vm_id(vm: u32) -> VmId {
-    VmId(NonZeroU32::new(vm).unwrap())
+fn vm_id(vm: u32) -> SessionVm {
+    SessionVm::Created(VmId(NonZeroU32::new(vm).unwrap()))
 }
 
 fn page_len() -> usize {

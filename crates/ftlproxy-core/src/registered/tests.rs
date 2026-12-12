@@ -15,7 +15,7 @@ use ftlproxy_wire::session::{ObjectId, QueueId};
 use crate::DrmName;
 use crate::driver::{Condition, Create, Driver, DriverState, GuestServices, Rewrite};
 use crate::rewrite::ClockId;
-use crate::walk::{Ioctl, Operation, Registry, Visitor};
+use crate::walk::{Completion, Ioctl, Operation, Registry, Visitor};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Fake<const ID: u8>;
@@ -48,6 +48,7 @@ enum Call {
     Ioctl { fake: u8, nr: u32 },
     Operation { fake: u8, nr: u32 },
     Selector { fake: u8, nr: u32 },
+    FileVm { fake: u8 },
     Forwards { fake: u8, nr: u32 },
     Local { fake: u8, nr: u32 },
     Rewrite { fake: u8, operation: Operation },
@@ -88,6 +89,11 @@ impl<const ID: u8> Registry for Fake<ID> {
     fn selector(&self, nr: u32, _: &[u8]) -> Option<u32> {
         record(Call::Selector { fake: ID, nr });
         (ID == 2).then_some(3)
+    }
+
+    fn file_vm(&self) -> Option<Completion> {
+        record(Call::FileVm { fake: ID });
+        (ID == 2).then_some(Completion::Syncobj)
     }
 }
 
@@ -236,6 +242,15 @@ fn the_registry_passes_the_selector_of_a_call_to_its_vendor() {
     for (fake, vendor) in vendors() {
         assert_eq!(vendor.selector(9, &[]), (fake == 2).then_some(3));
         assert_eq!(recorded(), [Call::Selector { fake, nr: 9 }]);
+    }
+}
+
+#[test]
+fn the_registry_passes_the_vm_of_the_file_to_its_vendor() {
+    for (fake, vendor) in vendors() {
+        let file_vm = (fake == 2).then_some(Completion::Syncobj);
+        assert_eq!(vendor.file_vm(), file_vm);
+        assert_eq!(recorded(), [Call::FileVm { fake }]);
     }
 }
 

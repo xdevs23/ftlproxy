@@ -6,7 +6,7 @@ use ftlproxy_core::walk::{Binding, Completion, DriverQueueState, Queue as WalkQu
 use ftlproxy_log::RecordedId;
 use ftlproxy_vm::{Bindings, Mapping, ObjectOffset};
 use ftlproxy_wire::OutOfMemory;
-use ftlproxy_wire::session::{ObjectId, QueueId, VmId};
+use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
 
 mod exec;
 mod watch;
@@ -14,9 +14,8 @@ mod watch;
 use exec::ExecRecords;
 pub(crate) use exec::RepeatedExec;
 
-#[derive(Default)]
 pub struct Usage {
-    vms: BTreeMap<VmId, Vm>,
+    vms: BTreeMap<SessionVm, Vm>,
     queues: HashMap<QueueId, Queue>,
     execs: ExecRecords,
 }
@@ -27,31 +26,52 @@ struct Vm {
 }
 
 struct Queue {
-    vm: VmId,
+    vm: SessionVm,
     state: DriverQueueState,
 }
 
+impl Vm {
+    fn new(completion: Completion) -> Vm {
+        Vm {
+            bindings: Bindings::new(Vec::new()),
+            completion,
+        }
+    }
+}
+
 impl Usage {
+    /// The usage of a session that opens: no VM but the implicit one of the file, which the
+    /// driver has when `file_vm` states how its work completes.
+    #[must_use]
+    pub fn new(file_vm: Option<Completion>) -> Usage {
+        let file_vm = file_vm.map(|completion| (SessionVm::OfFile, Vm::new(completion)));
+        Usage {
+            vms: file_vm.into_iter().collect(),
+            queues: HashMap::new(),
+            execs: ExecRecords::default(),
+        }
+    }
+
     pub(crate) fn add_vm(&mut self, vm: VmId, completion: Completion) -> Result<(), RecordedId> {
-        let btree_map::Entry::Vacant(slot) = self.vms.entry(vm) else {
+        let btree_map::Entry::Vacant(slot) = self.vms.entry(SessionVm::Created(vm)) else {
             return Err(RecordedId::Vm(vm.get()));
         };
-        let bindings = Bindings::new(Vec::new());
-        let _record_reached_later_by_its_id = slot.insert(Vm {
-            bindings,
-            completion,
-        });
+        let _record_reached_later_by_its_id = slot.insert(Vm::new(completion));
         Ok(())
     }
 
+    pub(crate) fn has_vm(&self, vm: SessionVm) -> bool {
+        self.vms.contains_key(&vm)
+    }
+
     pub(crate) fn remove_vm(&mut self, vm: VmId) {
-        let _destroyed = self.vms.remove(&vm);
+        let _destroyed = self.vms.remove(&SessionVm::Created(vm));
     }
 
     pub(crate) fn add_queue(
         &mut self,
         queue: QueueId,
-        vm: VmId,
+        vm: SessionVm,
         state: DriverQueueState,
     ) -> Result<(), RecordedId> {
         let hash_map::Entry::Vacant(slot) = self.queues.entry(queue) else {
@@ -75,14 +95,14 @@ impl Usage {
         self.execs.ended(queue)
     }
 
-    pub(crate) fn reserve(&mut self, vm: VmId, operations: usize) -> Result<(), OutOfMemory> {
+    pub(crate) fn reserve(&mut self, vm: SessionVm, operations: usize) -> Result<(), OutOfMemory> {
         match self.vms.get_mut(&vm) {
             Some(vm) => vm.bindings.reserve(operations),
             None => Ok(()),
         }
     }
 
-    pub(crate) fn bound(&mut self, vm: VmId, binds: Vec<(Option<ObjectId>, Binding)>) {
+    pub(crate) fn bound(&mut self, vm: SessionVm, binds: Vec<(Option<ObjectId>, Binding)>) {
         let Some(vm) = self.vms.get_mut(&vm) else {
             return;
         };
@@ -104,14 +124,14 @@ impl Usage {
     }
 
     #[must_use]
-    pub fn bindings(&self, vm: VmId) -> Bindings<Vec<Mapping<ObjectId>>> {
+    pub fn bindings(&self, vm: SessionVm) -> Bindings<Vec<Mapping<ObjectId>>> {
         self.vms
             .get(&vm)
             .map_or_else(|| Bindings::new(Vec::new()), |vm| vm.bindings.clone())
     }
 
     #[must_use]
-    pub fn object_mappings(&self, vm: VmId, object: ObjectId) -> Vec<std::ops::Range<u64>> {
+    pub fn object_mappings(&self, vm: SessionVm, object: ObjectId) -> Vec<std::ops::Range<u64>> {
         let Some(vm) = self.vms.get(&vm) else {
             return Vec::new();
         };
@@ -124,7 +144,7 @@ impl Usage {
     }
 
     #[must_use]
-    pub fn every_mapping_of(&self, object: ObjectId) -> Vec<(VmId, std::ops::Range<u64>)> {
+    pub fn every_mapping_of(&self, object: ObjectId) -> Vec<(SessionVm, std::ops::Range<u64>)> {
         self.vms
             .keys()
             .flat_map(|&vm| {
@@ -143,7 +163,7 @@ impl Usage {
         }
     }
 
-    fn mapped(&self, vm: VmId, keep: impl Fn(&Mapping<ObjectId>) -> bool) -> Vec<ObjectId> {
+    fn mapped(&self, vm: SessionVm, keep: impl Fn(&Mapping<ObjectId>) -> bool) -> Vec<ObjectId> {
         let mappings = self.vms.get(&vm).map(|vm| vm.bindings.mappings());
         let mappings = mappings.unwrap_or_default().iter();
         mappings

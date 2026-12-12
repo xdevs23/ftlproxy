@@ -6,7 +6,7 @@
 
 use core::num::NonZeroU32;
 
-use ftlproxy_core::walk::{Link, Name, Residence, Visitor, Walk};
+use ftlproxy_core::walk::{Link, Name, Residence, Visitor, VmRef, Walk};
 use ftlproxy_uapi_xe::{
     DRM_XE_GEM_CPU_CACHING_WB, DRM_XE_GEM_CPU_CACHING_WC, DRM_XE_GEM_CREATE_EXTENSION_SET_PROPERTY,
     DRM_XE_GEM_CREATE_FLAG_DEFER_BACKING, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM,
@@ -67,7 +67,7 @@ impl Walk for GemCreate {
         if caching == 0 || caching > DRM_XE_GEM_CPU_CACHING_WC {
             return v.deny(&Refusal::UnknownValue);
         }
-        let vm = NonZeroU32::new(s.vm_id);
+        let vm = NonZeroU32::new(s.vm_id).map(|vm| VmRef::Created(vm.get()));
         let new = Name::NewObject {
             size: s.size,
             residence: residence(s),

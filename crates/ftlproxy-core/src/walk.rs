@@ -30,7 +30,7 @@ mod visitor;
 pub use bind::{Backing, Binding, BoundObject, CallerMemory, CallerSpan, MemoryObject};
 pub use feature::Feature;
 pub use field::{Dir, Field, Link, Walk};
-pub use name::{Name, Residence};
+pub use name::{Name, Residence, VmRef};
 pub use partial::PartialVisitor;
 pub use registry::{Ioctl, Operation, Registry, WalkError};
 pub use report::{Fit, Report};

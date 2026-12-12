@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fs;
 
 use ftlproxy_core::EngineClass;
+use ftlproxy_wire::session::{SessionVm, VmId};
 use time::OffsetDateTime;
 
 use super::*;
@@ -180,6 +181,79 @@ fn records_survive_their_log() {
         Event::FrontendGone,
     ];
     assert_eq!(written_and_read(&events), events);
+}
+
+#[test]
+fn memory_records_survive_their_log_with_the_vm_that_they_name() {
+    let bytes = GpuBytes {
+        addr: 0x10_0000,
+        len: 4096,
+    };
+    let events = [
+        Event::MemoryBound {
+            session: 3,
+            vm: SessionVm::Created(VmId::new(7).unwrap()),
+            runs: vec![bytes],
+            writable: true,
+            error: None,
+        },
+        Event::MemoryUnbound {
+            session: 3,
+            vm: SessionVm::OfFile,
+            bytes,
+            error: Some("the session has no file vm".to_owned()),
+        },
+    ];
+    assert_eq!(written_and_read(&events), events);
+}
+
+#[test]
+fn a_bound_vm_is_written_as_its_integer_id_or_as_file() {
+    let bound_line = r#"{"time":"1970-01-01T00:00:00Z","event":"memory_bound","session":3,"vm":9,"runs":[{"addr":1048576,"len":4096}],"writable":true,"error":null}"#;
+    let bound_event = Event::MemoryBound {
+        session: 3,
+        vm: SessionVm::Created(VmId::new(9).unwrap()),
+        runs: vec![GpuBytes {
+            addr: 0x10_0000,
+            len: 4096,
+        }],
+        writable: true,
+        error: None,
+    };
+    let bound = serde_json::from_str::<Record>(bound_line).unwrap();
+    assert_eq!(bound.event, bound_event);
+    assert_eq!(serde_json::to_string(&bound).unwrap(), bound_line);
+
+    let unbound_line = r#"{"time":"1970-01-01T00:00:00Z","event":"memory_unbound","session":3,"vm":"file","bytes":{"addr":1048576,"len":4096},"error":null}"#;
+    let unbound_event = Event::MemoryUnbound {
+        session: 3,
+        vm: SessionVm::OfFile,
+        bytes: GpuBytes {
+            addr: 0x10_0000,
+            len: 4096,
+        },
+        error: None,
+    };
+    let unbound = serde_json::from_str::<Record>(unbound_line).unwrap();
+    assert_eq!(unbound.event, unbound_event);
+    assert_eq!(serde_json::to_string(&unbound).unwrap(), unbound_line);
+
+    for bad in [
+        "0",
+        r#""other""#,
+        "null",
+        "true",
+        "-1",
+        r#"{"kind":"of_file"}"#,
+    ] {
+        let line = format!(
+            r#"{{"time":"1970-01-01T00:00:00Z","event":"memory_unbound","session":3,"vm":{bad},"bytes":{{"addr":1048576,"len":4096}},"error":null}}"#
+        );
+        assert!(
+            serde_json::from_str::<Record>(&line).is_err(),
+            "{bad} is not a bound VM"
+        );
+    }
 }
 
 #[test]

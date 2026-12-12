@@ -2,7 +2,7 @@
 
 [package]
 name = "ftlproxy-exec-tests"
-description = "Tests of the executors of the host together with the xe driver"
+description = "Tests of the executors of the host together with the xe driver and a stand-in driver whose files own their VM"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -30,6 +30,7 @@ ftlproxy-exec-snapshot.workspace = true
 ftlproxy-exec-transport.workspace = true
 ftlproxy-exec-wrappers.workspace = true
 ftlproxy-executor.workspace = true
+ftlproxy-file-vm-stand-in.workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-log.workspace = true
 ftlproxy-mutex-lock.workspace = true

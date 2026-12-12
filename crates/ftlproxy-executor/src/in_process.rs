@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::{Executed, ObjectId, VmId, Watch};
+use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
 use vm_memory::MmapRegion;
 
 use crate::{CallError, Events, Executor, Session, io_error};
@@ -43,7 +43,7 @@ pub trait InProcess {
     /// # Errors
     ///
     /// Fails with [`MemoryError`].
-    fn unbind(&mut self, vm: VmId, addr: u64, len: u64) -> Result<(), MemoryError>;
+    fn unbind(&mut self, vm: SessionVm, addr: u64, len: u64) -> Result<(), MemoryError>;
 
     /// # Errors
     ///
@@ -53,7 +53,7 @@ pub trait InProcess {
 
 #[derive(Debug)]
 pub struct MemoryBind {
-    pub vm: VmId,
+    pub vm: SessionVm,
     pub runs: Vec<MemoryRun>,
     pub access: GpuAccess,
 }
@@ -61,7 +61,7 @@ pub struct MemoryBind {
 #[derive(Debug)]
 pub struct BindCall<'a> {
     pub nr: u32,
-    pub vm: VmId,
+    pub vm: SessionVm,
     pub changes: Vec<MemoryChange>,
     pub args: &'a [u8],
     pub segments: &'a [u8],
@@ -139,7 +139,7 @@ pub enum GpuAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryError {
     Lost,
-    UnknownVm(VmId),
+    UnknownVm(SessionVm),
     Run { run: usize, fault: RunFault },
     UnbindRange,
     Bind(MemoryBindError),
@@ -173,7 +173,10 @@ impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MemoryError::Lost => f.write_str("the session is lost"),
-            MemoryError::UnknownVm(vm) => write!(f, "the session has no vm {vm}"),
+            MemoryError::UnknownVm(SessionVm::Created(vm)) => {
+                write!(f, "the session has no vm {vm}")
+            }
+            MemoryError::UnknownVm(SessionVm::OfFile) => f.write_str("the session has no file vm"),
             MemoryError::Run { run, fault } => write!(f, "run {run} {fault}"),
             MemoryError::UnbindRange => f.write_str("the range is not a whole number of pages"),
             MemoryError::Bind(error) => error.fmt(f),

@@ -25,7 +25,7 @@ use ftlproxy_mutex_lock::lock;
 use ftlproxy_walk::walk_each;
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
-    Executed, ExportId, ObjectId, SessionReply, SessionRequest, VmId, Watch,
+    Executed, ExportId, ObjectId, SessionReply, SessionRequest, SessionVm, VmId, Watch,
 };
 use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
@@ -72,16 +72,17 @@ impl<R> Emulated<R> {
 
     fn session(&self, events: Events) -> Result<EmulatedSession<R>, Errno>
     where
-        R: Copy,
+        R: Registry + Copy,
     {
         let id = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
+        let file_vm = self.registry.file_vm().map(|_| SessionVm::OfFile);
         Ok(EmulatedSession {
             id,
             registry: self.registry,
             replay: self.replay.open(events)?,
             state: State {
                 objects: Objects::default(),
-                vms: HashSet::new(),
+                vms: file_vm.into_iter().collect(),
                 last_vm: 0,
                 files: HashMap::new(),
                 buffers: self.buffers.clone(),
@@ -131,7 +132,7 @@ struct EmulatedSession<R> {
 
 struct State {
     objects: Objects,
-    vms: HashSet<VmId>,
+    vms: HashSet<SessionVm>,
     last_vm: u32,
     files: HashMap<ObjectId, Arc<File>>,
     buffers: Arc<Buffers>,
@@ -208,7 +209,7 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
         Err(CallError::Refused(Errno::EOPNOTSUPP))
     }
 
-    fn unbind(&mut self, vm: VmId, _: u64, _: u64) -> Result<(), MemoryError> {
+    fn unbind(&mut self, vm: SessionVm, _: u64, _: u64) -> Result<(), MemoryError> {
         self.state
             .vms
             .contains(&vm)
@@ -321,7 +322,7 @@ struct Emulate<'s, 'g> {
     segments: Segments<'g>,
     commit: bool,
     answers: bool,
-    vm: Option<VmId>,
+    vm: Option<SessionVm>,
     page: NonZeroU64,
 }
 
@@ -351,9 +352,13 @@ impl Emulate<'_, '_> {
         self.object(id).map(|_exists| ())
     }
 
-    fn vm(&self, id: u32, missing: Errno) -> Result<VmId, Errno> {
-        let id = VmId::new(id).ok_or(missing)?;
-        self.state.vms.contains(&id).then_some(id).ok_or(missing)
+    fn check_vm(&self, vm: SessionVm, missing: Errno) -> Result<(), Errno> {
+        self.state.vms.contains(&vm).then_some(()).ok_or(missing)
+    }
+
+    fn created_vm(&self, id: u32, missing: Errno) -> Result<SessionVm, Errno> {
+        let vm = VmId::new(id).map(SessionVm::Created).ok_or(missing)?;
+        self.check_vm(vm, missing).map(|()| vm)
     }
 }
 
@@ -432,7 +437,8 @@ impl Visitor for Emulate<'_, '_> {
                 unknown,
                 ..
             } if !commit => {
-                let _known = self.vm(vm.get(), unknown)?;
+                let vm = vm.session_vm().ok_or(unknown)?;
+                self.check_vm(vm, unknown)?;
             }
             Name::NewObject {
                 size,
@@ -440,6 +446,7 @@ impl Visitor for Emulate<'_, '_> {
                 export_refused,
                 ..
             } if commit => {
+                let vm = vm.map(|vm| vm.session_vm().ok_or(Errno::EIO)).transpose()?;
                 let buffer = self.state.buffers.next()?;
                 *field = (self.state.objects)
                     .insert(buffer, size, vm, export_refused)?
@@ -453,15 +460,15 @@ impl Visitor for Emulate<'_, '_> {
                     drop(self.state.files.remove(&object));
                 }
             }
-            Name::Vm { unknown } => self.vm = Some(self.vm(*field, unknown)?),
+            Name::Vm { unknown } => self.vm = Some(self.created_vm(*field, unknown)?),
             Name::NewVm { .. } if commit => {
                 self.state.last_vm += 1;
                 let vm = VmId::new(self.state.last_vm).ok_or(Errno::ENOMEM)?;
                 *field = vm.get();
-                let _new_vm = self.state.vms.insert(vm);
+                let _new_vm = self.state.vms.insert(SessionVm::Created(vm));
             }
             Name::ClosedVm { unknown } => {
-                let vm = self.vm(*field, unknown)?;
+                let vm = self.created_vm(*field, unknown)?;
                 if commit {
                     let _closed_vm = self.state.vms.remove(&vm);
                 }
@@ -474,14 +481,25 @@ impl Visitor for Emulate<'_, '_> {
         Ok(())
     }
 
+    fn file_vm(&mut self) -> Result<(), Errno> {
+        self.answers = true;
+        self.check_vm(SessionVm::OfFile, Errno::EINVAL)?;
+        self.vm = Some(SessionVm::OfFile);
+        Ok(())
+    }
+
     fn binds(&mut self, object: BoundObject<'_>, _: Binding) -> Result<(), Errno> {
         self.answers = true;
-        match object {
-            BoundObject::Handle(0) => {}
-            BoundObject::Handle(id) => self.check_object(*id)?,
-            BoundObject::Memory(id) => self.check_object(id.get())?,
+        let owner = match object {
+            BoundObject::Handle(0) => None,
+            BoundObject::Handle(id) => self.state.objects.vm(self.object(*id)?)?,
+            BoundObject::Memory(id) => self.state.objects.vm(self.object(id.get())?)?,
+        };
+        let vm = self.vm.ok_or(Errno::EINVAL)?;
+        if owner.is_some_and(|owner| owner != vm) {
+            return Err(Errno::EINVAL);
         }
-        self.vm.is_some().then_some(()).ok_or(Errno::EINVAL)
+        Ok(())
     }
 
     fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Errno> {

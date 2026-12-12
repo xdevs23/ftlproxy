@@ -18,9 +18,10 @@ use ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait, call};
 use ftlproxy_log::{CountedClass, CountedEngine};
 use ftlproxy_uapi_xe::{DRM_IOCTL_XE_GEM_MMAP_OFFSET, DrmXeGemMmapOffset};
 use ftlproxy_wire::Errno;
+use ftlproxy_wire::session::SessionVm;
 use serde_json::Value;
 
-use bind::{BindFence, BindReturn, ObjectOp, UserptrBinder};
+use bind::{BindFence, BindReturn, ObjectOp, UserptrBinder, created_vm};
 use wait::Waiting;
 
 mod bind;
@@ -83,9 +84,9 @@ impl HostDriver for XeHost {
         Ok(Box::new(UserptrBinder::open(node)?))
     }
 
-    fn unbind(&self, node: &dyn Node, vm: u32, spans: &[Span<u64>]) -> Result<(), BindError> {
+    fn unbind(&self, node: &dyn Node, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError> {
         let ops: Vec<_> = spans.iter().map(ObjectOp::unmap).collect();
-        bind::bind_objects(node, vm, &ops, BindReturn::Waited)
+        bind::bind_objects(node, created_vm(vm)?, &ops, BindReturn::Waited)
     }
 
     fn bind_completion(&self, queue: Option<u32>) -> Result<Box<dyn BindCompletion>, Errno> {

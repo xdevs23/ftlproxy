@@ -75,7 +75,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             residents: HashMap::new(),
             synced: 0,
             next_object: u32::MAX,
-            usage: Usage::default(),
+            usage: Usage::new(registry.file_vm()),
             watches: Watches::default(),
             session: std::marker::PhantomData,
         }

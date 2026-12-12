@@ -7,7 +7,7 @@ use std::ops::Range as Span;
 use ftlproxy_causes::NextStep;
 use ftlproxy_core::walk::Signal;
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::ObjectId;
+use ftlproxy_wire::session::{ObjectId, SessionVm};
 
 use crate::Node;
 use crate::unknown_device::UnknownDevice;
@@ -98,8 +98,9 @@ impl NextStep for BindError {
 pub trait MemoryBinder: Send {
     /// # Errors
     ///
-    /// Fails with [`MemoryBindError`].
-    fn bind(&self, vm: u32, maps: &[MemoryMap]) -> Result<(), MemoryBindError>;
+    /// Fails with [`MemoryBindError`], with a refused bind for a VM that the files of the driver
+    /// do not have.
+    fn bind(&self, vm: SessionVm, maps: &[MemoryMap]) -> Result<(), MemoryBindError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

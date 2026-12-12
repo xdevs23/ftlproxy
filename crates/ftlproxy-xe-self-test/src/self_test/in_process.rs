@@ -11,7 +11,7 @@ use ftlproxy_host_driver::page_size;
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi::{narrow, narrow_usize};
 use ftlproxy_uapi_xe::{DRM_IOCTL_XE_GEM_CREATE, DRM_XE_GEM_CPU_CACHING_WC, DrmXeGemCreate};
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId, VmId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm, VmId};
 use rustix::fs::{MemfdFlags, memfd_create};
 use vm_memory::{FileOffset, MmapRegion, VolatileMemory};
 
@@ -304,8 +304,11 @@ impl SelfTest<'_> {
     }
 }
 
-fn vm_id(vm: Vm) -> Result<VmId, StepFailure> {
-    NonZeroU32::new(vm.0).map(VmId).ok_or(StepFailure::VmIdZero)
+fn vm_id(vm: Vm) -> Result<SessionVm, StepFailure> {
+    let created = NonZeroU32::new(vm.0)
+        .map(VmId)
+        .ok_or(StepFailure::VmIdZero)?;
+    Ok(SessionVm::Created(created))
 }
 
 fn memory_stored(memory: &MmapRegion) -> Result<((), super::Found), StepFailure> {

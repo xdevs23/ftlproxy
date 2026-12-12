@@ -8,7 +8,7 @@ use ftlproxy_executor::{
 };
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
-    Executed, ExportId, ObjectId, SessionReply, SessionRequest, VmId, Watch,
+    Executed, ExportId, ObjectId, SessionReply, SessionRequest, SessionVm, Watch,
 };
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
 
@@ -118,7 +118,7 @@ impl<S: InProcessSession + ?Sized, R> InProcess for PolicedSession<S, R> {
         self.inner.watch_memory(watch, memory)
     }
 
-    fn unbind(&mut self, vm: VmId, addr: u64, len: u64) -> Result<(), MemoryError> {
+    fn unbind(&mut self, vm: SessionVm, addr: u64, len: u64) -> Result<(), MemoryError> {
         self.inner.unbind(vm, addr, len)
     }
 

@@ -11,11 +11,12 @@ use ftlproxy_guest::session::FileSession;
 use ftlproxy_guest::share;
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{
-    Backend, CallerObject, Facts, Fault, NewObject, Submitted, UserMemory, Vm, VmMap, Wait, Waits,
+    enter_file_vm, Backend, CallerObject, Facts, Fault, NewObject, Submitted, UserMemory, Vm,
+    VmMap, Wait, Waits,
 };
 use ftlproxy_vendors::Vendor;
 use ftlproxy_vm::{Bindings, List, Mapping};
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId, QueueWatch, VmId, Watch, WatchId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, QueueWatch, SessionVm, Watch, WatchId};
 use ftlproxy_wire::{
     pages, Buffer, Errno, OutOfMemory, Reply, Request, SessionId, SessionObject, REPLY_LEN,
 };
@@ -87,10 +88,7 @@ impl drm::Files for Forwarder {
     fn open(&self) -> impl PinInit<File, Error> {
         try_pin_init!(File {
             session <- new_mutex!(FileSession::Unopened),
-            vms <- new_mutex!(Vms {
-                tree: RBTree::new(),
-                room: None,
-            }),
+            vms <- new_mutex!(self.file_vms()?),
             memory: CallerObjects::new()?,
             driver_state <- new_mutex!(DriverState::default()),
             changing <- new_mutex!(false),
@@ -159,6 +157,15 @@ impl drm::Files for Forwarder {
 }
 
 impl Forwarder {
+    fn file_vms(&self) -> Result<Vms, Error> {
+        let mut vms = Vms {
+            tree: RBTree::new(),
+            room: None,
+        };
+        enter_file_vm(&self.vendor, &mut vms).map_err(|OutOfMemory| ENOMEM)?;
+        Ok(vms)
+    }
+
     fn calls<'a>(&'a self, file: &'a File) -> Calls<'a> {
         Calls {
             link: &self.link,
@@ -642,14 +649,14 @@ impl Drop for Signal {
 }
 
 struct Vms {
-    tree: RBTree<VmId, Vm<Mappings>>,
-    room: Option<RBTreeNodeReservation<VmId, Vm<Mappings>>>,
+    tree: RBTree<SessionVm, Vm<Mappings>>,
+    room: Option<RBTreeNodeReservation<SessionVm, Vm<Mappings>>>,
 }
 
 impl VmMap for Vms {
     type Mappings = Mappings;
 
-    fn get(&mut self, vm: VmId) -> Option<&mut Vm<Mappings>> {
+    fn get(&mut self, vm: SessionVm) -> Option<&mut Vm<Mappings>> {
         self.tree.get_mut(&vm)
     }
 
@@ -661,7 +668,7 @@ impl VmMap for Vms {
         Ok(())
     }
 
-    fn insert(&mut self, vm: VmId, completion: Completion) -> Result<(), OutOfMemory> {
+    fn insert(&mut self, vm: SessionVm, completion: Completion) -> Result<(), OutOfMemory> {
         let room = self.room.take().ok_or(OutOfMemory)?;
         let bindings = Bindings::new(Mappings(KVVec::new()));
         self.tree.insert(room.into_node(
@@ -674,7 +681,7 @@ impl VmMap for Vms {
         Ok(())
     }
 
-    fn remove(&mut self, vm: VmId) {
+    fn remove(&mut self, vm: SessionVm) {
         self.tree.remove(&vm);
     }
 }

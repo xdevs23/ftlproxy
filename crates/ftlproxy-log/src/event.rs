@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use ftlproxy_core::EngineClass;
+use ftlproxy_wire::session::SessionVm;
 use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 
@@ -94,14 +95,16 @@ pub enum Event {
     },
     MemoryBound {
         session: u32,
-        vm: u32,
+        #[serde(with = "bound_vm")]
+        vm: SessionVm,
         runs: Vec<GpuBytes>,
         writable: bool,
         error: Option<String>,
     },
     MemoryUnbound {
         session: u32,
-        vm: u32,
+        #[serde(with = "bound_vm")]
+        vm: SessionVm,
         bytes: GpuBytes,
         error: Option<String>,
     },
@@ -201,6 +204,47 @@ pub enum Cause {
     ImportDiverged {
         object: u32,
     },
+}
+
+mod bound_vm {
+    use std::borrow::Borrow;
+    use std::num::NonZeroU32;
+
+    use ftlproxy_wire::session::{SessionVm, VmId};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum AsWritten {
+        Created(NonZeroU32),
+        OfFile(FileTag),
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum FileTag {
+        File,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        vm: impl Borrow<SessionVm>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let written = match *vm.borrow() {
+            SessionVm::Created(id) => AsWritten::Created(id.0),
+            SessionVm::OfFile => AsWritten::OfFile(FileTag::File),
+        };
+        written.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SessionVm, D::Error> {
+        match AsWritten::deserialize(deserializer)? {
+            AsWritten::Created(id) => Ok(SessionVm::Created(VmId(id))),
+            AsWritten::OfFile(FileTag::File) => Ok(SessionVm::OfFile),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,13 +5,14 @@ use std::num::NonZeroU32;
 use ftlproxy_backend_objects::Usage;
 use ftlproxy_host_driver::bind::RewrittenBind;
 use ftlproxy_wire::pages::PageRun;
+use ftlproxy_wire::session::VmId;
 use vm_memory::GuestAddress;
 
 use super::*;
 
 const PAGE: u64 = 4096;
 const OBJECT: ObjectId = ObjectId(NonZeroU32::MIN);
-const VM: VmId = VmId(NonZeroU32::MIN);
+const VM: SessionVm = SessionVm::Created(VmId(NonZeroU32::MIN));
 const UNMAPPED: Span<u64> = 0x1000..0x2000;
 const MAPPED_AT: u64 = 0x4000;
 
@@ -52,7 +53,7 @@ fn rewrite(finishes: usize) -> Result<Vec<Changed>, Errno> {
     let context = BindContext {
         recorded: &recorded,
         memory: &memory,
-        usage: &Usage::default(),
+        usage: &Usage::new(None),
         residents: &mut residents,
     };
     let rewritten = direct.rewrite(b"args", b"segments", VM, context)?;

@@ -2,7 +2,7 @@
 
 [package]
 name = "ftlproxy-forward-tests"
-description = "Tests of the guest logic of the forwarder together with the xe driver"
+description = "Tests of the guest logic of the forwarder together with the xe driver and a stand-in driver whose files own their VM"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,7 @@ workspace = true
 
 [dev-dependencies]
 ftlproxy-core.workspace = true
+ftlproxy-file-vm-stand-in.workspace = true
 ftlproxy-guest.workspace = true
 ftlproxy-uapi.workspace = true
 ftlproxy-uapi-xe.workspace = true

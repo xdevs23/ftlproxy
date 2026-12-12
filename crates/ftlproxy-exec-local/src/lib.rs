@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ftlproxy_core::walk::Completion;
+use ftlproxy_core::walk::{Completion, VmRef};
 use ftlproxy_exec_objects::{Copier, Objects, SessionLog, Table};
 use ftlproxy_executor::{
     CallError, Events, Executor, InProcessExecutor, InProcessSession, Session, errno,
@@ -19,7 +19,9 @@ use ftlproxy_host_driver::device_file::drm_version;
 use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor};
 use ftlproxy_log::{Event, Log};
 use ftlproxy_uapi::drm::DrmGemClose;
-use ftlproxy_wire::session::{ExportId, ObjectId, QueueId, SessionReply, SessionRequest};
+use ftlproxy_wire::session::{
+    ExportId, ObjectId, QueueId, SessionReply, SessionRequest, SessionVm, VmId,
+};
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
 use rustix::fs::{Mode, OFlags};
 
@@ -191,7 +193,7 @@ pub struct LocalSession<V: HostVendorDriver> {
 struct SessionState {
     node: Arc<dyn Node>,
     objects: Objects,
-    vms: HashMap<u32, Completion>,
+    vms: HashMap<SessionVm, Completion>,
     queues: Table<Queue>,
     fences: Fences,
     memory: BoundMemory,
@@ -215,13 +217,17 @@ impl SessionState {
     ) -> SessionState {
         let engine_node = node.clone();
         let copier = Copier::new(move || vendor.copy_engine(&engine_node), log);
+        let file_vm = vendor.file_vm();
         SessionState {
             fences: Fences::new(node.clone(), events),
             objects: Objects::new(copier),
             memory: BoundMemory::new(vendor, node.clone()),
             binder: None,
             node,
-            vms: HashMap::new(),
+            vms: file_vm
+                .map(|completion| (SessionVm::OfFile, completion))
+                .into_iter()
+                .collect(),
             queues: Table::default(),
             lost: false,
             page,
@@ -236,20 +242,22 @@ impl SessionState {
         Ok(self.queues.get(queue.get())?.completion == Completion::Syncobj)
     }
 
-    fn add_vm(&mut self, vm: u32, completion: Completion) {
-        let _none_for_a_new_vm = self.vms.insert(vm, completion);
+    fn add_vm(&mut self, vm: VmId, completion: Completion) {
+        let _none_for_a_new_vm = self.vms.insert(SessionVm::Created(vm), completion);
     }
 
-    fn has_vm(&self, vm: u32) -> bool {
-        self.vms.contains_key(&vm)
+    fn has_vm(&self, vm: VmRef) -> bool {
+        vm.session_vm().is_some_and(|vm| self.vms.contains_key(&vm))
     }
 
-    fn close_vm(&mut self, vm: u32) {
+    fn close_vm(&mut self, vm: VmId) {
+        let vm = SessionVm::Created(vm);
         let _closed_vm = self.vms.remove(&vm);
         self.memory.release_vm(vm);
     }
 
-    fn add_queue(&mut self, handle: u32, vm: u32) -> Result<QueueId, Errno> {
+    fn add_queue(&mut self, handle: u32, vm: VmRef) -> Result<QueueId, Errno> {
+        let vm = vm.session_vm().ok_or(Errno::EIO)?;
         let completion = *self.vms.get(&vm).ok_or(Errno::EIO)?;
         let id = self.queues.insert(Queue { handle, completion })?;
         Ok(QueueId(id))

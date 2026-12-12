@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
 use ftlproxy_core::EngineClass;
-use ftlproxy_core::walk::{Completion, DriverQueueState, Name, Queue, SubmittedWork, Walk};
+use ftlproxy_core::walk::{Completion, DriverQueueState, Name, Queue, SubmittedWork, VmRef, Walk};
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
@@ -28,7 +28,7 @@ fn a_queue_keeps_its_width_for_the_execs_on_it() {
         ..Default::default()
     };
     let new = Name::NewQueue {
-        vm: 3,
+        vm: VmRef::Created(3),
         unknown: Errno::ENOENT,
         state: DriverQueueState::new(2),
     };

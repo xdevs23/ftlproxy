@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
-use core::num::NonZeroU32;
-
-use ftlproxy_core::walk::{Name, Residence};
+use ftlproxy_core::walk::{Name, Residence, VmRef};
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
@@ -34,11 +32,11 @@ fn write_back_objects_in_system_memory_alone_live_in_guest_ram() {
     let new = |vm| Name::NewObject {
         size: 0x10_000,
         residence: Residence::GuestRam,
-        vm: NonZeroU32::new(vm),
+        vm,
         unknown: Errno::ENOENT,
         export_refused: None,
     };
-    assert!(walked::<GemCreate>(gem_create(1, wb, 0)).contains(&Seen::Names(new(0))));
+    assert!(walked::<GemCreate>(gem_create(1, wb, 0)).contains(&Seen::Names(new(None))));
     let in_vm = DrmXeGemCreate {
         vm_id: 4,
         ..gem_create(1, wb, 0)
@@ -46,7 +44,7 @@ fn write_back_objects_in_system_memory_alone_live_in_guest_ram() {
     let refused = Name::NewObject {
         size: 0x10_000,
         residence: Residence::GuestRam,
-        vm: NonZeroU32::new(4),
+        vm: Some(VmRef::Created(4)),
         unknown: Errno::ENOENT,
         export_refused: Some(Errno::EPERM),
     };

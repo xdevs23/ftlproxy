@@ -14,6 +14,7 @@ pub(crate) enum Seen {
     Blob(u64, u32, Dir),
     Reserved,
     Named(u32, Name),
+    FileVm,
 }
 
 #[derive(Default)]
@@ -57,6 +58,11 @@ impl Visitor for Recorder {
 
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), ()> {
         self.0.push(Seen::Named(*field, name));
+        Ok(())
+    }
+
+    fn file_vm(&mut self) -> Result<(), ()> {
+        self.0.push(Seen::FileVm);
         Ok(())
     }
 

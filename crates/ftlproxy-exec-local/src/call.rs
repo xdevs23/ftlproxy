@@ -5,21 +5,21 @@ use std::vec;
 use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
     Backing, Binding, BoundObject, Dir, Feature, Field, Link, Name, Rule, Signal, SubmittedWork,
-    SyncUse, Syncs, Visitor, Walk, WalkError,
+    SyncUse, Syncs, Visitor, VmRef, Walk, WalkError,
 };
 use ftlproxy_executor::{CallError, Denied, DeniedUse, GpuAccess, MemoryChange, MemoryRun};
 use ftlproxy_host_driver::bind::BindCompletion;
 use ftlproxy_host_driver::{HostDriver, HostVendorDriver, Node};
 use ftlproxy_walk::{Counterpart, Reported, walk_each};
 use ftlproxy_wire::segment::{self, Segments};
-use ftlproxy_wire::session::{Executed, Fence, ObjectId, VmId};
+use ftlproxy_wire::session::{Executed, Fence, ObjectId, SessionVm, VmId};
 use ftlproxy_wire::{Called, Errno};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{SessionState, host_buffer, queue_id};
 
 pub(crate) struct MemoryRequest {
-    pub(crate) vm: VmId,
+    pub(crate) vm: SessionVm,
     pub(crate) runs: Vec<MemoryRun>,
     pub(crate) changes: Vec<MemoryChange>,
 }
@@ -64,7 +64,6 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
         pending,
         submits_exec,
     } = rebuild(registry, nr, &request, segments, state, runs)?;
-    let binds_memory = matches!(pending, Some(Pending::Bind { .. }));
     let issued = issue(&*state.node, cmd, &mut returned_args);
     let (result, fence) = match (issued, pending) {
         (Ok(()), Some(Pending::Exec(fence))) => {
@@ -77,12 +76,11 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
 
     if let Some(memory) = memory
         && issued.is_ok()
-        && binds_memory
     {
         if result.is_ok() {
-            state.memory.apply(memory.vm.0.get(), memory.changes);
+            state.memory.apply(memory.vm, memory.changes);
         } else {
-            state.memory.retain_unknown(memory.vm.0.get(), memory.runs);
+            state.memory.retain_unknown(memory.vm, memory.runs);
             state.lost = true;
             return Err(Stop::Lost);
         }
@@ -444,10 +442,10 @@ impl Visitor for Rebuild<'_> {
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Stop> {
         let unknown = match name {
             Name::Vm { unknown } | Name::ClosedVm { unknown } | Name::VmAttributes { unknown } => {
-                Some((*field, unknown))
+                Some((VmRef::Created(*field), unknown))
             }
             Name::NewQueue { vm, unknown, .. } => Some((vm, unknown)),
-            Name::NewObject { vm, unknown, .. } => vm.map(|vm| (vm.get(), unknown)),
+            Name::NewObject { vm, unknown, .. } => vm.map(|vm| (vm, unknown)),
             Name::Object | Name::ClosedObject => {
                 let id = ObjectId::new(*field).ok_or(Errno::ENOENT)?;
                 *field = self.state.objects.handle(id)?;
@@ -462,6 +460,14 @@ impl Visitor for Rebuild<'_> {
         match unknown {
             Some((vm, errno)) if !self.state.has_vm(vm) => Err(errno.into()),
             _ => Ok(()),
+        }
+    }
+
+    fn file_vm(&mut self) -> Result<(), Stop> {
+        if self.state.has_vm(VmRef::OfFile) {
+            Ok(())
+        } else {
+            Err(Errno::EINVAL.into())
         }
     }
 
@@ -565,6 +571,10 @@ impl Visitor for Nested<'_, '_> {
         self.rebuild.names(field, name)
     }
 
+    fn file_vm(&mut self) -> Result<(), Stop> {
+        self.rebuild.file_vm()
+    }
+
     fn uses<F: Feature>(&mut self, used: F) -> Result<(), Stop> {
         self.rebuild.uses(used)
     }
@@ -647,6 +657,7 @@ impl Visitor for Collect<'_> {
                 export_refused,
                 ..
             } if succeeded => {
+                let vm = vm.map(|vm| vm.session_vm().ok_or(Errno::EIO)).transpose()?;
                 let handle = self.returned_args.get(field).ok_or(Errno::EIO)?;
                 *field = state
                     .objects
@@ -666,13 +677,13 @@ impl Visitor for Collect<'_> {
             Name::NewVm { completion } => {
                 if succeeded {
                     let vm = self.returned_args.get(field).ok_or(Errno::EIO)?;
-                    state.add_vm(vm, completion);
+                    state.add_vm(VmId::new(vm).ok_or(Errno::EIO)?, completion);
                 }
                 return Ok(());
             }
             Name::ClosedVm { .. } => {
-                if succeeded {
-                    state.close_vm(*field);
+                if let Some(vm) = VmId::new(*field).filter(|_| succeeded) {
+                    state.close_vm(vm);
                 }
                 return Ok(());
             }

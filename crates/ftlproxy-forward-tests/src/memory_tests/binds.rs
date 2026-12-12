@@ -5,11 +5,10 @@ use ftlproxy_guest::{Submitted, Wait};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vm::Mapping;
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::VmId;
 use ftlproxy_xe::nr::{VM_BIND, VM_DESTROY};
 use zerocopy::FromBytes;
 
-use super::{FIRST_ID, Setup, bind, bind_op, id, sync};
+use super::{FIRST_ID, Setup, bind, bind_op, created_vm, id, sync};
 use crate::tests::BASE;
 
 #[test]
@@ -18,7 +17,7 @@ fn a_bind_crosses_with_the_id_of_its_object_and_is_recorded_in_its_vm() {
     let handle = setup.create(0x4000);
     let vm = setup.vm(0);
     assert_eq!(
-        setup.file.vms[&VmId::new(vm).unwrap()].completion,
+        setup.file.vms[&created_vm(vm)].completion,
         Completion::Syncobj
     );
 
@@ -38,7 +37,7 @@ fn a_bind_crosses_with_the_id_of_its_object_and_is_recorded_in_its_vm() {
         writable: true,
     };
     assert_eq!(
-        setup.file.vms[&VmId::new(vm).unwrap()].bindings.mappings(),
+        setup.file.vms[&created_vm(vm)].bindings.mappings(),
         [mapping]
     );
     assert_eq!(
@@ -185,10 +184,7 @@ fn a_failed_bind_signals_nothing_and_records_nothing() {
     let mut args = bind(vm, bind_op(handle, 0, 0x1000), 1);
     assert_eq!(setup.forward(VM_BIND, &mut args), Err(Errno::EINVAL));
     assert_eq!(setup.file.signalled, []);
-    assert_eq!(
-        setup.file.vms[&VmId::new(vm).unwrap()].bindings.mappings(),
-        []
-    );
+    assert_eq!(setup.file.vms[&created_vm(vm)].bindings.mappings(), []);
 }
 
 #[test]

@@ -5,7 +5,7 @@ use core::convert::Infallible;
 use ftlproxy_uapi::{ioc_nr, ioc_size};
 use zerocopy::{FromBytes, IntoBytes};
 
-use super::{Dir, Field, Link, Report, Rule, SubmittedWork, Syncs, Visitor, Walk};
+use super::{Completion, Dir, Field, Link, Report, Rule, SubmittedWork, Syncs, Visitor, Walk};
 
 /// What a call does: the number of its ioctl, and the sub-operation it selects if the ioctl has
 /// several.
@@ -58,6 +58,13 @@ pub trait Registry {
     fn selector(&self, nr: u32, args: &[u8]) -> Option<u32> {
         self.operation(nr, args)
             .and_then(|operation| operation.selector)
+    }
+
+    /// How the work of the implicit VM that every open DRM file of the driver owns completes,
+    /// for a driver whose queues and binds use that VM: `None` for a driver whose files have VMs
+    /// that ioctls create only. A file whose driver has none refuses every call that names it.
+    fn file_vm(&self) -> Option<Completion> {
+        None
     }
 }
 

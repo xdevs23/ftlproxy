@@ -7,7 +7,6 @@ use ftlproxy_guest::Wait;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vm::Mapping;
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::VmId;
 use ftlproxy_xe::gem::residence;
 use ftlproxy_xe::guest::Compression;
 use ftlproxy_xe::nr::{GEM_CREATE, VM_BIND, VM_DESTROY};
@@ -15,7 +14,7 @@ use zerocopy::FromBytes;
 
 use super::file::{Ref, user_pages};
 use super::host::Sent;
-use super::{FIRST_ID, Setup, bind, bind_op, id};
+use super::{FIRST_ID, Setup, bind, bind_op, created_vm, id};
 use crate::tests::{BASE, GUEST_PAGE_SIZE};
 
 const MEMORY: u64 = 0x7f00_0000_0000;
@@ -61,7 +60,7 @@ fn memory(addr: u64, len: u64, writable: bool) -> CallerMemory {
 
 impl Setup {
     fn mappings(&self, vm: u32) -> &[Mapping<Ref>] {
-        self.file.vms[&VmId::new(vm).unwrap()].bindings.mappings()
+        self.file.vms[&created_vm(vm)].bindings.mappings()
     }
 }
 

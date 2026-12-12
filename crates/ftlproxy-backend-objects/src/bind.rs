@@ -6,7 +6,7 @@ use ftlproxy_core::walk::Binding;
 use ftlproxy_executor::MemoryChange;
 use ftlproxy_residency::Resident;
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::{ObjectId, VmId};
+use ftlproxy_wire::session::{ObjectId, SessionVm};
 use vm_memory::GuestMemoryMmap;
 
 use crate::Usage;
@@ -32,7 +32,7 @@ pub trait Bind: Send + Sync {
         &self,
         args: &[u8],
         segments: &[u8],
-        vm: VmId,
+        vm: SessionVm,
         context: BindContext<'_>,
     ) -> Result<Rewritten, Errno>;
 }

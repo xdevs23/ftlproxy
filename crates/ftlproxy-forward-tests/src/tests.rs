@@ -19,7 +19,7 @@ use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::segment::{self, Segments};
 use ftlproxy_wire::session::WatchId;
-use ftlproxy_wire::session::{Executed, Fence, ObjectId, QueueId, VmId};
+use ftlproxy_wire::session::{Executed, Fence, ObjectId, QueueId, SessionVm};
 use ftlproxy_wire::{
     Buffer, Called, Errno, OutOfMemory, Reply, Request, RequestId, SessionId, SessionObject,
 };
@@ -206,7 +206,7 @@ impl Waits for Host {
     }
 }
 
-pub(crate) struct Vms<O = ObjectId>(BTreeMap<VmId, Vm<Vec<Mapping<O>>>>);
+pub(crate) struct Vms<O = ObjectId>(BTreeMap<SessionVm, Vm<Vec<Mapping<O>>>>);
 
 impl<O> Default for Vms<O> {
     fn default() -> Self {
@@ -215,7 +215,7 @@ impl<O> Default for Vms<O> {
 }
 
 impl<O> Deref for Vms<O> {
-    type Target = BTreeMap<VmId, Vm<Vec<Mapping<O>>>>;
+    type Target = BTreeMap<SessionVm, Vm<Vec<Mapping<O>>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -225,7 +225,7 @@ impl<O> Deref for Vms<O> {
 impl<O: Clone + PartialEq> VmMap for Vms<O> {
     type Mappings = Vec<Mapping<O>>;
 
-    fn get(&mut self, vm: VmId) -> Option<&mut Vm<Vec<Mapping<O>>>> {
+    fn get(&mut self, vm: SessionVm) -> Option<&mut Vm<Vec<Mapping<O>>>> {
         self.0.get_mut(&vm)
     }
 
@@ -233,7 +233,7 @@ impl<O: Clone + PartialEq> VmMap for Vms<O> {
         Ok(())
     }
 
-    fn insert(&mut self, vm: VmId, completion: Completion) -> Result<(), OutOfMemory> {
+    fn insert(&mut self, vm: SessionVm, completion: Completion) -> Result<(), OutOfMemory> {
         let bindings = Bindings::new(Vec::new());
         let record = Vm {
             completion,
@@ -243,7 +243,7 @@ impl<O: Clone + PartialEq> VmMap for Vms<O> {
         Ok(())
     }
 
-    fn remove(&mut self, vm: VmId) {
+    fn remove(&mut self, vm: SessionVm) {
         let _absent_vm_is_a_no_op_as_in_the_guest_module = self.0.remove(&vm);
     }
 }

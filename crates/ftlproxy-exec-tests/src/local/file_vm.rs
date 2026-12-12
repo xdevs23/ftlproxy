@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The local session of a driver whose files each own one implicit VM, which its queues and its
+//! binds use without naming it: the stand-in driver.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+
+use ftlproxy_core::walk::Completion;
+use ftlproxy_exec_local::LocalSession;
+use ftlproxy_executor::{
+    BindCall, CallError, InProcess, MemoryChange, MemoryError, MemoryRun, Session,
+};
+use ftlproxy_file_vm_stand_in::StandIn;
+use ftlproxy_file_vm_stand_in::uapi::{
+    GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE,
+    IOCTL_QUEUE_DESTROY, IOCTL_SUBMIT, IOCTL_VA, QueueCreate, QueueDestroy, Submit, VA_OP_MAP,
+    VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va, VaOp,
+};
+use ftlproxy_host_driver::page_size;
+use ftlproxy_uapi::ioc_nr;
+use ftlproxy_wire::session::{Fence, ObjectId, SessionEvent, SessionVm};
+use ftlproxy_wire::{Errno, SessionId};
+use vm_memory::MmapRegion;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use self::node::{StandInNode, node_file};
+use super::bytes::read;
+use super::{fence, list};
+
+mod node;
+
+const GUEST_MEMORY_AT: u64 = 0x10_0000;
+const HOST_OBJECT_AT: u64 = 0x20_0000;
+
+type StandInSession = LocalSession<StandIn>;
+
+fn session(
+    file_vm: Option<Completion>,
+) -> (Arc<StandInNode>, StandInSession, Receiver<SessionEvent>) {
+    let node = Arc::new(StandInNode::new());
+    let (sender, events) = mpsc::channel();
+    let session = LocalSession::new(
+        SessionId(1),
+        StandIn::new(file_vm),
+        node_file(&node),
+        Arc::new(move |event| sender.send(event).unwrap()),
+        None,
+        page_size(),
+        Arc::default(),
+    );
+    (node, session, events)
+}
+
+fn call<T: FromBytes + IntoBytes + Immutable>(
+    session: &mut StandInSession,
+    command: u32,
+    args: &T,
+    segments: &[u8],
+) -> Result<(T, Option<Fence>), Errno> {
+    let executed = session
+        .call(ioc_nr(command), args.as_bytes(), segments)
+        .map_err(|error| error.errno())?;
+    assert_eq!(executed.called.result?, Vec::<u8>::new());
+    Ok((
+        T::read_from_bytes(&executed.called.args).unwrap(),
+        executed.fence,
+    ))
+}
+
+fn page() -> u64 {
+    page_size().get()
+}
+
+fn create_object(session: &mut StandInSession, flags: u32) -> Result<u32, Errno> {
+    let create = GemCreate {
+        size: page(),
+        flags,
+        handle: 0,
+    };
+    Ok(call(session, IOCTL_GEM_CREATE, &create, &[])?.0.handle)
+}
+
+fn create_host_object(session: &mut StandInSession) -> u32 {
+    create_object(session, GEM_CREATE_HOST).unwrap()
+}
+
+fn create_queue(session: &mut StandInSession) -> Result<u32, Errno> {
+    let (created, _) = call(session, IOCTL_QUEUE_CREATE, &QueueCreate::default(), &[])?;
+    Ok(created.queue)
+}
+
+fn va(ops: &[VaOp]) -> (Va, Vec<u8>) {
+    let va = Va {
+        num_ops: u32::try_from(ops.len()).unwrap(),
+        pad: 0,
+        ops: 0,
+    };
+    (va, list(&[ops.as_bytes()]))
+}
+
+fn map_object(session: &mut StandInSession, object: u32) -> Result<(), Errno> {
+    let op = VaOp {
+        handle: object,
+        op: VA_OP_MAP,
+        offset: 0,
+        addr: HOST_OBJECT_AT,
+        range: page(),
+    };
+    let (va, segments) = va(&[op]);
+    call(session, IOCTL_VA, &va, &segments).map(|(_, fence)| assert_eq!(fence, None))
+}
+
+fn guest_memory() -> Arc<MmapRegion> {
+    let len = usize::try_from(page()).unwrap();
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    let flags = libc::MAP_ANONYMOUS | libc::MAP_PRIVATE;
+    Arc::new(MmapRegion::build(None, len, prot, flags).unwrap())
+}
+
+fn in_place(memory: &MmapRegion) -> VaOp {
+    VaOp {
+        handle: 0,
+        op: VA_OP_MAP_MEMORY,
+        offset: memory.as_ptr().addr() as u64,
+        addr: GUEST_MEMORY_AT,
+        range: page(),
+    }
+}
+
+/// Maps the guest memory in place, as the backend rewrites a bind of an object in guest RAM.
+fn map_guest_memory(session: &mut StandInSession, memory: &Arc<MmapRegion>) -> Result<(), Errno> {
+    let run = MemoryRun {
+        memory: memory.clone(),
+        offset: 0,
+        len: usize::try_from(page()).unwrap(),
+        addr: GUEST_MEMORY_AT,
+    };
+    let (va, segments) = va(&[in_place(memory)]);
+    let bind = BindCall {
+        nr: ioc_nr(IOCTL_VA),
+        vm: SessionVm::OfFile,
+        changes: vec![MemoryChange::Map(run)],
+        args: va.as_bytes(),
+        segments: &segments,
+    };
+    let executed = session.bind_call(bind).map_err(|error| error.errno())?;
+    assert_eq!(executed.called.result?, Vec::<u8>::new());
+    Ok(())
+}
+
+fn submit(session: &mut StandInSession, queue: u32) -> Option<Fence> {
+    let submit = Submit {
+        queue,
+        num_syncs: 0,
+        syncs: 0,
+        address: GUEST_MEMORY_AT,
+    };
+    call(session, IOCTL_SUBMIT, &submit, &[]).unwrap().1
+}
+
+#[test]
+fn a_queue_uses_the_vm_of_the_file_without_any_ioctl_that_creates_a_vm() {
+    let (node, mut session, _) = session(Some(Completion::Syncobj));
+    assert_eq!(create_queue(&mut session), Ok(1), "the id of the executor");
+    assert_eq!(node.commands(), [IOCTL_QUEUE_CREATE]);
+    assert_eq!(node.fake().state().queues.len(), 1);
+}
+
+#[test]
+fn a_host_object_and_guest_memory_map_into_the_vm_of_the_file() {
+    let (node, mut session, _) = session(Some(Completion::Syncobj));
+    let object = create_host_object(&mut session);
+    map_object(&mut session, object).unwrap();
+    let memory = guest_memory();
+    map_guest_memory(&mut session, &memory).unwrap();
+
+    let [host_op, memory_op] = node.ops()[..] else {
+        panic!("{:?} are not the two maps", node.ops());
+    };
+    assert_eq!((host_op.op, host_op.addr), (VA_OP_MAP, HOST_OBJECT_AT));
+    assert!(node.fake().state().objects.contains_key(&host_op.handle));
+    assert_eq!(memory_op, in_place(&memory));
+    assert_eq!(
+        Arc::strong_count(&memory),
+        2,
+        "the session keeps the mapped memory"
+    );
+}
+
+#[test]
+fn work_in_the_vm_of_the_file_signals_its_timeline_and_its_bytes_come_back_before_a_clean_close() {
+    let (node, mut session, events) = session(Some(Completion::Syncobj));
+    let queue = create_queue(&mut session).unwrap();
+    let object = create_host_object(&mut session);
+    map_object(&mut session, object).unwrap();
+    let memory = guest_memory();
+    map_guest_memory(&mut session, &memory).unwrap();
+
+    assert_eq!(submit(&mut session, queue), Some(fence(queue, 1)));
+    let timeline = node.fake().state().submitted[0].0;
+    assert_eq!(node.fake().state().submitted, [(timeline, 1)]);
+    let handle = node.ops()[0].handle;
+    node.fake().store(handle, 8, 0x0102_0304);
+    node.fake().complete();
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::FenceSignalled(fence(queue, 1)))
+    );
+    let written = 0x0102_0304u64.to_ne_bytes();
+    assert_eq!(read(&mut session, object, 8, 8), Ok(written.to_vec()));
+
+    session
+        .unbind(SessionVm::OfFile, GUEST_MEMORY_AT, page())
+        .unwrap();
+    let unmapped = VaOp {
+        op: VA_OP_UNMAP,
+        addr: GUEST_MEMORY_AT,
+        range: page(),
+        ..VaOp::default()
+    };
+    assert_eq!(node.ops().last(), Some(&unmapped));
+    assert_eq!(Arc::strong_count(&memory), 1, "nothing maps the memory");
+    let destroy = QueueDestroy { queue, pad: 0 };
+    let destroyed = call(&mut session, IOCTL_QUEUE_DESTROY, &destroy, &[]);
+    assert_eq!(destroyed, Ok((destroy, None)));
+    assert_eq!(node.fake().state().queues, Vec::<u32>::new());
+    drop(session);
+    assert!(
+        node.fake().state().syncobjs.is_empty(),
+        "the timeline is gone"
+    );
+}
+
+#[test]
+fn a_driver_whose_files_own_no_vm_refuses_queues_and_binds_that_use_one() {
+    let (node, mut session, _) = session(None);
+    let object = create_host_object(&mut session);
+
+    assert_eq!(create_queue(&mut session), Err(Errno::EINVAL));
+    assert_eq!(map_object(&mut session, object), Err(Errno::EINVAL));
+    assert_eq!(
+        create_object(&mut session, GEM_CREATE_HOST | GEM_CREATE_VM_PRIVATE),
+        Err(Errno::ENOENT)
+    );
+    let memory = guest_memory();
+    assert_eq!(map_guest_memory(&mut session, &memory), Err(Errno::EINVAL));
+    assert_eq!(
+        session.unbind(SessionVm::OfFile, GUEST_MEMORY_AT, page()),
+        Err(MemoryError::UnknownVm(SessionVm::OfFile))
+    );
+    assert_eq!(
+        node.commands(),
+        [IOCTL_GEM_CREATE],
+        "nothing else reached the node"
+    );
+    assert_eq!(Arc::strong_count(&memory), 1);
+}
+
+#[test]
+fn an_object_private_to_the_vm_of_the_file_binds_in_it_and_refuses_export() {
+    let (_node, mut session, _) = session(Some(Completion::Syncobj));
+    let private = create_object(&mut session, GEM_CREATE_HOST | GEM_CREATE_VM_PRIVATE).unwrap();
+    map_object(&mut session, private).unwrap();
+    assert!(matches!(
+        session.export(ObjectId::new(private).unwrap()),
+        Err(CallError::Refused(Errno::EPERM))
+    ));
+}

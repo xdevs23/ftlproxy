@@ -4,14 +4,14 @@ use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
     Binding, BoundObject, Completion, Dir, DriverQueueState, Feature, Field, Ioctl, Link, Name,
-    PartialVisitor, Queue, Residence, Rule, SubmittedWork, Syncs, Visitor, Walk,
+    PartialVisitor, Queue, Residence, Rule, SubmittedWork, Syncs, Visitor, VmRef, Walk,
 };
 use ftlproxy_executor::{CallError, Denied, DeniedUse};
 use ftlproxy_walk::sent::{self, SentSegments};
 use ftlproxy_walk::walk_each;
 use ftlproxy_wire::pages::{Entries, PageRun};
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{ObjectId, QueueId, VmId};
+use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_wire::{Errno, WireError};
 
 use super::{Failure, New};
@@ -21,9 +21,9 @@ use crate::usage::Usage;
 pub(super) struct Call {
     pub(super) new: Option<New>,
     pub(super) closed: Option<ObjectId>,
-    pub(super) vm: Option<VmId>,
+    pub(super) vm: Option<SessionVm>,
     pub(super) binds: Vec<(Option<ObjectId>, Binding)>,
-    pub(super) new_queue: Option<(VmId, DriverQueueState)>,
+    pub(super) new_queue: Option<(SessionVm, DriverQueueState)>,
     pub(super) closed_queue: Option<QueueId>,
     pub(super) closed_vm: Option<VmId>,
     pub(super) exec: Option<Exec>,
@@ -45,6 +45,7 @@ pub(super) struct UserFence {
 
 pub(super) enum Rejected {
     Malformed,
+    Refused(Errno),
     Denied(DeniedUse),
 }
 
@@ -64,6 +65,7 @@ impl From<Rejected> for CallFailure {
     fn from(rejected: Rejected) -> CallFailure {
         match rejected {
             Rejected::Malformed => CallFailure::Refused(Errno::EINVAL),
+            Rejected::Refused(errno) => CallFailure::Refused(errno),
             Rejected::Denied(denied) => CallFailure::Denied(denied),
         }
     }
@@ -137,6 +139,12 @@ impl<'a> Sent<'a> {
             return Err(Rejected::Malformed);
         }
         Ok(Some(sent.call))
+    }
+
+    fn known_vm(&self, vm: VmRef, unknown: Errno) -> Result<SessionVm, Rejected> {
+        vm.session_vm()
+            .filter(|&vm| self.usage.has_vm(vm))
+            .ok_or(Rejected::Refused(unknown))
     }
 
     fn runs(&mut self, size: u64) -> Result<Vec<PageRun>, WireError> {
@@ -235,8 +243,15 @@ impl Visitor for Sent<'_> {
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Rejected> {
         match name {
             Name::NewObject {
-                size, residence, ..
+                size,
+                residence,
+                vm,
+                unknown,
+                ..
             } => {
+                if let Some(vm) = vm {
+                    self.known_vm(vm, unknown).map(drop)?;
+                }
                 self.call.new = Some(match residence {
                     Residence::GuestRam => New::GuestRam {
                         size,
@@ -246,14 +261,26 @@ impl Visitor for Sent<'_> {
                 });
             }
             Name::ClosedObject => self.call.closed = ObjectId::new(*field),
-            Name::Vm { .. } => self.call.vm = VmId::new(*field),
-            Name::NewQueue { vm, state, .. } => {
-                self.call.new_queue = VmId::new(vm).map(|vm| (vm, state));
+            Name::Vm { .. } => self.call.vm = VmId::new(*field).map(SessionVm::Created),
+            Name::NewQueue {
+                vm, unknown, state, ..
+            } => {
+                let vm = self.known_vm(vm, unknown)?;
+                self.call.new_queue = Some((vm, state));
             }
             Name::ClosedQueue => self.call.closed_queue = QueueId::new(*field),
             Name::ClosedVm { .. } => self.call.closed_vm = VmId::new(*field),
             Name::Object | Name::NewVm { .. } | Name::VmAttributes { .. } | Name::Queue => {}
         }
+        Ok(())
+    }
+
+    fn file_vm(&mut self) -> Result<(), Rejected> {
+        let vm = SessionVm::OfFile;
+        if !self.usage.has_vm(vm) {
+            return Err(Rejected::Malformed);
+        }
+        self.call.vm = Some(vm);
         Ok(())
     }
 

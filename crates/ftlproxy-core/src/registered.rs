@@ -78,6 +78,12 @@ macro_rules! registered_vendors {
                     )*
                 }
             }
+
+            fn file_vm(&self) -> Option<$crate::walk::Completion> {
+                match self.0 {
+                    $($registered::$name(vendor) => $crate::walk::Registry::file_vm(&vendor),)*
+                }
+            }
         }
 
         impl $crate::driver::Driver for $chosen {

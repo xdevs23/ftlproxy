@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The emulation of a driver whose files each own one implicit VM, which its queues and its binds
+//! use without naming it: the stand-in driver.
+
+use ftlproxy_core::walk::Completion;
+use ftlproxy_exec_emulated::Emulated;
+use ftlproxy_executor::{
+    CallError, InProcessExecutor, InProcessSession, MemoryError, discard_events,
+};
+use ftlproxy_file_vm_stand_in::StandIn;
+use ftlproxy_file_vm_stand_in::uapi::{
+    GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE,
+    IOCTL_VA, QueueCreate, VA_OP_MAP, VA_OP_UNMAP, Va, VaOp,
+};
+use ftlproxy_uapi::ioc_nr;
+use ftlproxy_wire::Errno;
+use ftlproxy_wire::segment;
+use ftlproxy_wire::session::{ObjectId, SessionVm};
+use zerocopy::IntoBytes;
+
+use super::{PAGE, call, call_for_effect, page, synthetic_snapshot_without_calls};
+
+const ADDR: u64 = 0x10_0000;
+
+fn session(file_vm: Option<Completion>) -> Box<dyn InProcessSession> {
+    Emulated::new(
+        StandIn::new(file_vm),
+        synthetic_snapshot_without_calls(),
+        page(),
+    )
+    .open_in_process(discard_events())
+    .unwrap()
+}
+
+fn create_with_flags(session: &mut dyn InProcessSession, flags: u32) -> Result<u32, Errno> {
+    let create = GemCreate {
+        size: PAGE,
+        flags,
+        handle: 0,
+    };
+    Ok(call(session, ioc_nr(IOCTL_GEM_CREATE), &create, &[])?.handle)
+}
+
+fn create(session: &mut dyn InProcessSession) -> u32 {
+    create_with_flags(session, GEM_CREATE_HOST).unwrap()
+}
+
+fn va(session: &mut dyn InProcessSession, op: VaOp) -> Result<(), Errno> {
+    let va = Va {
+        num_ops: 1,
+        pad: 0,
+        ops: 0,
+    };
+    let mut segments = Vec::new();
+    segment::append(&mut segments, op.as_bytes()).unwrap();
+    call_for_effect(session, ioc_nr(IOCTL_VA), &va, &segments)
+}
+
+fn map(object: u32) -> VaOp {
+    VaOp {
+        handle: object,
+        op: VA_OP_MAP,
+        offset: 0,
+        addr: ADDR,
+        range: PAGE,
+    }
+}
+
+#[test]
+fn binds_run_in_the_vm_of_the_file_without_any_ioctl_that_creates_a_vm() {
+    let mut session = session(Some(Completion::Syncobj));
+    let object = create(&mut *session);
+    va(&mut *session, map(object)).unwrap();
+    let unmap = VaOp {
+        op: VA_OP_UNMAP,
+        addr: ADDR,
+        range: PAGE,
+        ..VaOp::default()
+    };
+    va(&mut *session, unmap).unwrap();
+    assert_eq!(session.unbind(SessionVm::OfFile, ADDR, PAGE), Ok(()));
+}
+
+#[test]
+fn an_emulation_runs_no_queue_even_in_the_vm_of_the_file() {
+    let mut session = session(Some(Completion::Syncobj));
+    let created = call(
+        &mut *session,
+        ioc_nr(IOCTL_QUEUE_CREATE),
+        &QueueCreate::default(),
+        &[],
+    );
+    assert_eq!(created, Err(Errno::EOPNOTSUPP));
+}
+
+#[test]
+fn a_driver_whose_files_own_no_vm_refuses_binds_that_use_one() {
+    let mut session = session(None);
+    let object = create(&mut *session);
+    assert_eq!(va(&mut *session, map(object)), Err(Errno::EINVAL));
+    assert_eq!(
+        create_with_flags(&mut *session, GEM_CREATE_HOST | GEM_CREATE_VM_PRIVATE),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        session.unbind(SessionVm::OfFile, ADDR, PAGE),
+        Err(MemoryError::UnknownVm(SessionVm::OfFile))
+    );
+}
+
+#[test]
+fn an_object_private_to_the_vm_of_the_file_binds_in_it_and_refuses_export() {
+    let mut session = session(Some(Completion::Syncobj));
+    let private =
+        create_with_flags(&mut *session, GEM_CREATE_HOST | GEM_CREATE_VM_PRIVATE).unwrap();
+    va(&mut *session, map(private)).unwrap();
+    assert!(matches!(
+        session.export(ObjectId::new(private).unwrap()),
+        Err(CallError::Refused(Errno::EPERM))
+    ));
+}

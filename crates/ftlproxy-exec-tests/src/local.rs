@@ -21,6 +21,7 @@ mod busy_cycles;
 mod bytes;
 mod copier;
 mod device_query;
+mod file_vm;
 mod ids;
 mod in_process;
 mod objects;

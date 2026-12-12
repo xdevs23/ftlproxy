@@ -14,6 +14,16 @@ pub struct ObjectId(pub NonZeroU32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VmId(pub NonZeroU32);
 
+/// A VM of a session: one that an ioctl of the session created, or the implicit VM that the open
+/// DRM file of the session owns, which drivers without an ioctl that creates VMs bind into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionVm {
+    /// A VM that an ioctl of the session created, by its id.
+    Created(VmId),
+    /// The implicit VM of the open DRM file.
+    OfFile,
+}
+
 /// A queue of a session, by the id that the executor gave it. No queue has the id 0, which
 /// the frames take for no queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

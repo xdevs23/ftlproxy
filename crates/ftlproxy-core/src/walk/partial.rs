@@ -3,8 +3,9 @@
 use super::{Dir, Field, Link, Name, Report, Rule, SubmittedWork, Syncs, Visitor, Walk};
 
 /// A visitor that handles only the names of a walk, the lengths that the callee reports and the
-/// rules that the call breaks, and leaves every other field as it is. A name and a length do
-/// nothing unless the visitor overrides its member. Every `PartialVisitor` is a [`Visitor`].
+/// rules that the call breaks, and leaves every other field as it is. A name, a bind into the VM
+/// of the file and a length do nothing unless the visitor overrides its member. Every
+/// `PartialVisitor` is a [`Visitor`].
 pub trait PartialVisitor: Sized {
     /// Why a walk stops.
     type Error;
@@ -13,6 +14,15 @@ pub trait PartialVisitor: Sized {
     ///
     /// Fails with the error of the visitor.
     fn names(&mut self, _field: &mut u32, _name: Name) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// As [`Visitor::file_vm`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of the visitor.
+    fn file_vm(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -83,7 +93,67 @@ impl<P: PartialVisitor> Visitor for P {
         PartialVisitor::names(self, field, name)
     }
 
+    fn file_vm(&mut self) -> Result<(), P::Error> {
+        PartialVisitor::file_vm(self)
+    }
+
     fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), P::Error> {
         PartialVisitor::deny(self, rule)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
+    use super::super::recorder::{Recorder, Seen};
+    use super::*;
+
+    struct BindIntoTheFileVm;
+
+    impl Walk for BindIntoTheFileVm {
+        type Struct = u32;
+
+        fn walk<V: Visitor>(s: &mut u32, v: &mut V) -> Result<(), V::Error> {
+            v.file_vm()?;
+            v.names(s, Name::Object)
+        }
+    }
+
+    #[derive(Default)]
+    struct Partial(Vec<&'static str>);
+
+    impl PartialVisitor for Partial {
+        type Error = ();
+
+        fn file_vm(&mut self) -> Result<(), ()> {
+            self.0.push("file vm");
+            Ok(())
+        }
+
+        fn names(&mut self, _: &mut u32, _: Name) -> Result<(), ()> {
+            self.0.push("name");
+            Ok(())
+        }
+
+        fn deny(&mut self, _: &'static dyn Rule) -> Result<(), ()> {
+            Err(())
+        }
+    }
+
+    #[test]
+    fn a_walk_hands_its_bind_into_the_vm_of_the_file_to_the_visitor_in_order() {
+        let mut recorder = Recorder::default();
+        BindIntoTheFileVm::walk(&mut 5, &mut recorder).unwrap();
+        assert_eq!(recorder.0, [Seen::FileVm, Seen::Named(5, Name::Object)]);
+    }
+
+    #[test]
+    fn a_partial_visitor_gets_the_bind_into_the_vm_of_the_file() {
+        let mut partial = Partial::default();
+        BindIntoTheFileVm::walk(&mut 5, &mut partial).unwrap();
+        assert_eq!(partial.0, ["file vm", "name"]);
     }
 }

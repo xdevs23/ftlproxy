@@ -13,6 +13,7 @@ use std::sync::Arc;
 use ftlproxy_core::driver::Condition;
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_log::CountedEngine;
+use ftlproxy_wire::session::SessionVm;
 use ftlproxy_wire::{Called, Errno};
 
 use bind::{BindCompletion, BindError, MemoryBindError, MemoryBinder};
@@ -194,8 +195,9 @@ pub trait HostDriver {
 
     /// # Errors
     ///
-    /// Fails with [`BindError`], refused with `EOPNOTSUPP` for a driver without binds of the host.
-    fn unbind(&self, node: &dyn Node, vm: u32, spans: &[Span<u64>]) -> Result<(), BindError>;
+    /// Fails with [`BindError`], refused with `EOPNOTSUPP` for a driver without binds of the host,
+    /// and with `EINVAL` for a VM that the files of the driver do not have.
+    fn unbind(&self, node: &dyn Node, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError>;
 
     /// # Errors
     ///

@@ -7,6 +7,8 @@ mod device;
 #[cfg(test)]
 mod direct;
 #[cfg(test)]
+mod file_vm;
+#[cfg(test)]
 mod objects;
 #[cfg(test)]
 mod recorded_requests;

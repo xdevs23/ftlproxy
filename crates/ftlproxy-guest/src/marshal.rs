@@ -4,11 +4,11 @@ use core::num::NonZeroU64;
 
 use ftlproxy_core::walk::{
     Binding, BoundObject, CallerMemory, CallerSpan, Completion, Dir, Field, Link, MemoryObject,
-    Name, Queue, Residence, Rule, SubmittedWork, SyncUse, Syncs, Visitor, Walk,
+    Name, Queue, Residence, Rule, SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk,
 };
 use ftlproxy_walk::{Counterpart, walk_each};
 use ftlproxy_wire::segment::{self, Segments};
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId, VmId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_wire::{Buffer, Errno};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
@@ -65,7 +65,7 @@ pub struct Intents {
     /// What the call creates.
     pub new: Option<New>,
     /// The VM of a bind.
-    pub vm: Option<VmId>,
+    pub vm: Option<SessionVm>,
     /// The number of the operations of a bind.
     pub operations: usize,
     /// Whether the call changes the binding records or the VMs of the file.
@@ -166,6 +166,12 @@ impl<'a, 'o, M: UserMemory, B: Buffer + Default, F: File> Marshal<'a, 'o, M, B, 
             s.write_to_prefix(target).map_err(|_| Errno::EIO)?;
         }
         Ok(())
+    }
+
+    fn check_vm(&mut self, vm: Option<SessionVm>, unknown: Errno) -> Result<(), Errno> {
+        let vm = vm.ok_or(unknown)?;
+        let known = self.file.vms(|vms| vms.get(vm).is_some());
+        known.then_some(()).ok_or(unknown)
     }
 
     fn exec_sync<S: Syncs>(&mut self, entry: &mut S::Struct) -> Result<ExecSync, Errno> {
@@ -319,10 +325,16 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
         Ok(())
     }
 
-    fn completion(&mut self, vm: u32, unknown: Errno) -> Result<Option<Completion>, Errno> {
-        let vm = VmId::new(vm).ok_or(unknown)?;
+    fn completion(&mut self, vm: VmRef, unknown: Errno) -> Result<Option<Completion>, Errno> {
+        let vm = vm.session_vm().ok_or(unknown)?;
         let completion = self.file.vms(|vms| vms.get(vm).map(|vm| vm.completion));
         completion.map(Some).ok_or(unknown)
+    }
+
+    fn file_vm(&mut self) -> Result<(), Errno> {
+        self.check_vm(Some(SessionVm::OfFile), Errno::EINVAL)?;
+        self.intents.vm = Some(SessionVm::OfFile);
+        Ok(())
     }
 
     fn queue(&mut self, queue: u32) -> Result<Option<Queue>, Errno> {
@@ -331,17 +343,21 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
     }
 
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
-        let intents = &mut self.intents;
         match name {
             Name::NewObject {
                 size,
                 residence,
+                vm,
+                unknown,
                 export_refused,
-                ..
             } => {
                 if !size.is_multiple_of(self.page_size.get()) {
                     return Err(Errno::EINVAL);
                 }
+                if let Some(vm) = vm {
+                    self.check_vm(vm.session_vm(), unknown)?;
+                }
+                let intents = &mut self.intents;
                 intents.changes = true;
                 intents.new = Some(New::Object(NewObject {
                     size,
@@ -351,21 +367,28 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
             }
             Name::Object => *field = self.file.object(*field)?.get(),
             Name::ClosedObject => return Err(Errno::EINVAL),
-            Name::Vm { unknown } => intents.vm = Some(VmId::new(*field).ok_or(unknown)?),
+            Name::Vm { unknown } => {
+                self.intents.vm = Some(SessionVm::Created(VmId::new(*field).ok_or(unknown)?));
+            }
             Name::NewVm { .. } => {
+                let intents = &mut self.intents;
                 intents.changes = true;
                 intents.records = true;
                 intents.new = Some(New::Vm);
             }
             Name::ClosedVm { .. } => {
+                let intents = &mut self.intents;
                 intents.changes = true;
                 intents.records = true;
             }
-            Name::NewQueue { .. } => {
+            Name::NewQueue { vm, unknown, .. } => {
+                self.check_vm(vm.session_vm(), unknown)?;
+                let intents = &mut self.intents;
                 intents.changes = true;
                 intents.new = Some(New::Queue);
             }
             Name::ClosedQueue => {
+                let intents = &mut self.intents;
                 intents.changes = true;
                 intents.closed_queue = QueueId::new(*field);
             }
@@ -498,7 +521,7 @@ pub struct Unmarshal<'a, M, F> {
     returned_args: Counterpart<'a>,
     segments: Option<Segments<'a>>,
     sent: Segments<'a>,
-    vm: Option<VmId>,
+    vm: Option<SessionVm>,
     new_handle: Option<usize>,
 }
 
@@ -660,23 +683,25 @@ impl<M: UserMemory, F: File> Visitor for Unmarshal<'_, M, F> {
             }
             Name::Object => self.keep(field),
             Name::Vm { .. } => {
-                self.vm = VmId::new(*field);
+                self.vm = VmId::new(*field).map(SessionVm::Created);
                 Ok(())
             }
             Name::NewVm { completion } if succeeded => {
                 let vm = VmId::new(self.returned(field)?).ok_or(Errno::EIO)?;
-                let inserted = self.file.vms(|vms| vms.insert(vm, completion));
+                let inserted = self
+                    .file
+                    .vms(|vms| vms.insert(SessionVm::Created(vm), completion));
                 inserted.map_err(|_| Errno::ENOMEM)
             }
             Name::ClosedVm { .. } if succeeded => {
                 if let Some(vm) = VmId::new(*field) {
-                    self.file.vms(|vms| vms.remove(vm));
+                    self.file.vms(|vms| vms.remove(SessionVm::Created(vm)));
                 }
                 Ok(())
             }
             Name::NewQueue { vm, state, .. } if succeeded => {
                 let id = QueueId::new(self.returned(field)?).ok_or(Errno::EIO)?;
-                let vm = VmId::new(vm).ok_or(Errno::EIO)?;
+                let vm = vm.session_vm().ok_or(Errno::EIO)?;
                 let completion = self.file.vms(|vms| vms.get(vm).map(|vm| vm.completion));
                 let completion = completion.ok_or(Errno::EIO)?;
                 let queue = Queue { state, completion };
@@ -690,6 +715,11 @@ impl<M: UserMemory, F: File> Visitor for Unmarshal<'_, M, F> {
             }
             _ => Ok(()),
         }
+    }
+
+    fn file_vm(&mut self) -> Result<(), Errno> {
+        self.vm = Some(SessionVm::OfFile);
+        Ok(())
     }
 
     fn binds(&mut self, object: BoundObject<'_>, binding: Binding) -> Result<(), Errno> {

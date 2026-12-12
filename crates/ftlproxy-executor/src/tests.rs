@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 
 use ftlproxy_host_driver::bind::MemoryBindError;
 use ftlproxy_host_driver::unknown_device::UnknownDevice;
+use ftlproxy_wire::session::{SessionVm, VmId};
 
 use super::*;
 
@@ -46,4 +47,12 @@ fn a_bind_of_a_device_that_the_vendor_does_not_know_keeps_why_as_its_source() {
         source.downcast_ref::<UnknownDevice>(),
         Some(UnknownDevice::GenerationUnreported)
     ));
+}
+
+#[test]
+fn an_unknown_vm_error_names_the_missing_vm_as_a_complete_phrase() {
+    let created = MemoryError::UnknownVm(SessionVm::Created(VmId::new(9).unwrap()));
+    assert_eq!(created.to_string(), "the session has no vm 9");
+    let file = MemoryError::UnknownVm(SessionVm::OfFile);
+    assert_eq!(file.to_string(), "the session has no file vm");
 }

@@ -20,7 +20,7 @@ use ftlproxy_host_driver::region::RegionSizeError;
 use ftlproxy_host_driver::sweep::{JsonPointer, Recorded, Replied, SweepReport};
 use ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait};
 use ftlproxy_log::CountedEngine;
-use ftlproxy_wire::session::{Compare, ObjectId};
+use ftlproxy_wire::session::{Compare, ObjectId, SessionVm};
 use ftlproxy_wire::{Called, Errno};
 use serde_json::{Value, json};
 
@@ -206,7 +206,12 @@ impl<const ID: u8> HostDriver for Fake<ID> {
         Err(MemoryBindError::NoCoherentMapping)
     }
 
-    fn unbind(&self, _node: &dyn Node, _vm: u32, _spans: &[Range<u64>]) -> Result<(), BindError> {
+    fn unbind(
+        &self,
+        _node: &dyn Node,
+        _vm: SessionVm,
+        _spans: &[Range<u64>],
+    ) -> Result<(), BindError> {
         Err(BindError::Refused(Errno::EOPNOTSUPP))
     }
 

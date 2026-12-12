@@ -11,7 +11,7 @@ use super::{LocalSession, SIZE, call, create, no_extensions, session};
 use crate::fake::FIRST_HANDLE;
 
 pub(super) fn read(
-    session: &mut LocalSession,
+    session: &mut impl Session,
     object: u32,
     offset: u64,
     len: u32,

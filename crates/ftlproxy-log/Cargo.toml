@@ -17,6 +17,7 @@ serde_json.workspace = true
 time = { workspace = true, features = ["serde-well-known"] }
 ftlproxy-core = { workspace = true, features = ["serde"] }
 ftlproxy-causes.workspace = true
+ftlproxy-wire.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
