@@ -31,6 +31,7 @@ let
           mesa = {
             galliumDrivers = strings;
             vulkanDrivers = strings;
+            galliumVa = mkOption { type = types.bool; };
           };
           drivers = packages;
           programs = packages;
@@ -116,11 +117,12 @@ let
       mesa = {
         galliumDrivers = join (guest: guest.mesa.galliumDrivers);
         vulkanDrivers = join (guest: guest.mesa.vulkanDrivers);
+        galliumVa = lib.any (guest: guest.mesa.galliumVa) guests;
       };
       drivers = join (guest: guest.drivers ++ map (driver: driver.package) guest.levelZeroDrivers);
       programs = join (guest: guest.programs);
       vulkanIcds = join (guest: guest.vulkanIcds);
-      blender = joinValues "Blender" (map (guest: guest.blender) guests);
+      blenders = lib.mapAttrs (_: vendor: vendor.guest.blender) vendors;
       levelZeroDrivers = join (
         guest: map (driver: "${driver.package}/${driver.library}") guest.levelZeroDrivers
       );
@@ -166,7 +168,7 @@ joinPackages vendors
       // {
         drivers = names fixtureGuest.drivers;
         programs = names fixtureGuest.programs;
-        blender = fixtureGuest.blender.name;
+        blenders = lib.mapAttrs (_: package: package.name) fixtureGuest.blenders;
         media.packages = names fixtureGuest.media.packages;
       } == {
         kernelModules = [
@@ -182,6 +184,7 @@ joinPackages vendors
             "first-vulkan"
             "second-vulkan"
           ];
+          galliumVa = true;
         };
         drivers = [
           "first-runtime"
@@ -197,7 +200,10 @@ joinPackages vendors
           "first_icd.json"
           "second_icd.json"
         ];
-        blender = "blender";
+        blenders = {
+          first = "first-blender";
+          second = "second-blender";
+        };
         levelZeroDrivers = [
           "${pkgs.writeText "first-level-zero" ""}/lib/first-level-zero.so"
           "${pkgs.writeText "second-level-zero" ""}/lib/second-level-zero.so"
@@ -213,6 +219,9 @@ joinPackages vendors
         };
       }
     ) "nix/areas/vendors.nix: the guest of the fixture vendors does not join both";
+    assert lib.assertMsg (
+      !(joinGuests { inherit (fixture) first; }).mesa.galliumVa
+    ) "nix/areas/vendors.nix: galliumVa was enabled when no fixture vendor asked for it";
     assert lib.assertMsg (
       lib.mapAttrs (_: package: package.name) (joinPackages fixture) == {
         first-program = "first-program";

@@ -28,6 +28,7 @@ in
     mesa = {
       galliumDrivers = [ "iris" ];
       vulkanDrivers = [ "intel" ];
+      galliumVa = false;
     };
     drivers = [ ];
     programs = [ config.packages.ftlproxy-xe-memtest ];

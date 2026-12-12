@@ -14,11 +14,12 @@
     mesa = {
       galliumDrivers = [ "first-gallium" ];
       vulkanDrivers = [ "first-vulkan" ];
+      galliumVa = false;
     };
     drivers = [ (pkgs.writeText "first-runtime" "") ];
     programs = [ (pkgs.writeText "first-tool" "") ];
     vulkanIcds = [ "first_icd.json" ];
-    blender = pkgs.writeText "blender" "";
+    blender = pkgs.writeText "first-blender" "";
     levelZeroDrivers = [
       {
         package = pkgs.writeText "first-level-zero" "";

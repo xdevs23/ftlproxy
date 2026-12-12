@@ -8,11 +8,11 @@
   ...
 }:
 let
-  inherit (ftlproxy.lib.vendorsGuest) blender;
+  inherit (ftlproxy.lib.vendorsGuest) blenders;
 
   scripts = source.only "ftlproxy-cycles-scripts" [ "tests/blender" ];
 
-  runScript = name: arguments: ''
+  runScript = blender: name: arguments: ''
     ${lib.getExe blender} --background --factory-startup --disable-autoexec --python-exit-code 1 \
       --python ${scripts}/tests/blender/${name} -- ${arguments}
   '';
@@ -38,30 +38,37 @@ let
   scenes = pkgs.runCommand "ftlproxy-cycles-scenes" { } ''
     mkdir "$out"
     export HOME=$TMPDIR
-    ${runScript "shapes_scene.py" "$out/shapes.blend"}
+    ${runScript pkgs.blender "shapes_scene.py" "$out/shapes.blend"}
     ln -s ${classroom}/classroom "$out/classroom"
   '';
 
-  ftlproxy-cycles = pkgs.writeShellApplication {
-    name = "ftlproxy-cycles";
-    text = ''
-      exec {report}>&1 1>&2
-      if [ "''${1-}" = render ]; then
-        shift
-        set -- render --scenes ${scenes} "$@"
-      fi
-      exec ${runScript "cycles_render.py" ''--report-fd "$report" "$@"''}
-    '';
-  };
+  cyclesFor =
+    blender:
+    pkgs.writeShellApplication {
+      name = "ftlproxy-cycles";
+      text = ''
+        exec {report}>&1 1>&2
+        if [ "''${1-}" = render ]; then
+          shift
+          set -- render --scenes ${scenes} "$@"
+        fi
+        exec ${runScript blender "cycles_render.py" ''--report-fd "$report" "$@"''}
+      '';
+    };
+
+  ftlproxy-cycles = lib.mapAttrs (_: cyclesFor) blenders;
+  cpuCycles = cyclesFor pkgs.blender;
 in
 {
-  inherit blender ftlproxy-cycles;
+  inherit blenders ftlproxy-cycles;
+  blender = pkgs.blender;
+  lib.cyclesFor = cyclesFor;
 
   checks.cycles-render =
     pkgs.runCommand "ftlproxy-cycles-render"
       {
         nativeBuildInputs = [
-          ftlproxy-cycles
+          cpuCycles
           pkgs.jq
         ];
       }
@@ -79,7 +86,7 @@ in
         status=0
         render --blend shapes.blend --width 0 --height 16 || status=$?
         [ "$status" = 1 ]
-        ${runScript "missing_image.py" "${scenes}/shapes.blend $TMPDIR/missing.blend"}
+        ${runScript pkgs.blender "missing_image.py" "${scenes}/shapes.blend $TMPDIR/missing.blend"}
         status=0
         render --blend "$TMPDIR/missing.blend" --width 16 --height 16 || status=$?
         [ "$status" = 1 ]

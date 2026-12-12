@@ -60,7 +60,7 @@ let
       inherit (vendorsGuest.mesa) vulkanDrivers;
     }).overrideAttrs
       (old: {
-        mesonFlags = old.mesonFlags ++ [ (lib.mesonEnable "gallium-va" false) ];
+        mesonFlags = old.mesonFlags ++ [ (lib.mesonEnable "gallium-va" vendorsGuest.mesa.galliumVa) ];
         postInstall = old.postInstall + ''
           mkdir -p "$spirv2dxil"
         '';
@@ -211,14 +211,17 @@ let
   guest-initramfs = lib.mapAttrs (_: initramfs) ftlproxy.kernels;
   guest-closure-base = closure "base" [ { packages = basePackagesWith pkgs.mesa; } ];
 
-  guest-closure-blender = closure "blender" [
-    {
-      packages = basePackagesWith pkgs.mesa ++ [
-        (lib.getBin pkgs.openimageio)
-        ftlproxy.ftlproxy-cycles
-      ];
-    }
-  ];
+  guest-closure-blender = lib.mapAttrs (
+    vendor: cycles:
+    closure "blender-${vendor}" [
+      {
+        packages = basePackagesWith pkgs.mesa ++ [
+          (lib.getBin pkgs.openimageio)
+          cycles
+        ];
+      }
+    ]
+  ) ftlproxy.ftlproxy-cycles;
 
   guest-closure-graphics = closure "graphics" [
     graphics
@@ -334,9 +337,9 @@ let
     "" = {
       base = testGuest guest-closure-base;
     };
-    "-blender" = {
-      blender = testGuest guest-closure-blender;
-    };
+    "-blender" = lib.mapAttrs' (
+      vendor: guestClosure: lib.nameValuePair "blender-${vendor}" (testGuest guestClosure)
+    ) guest-closure-blender;
     "-workloads" = {
       graphics = testGuest guest-closure-graphics;
       media = testGuest guest-closure-media;

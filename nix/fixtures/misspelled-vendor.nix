@@ -14,6 +14,7 @@
     mesa = {
       galliumDrivers = [ ];
       vulkanDrivers = [ ];
+      galliumVa = false;
     };
     drivers = [ (pkgs.writeText "misspelled-runtime" "") ];
     programs = [ ];
