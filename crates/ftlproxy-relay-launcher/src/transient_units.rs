@@ -83,6 +83,7 @@ pub(crate) fn socket_journal_arguments(vm: &VmName) -> [String; 3] {
 pub(crate) struct ServedVm<'a> {
     pub(crate) vm: &'a VmName,
     pub(crate) qemu_group: &'a str,
+    pub(crate) display_socket: Option<&'a SocketPath>,
     pub(crate) render_node: &'a RenderNode,
     pub(crate) relay_command: Vec<OsString>,
 }
@@ -117,17 +118,27 @@ impl ServedVm<'_> {
 
     pub(crate) fn units_arguments(&self) -> Vec<OsString> {
         let scope = scope_unit(self.vm);
-        let socket = [
+        let mut socket = vec![
             Property::BindsTo(&scope),
             Property::After(&scope),
             Property::PropagatesStopTo(&scope),
             Property::ListenStream(self.vm.socket()),
+        ];
+        if let Some(display_socket) = self.display_socket {
+            socket.push(Property::ListenSequentialPacket(display_socket));
+        }
+        socket.extend([
             Property::SocketMode(SOCKET_MODE),
             Property::SocketGroup(self.qemu_group),
             Property::RemoveOnStop(true),
-        ];
+        ]);
+        let standard_input = if self.display_socket.is_some() {
+            Property::StandardInputNull
+        } else {
+            Property::StandardInputFromSocket
+        };
         let service = [
-            Property::StandardInputFromSocket,
+            standard_input,
             Property::StandardOutputToJournal,
             Property::StandardErrorToJournal,
         ]
@@ -139,7 +150,11 @@ impl ServedVm<'_> {
             "--collect".to_owned(),
         ]
         .into_iter()
-        .chain(socket.map(|property| format!("--socket-property={property}")))
+        .chain(
+            socket
+                .into_iter()
+                .map(|property| format!("--socket-property={property}")),
+        )
         .chain(service.map(|property| format!("--property={property}")))
         .map(OsString::from)
         .chain([OsString::from("--")])
@@ -230,10 +245,12 @@ enum Property<'a> {
     After(&'a str),
     PropagatesStopTo(&'a str),
     ListenStream(&'a SocketPath),
+    ListenSequentialPacket(&'a SocketPath),
     SocketMode(u32),
     SocketGroup(&'a str),
     RemoveOnStop(bool),
     StandardInputFromSocket,
+    StandardInputNull,
     StandardOutputToJournal,
     StandardErrorToJournal,
     DynamicUser(bool),
@@ -257,10 +274,14 @@ impl fmt::Display for Property<'_> {
             Property::ListenStream(socket) => {
                 write!(f, "ListenStream={}", socket.path().display())
             }
+            Property::ListenSequentialPacket(socket) => {
+                write!(f, "ListenSequentialPacket={}", socket.path().display())
+            }
             Property::SocketMode(mode) => write!(f, "SocketMode={mode:04o}"),
             Property::SocketGroup(group) => write!(f, "SocketGroup={group}"),
             Property::RemoveOnStop(remove) => write!(f, "RemoveOnStop={}", yes_or_no(*remove)),
             Property::StandardInputFromSocket => f.write_str("StandardInput=socket"),
+            Property::StandardInputNull => f.write_str("StandardInput=null"),
             Property::StandardOutputToJournal => f.write_str("StandardOutput=journal"),
             Property::StandardErrorToJournal => f.write_str("StandardError=journal"),
             Property::DynamicUser(dynamic) => write!(f, "DynamicUser={}", yes_or_no(*dynamic)),

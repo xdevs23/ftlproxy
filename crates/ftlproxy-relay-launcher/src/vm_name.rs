@@ -23,6 +23,13 @@ impl VmName {
         &self.socket
     }
 
+    pub(crate) fn display_socket(&self) -> Result<SocketPath, SocketPathError> {
+        SocketPath::new(PathBuf::from(format!(
+            "{SOCKET_PATH_START}{}.display.sock",
+            self.name
+        )))
+    }
+
     pub(crate) fn transport_device(&self) -> TransportDevice {
         TransportDevice {
             socket: self.socket.clone(),

@@ -5,6 +5,7 @@
 use std::convert::Infallible;
 use std::error::Error;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +29,7 @@ use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::Called;
 
 use display_socket::{DisplaySocketGuard, bind_display_socket};
-use listener::listener;
+use listener::{InheritedListeners, listeners};
 use maybe_logged::MaybeLogged;
 use relay_error::RelayError;
 
@@ -61,11 +62,11 @@ pub struct Options {
     #[arg(long, group = "display_export")]
     display_export_socket: Option<PathBuf>,
     /// Maximum number of simultaneously live display exports per device generation.
-    #[arg(long, requires = "display_export")]
+    #[arg(long)]
     display_max_exports: Option<NonZeroUsize>,
     /// Maximum total bytes across simultaneously live display buffer exports per device
     /// generation.
-    #[arg(long, requires = "display_export")]
+    #[arg(long)]
     display_max_bytes: Option<NonZeroU64>,
 }
 
@@ -131,11 +132,14 @@ fn serve<H: Hooks>(
     hooks: &H,
     log: &Arc<Log>,
 ) -> Result<(), RelayError<H::Error>> {
-    let listener = listener().map_err(RelayError::Listener)?;
-    let (display, display_guard) = open_display(options)?;
+    let InheritedListeners {
+        vhost_user,
+        display_export,
+    } = listeners().map_err(RelayError::Listener)?;
+    let (display, display_guard) = open_display(options, display_export)?;
     match options.residency {
-        ResidencyKind::Mirrored => run_mirrored(options, hooks, listener, display, log)?,
-        ResidencyKind::Direct => run_direct(options, hooks, listener, display, log)?,
+        ResidencyKind::Mirrored => run_mirrored(options, hooks, vhost_user, display, log)?,
+        ResidencyKind::Direct => run_direct(options, hooks, vhost_user, display, log)?,
     }
     drop(display_guard);
     log.write_failure()
@@ -145,11 +149,20 @@ fn serve<H: Hooks>(
 
 fn open_display<H>(
     options: &Options,
+    inherited_display: Option<OwnedFd>,
 ) -> Result<(Option<DisplayConfig>, Option<DisplaySocketGuard>), RelayError<H>> {
+    let has_cli_listener =
+        options.display_export_fd.is_some() || options.display_export_socket.is_some();
+    if inherited_display.is_some() && has_cli_listener {
+        return Err(RelayError::DisplayListenerConflict);
+    }
     let limits = DisplayLimits {
         max_exports: options.display_max_exports.map(NonZeroUsize::get),
         max_bytes: options.display_max_bytes.map(NonZeroU64::get),
     };
+    if let Some(listener) = inherited_display {
+        return Ok((Some(DisplayConfig { listener, limits }), None));
+    }
     if let Some(fd) = options.display_export_fd {
         let listener = clone_unix_listener(fd, ListenerKind::Seqpacket)
             .map_err(RelayError::DisplayListener)?;
@@ -158,6 +171,9 @@ fn open_display<H>(
     if let Some(path) = &options.display_export_socket {
         let (listener, guard) = bind_display_socket(path).map_err(RelayError::DisplaySocket)?;
         return Ok((Some(DisplayConfig { listener, limits }), Some(guard)));
+    }
+    if options.display_max_exports.is_some() || options.display_max_bytes.is_some() {
+        return Err(RelayError::DisplayLimitsWithoutListener);
     }
     Ok((None, None))
 }

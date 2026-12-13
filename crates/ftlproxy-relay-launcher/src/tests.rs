@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -17,13 +18,14 @@ use nix::sys::stat::{major, minor};
 use tempfile::TempDir;
 
 use crate::launch_error::LaunchError;
+use crate::relay::{DisplayArgs, RelayProgram};
 use crate::render_node::RenderNode;
 use crate::transient_units::{
     HostChanges, ScopePermission, ServedVm, scope_unit, service_unit, socket_journal_arguments,
     socket_unit,
 };
 use crate::vm_name::{VmName, VmNameError};
-use crate::{Cli, print_config_file, print_usable_render_node};
+use crate::{Cli, print_config_file, print_display_socket, print_usable_render_node};
 
 const LISTED_DEVICE: &str = "/dev/null";
 
@@ -139,6 +141,7 @@ fn a_link_to_a_render_node_leads_to_the_path_of_its_node_which_its_sandbox_allow
     let served = ServedVm {
         vm: &vm,
         qemu_group: "kvm",
+        display_socket: None,
         render_node: &render_node,
         relay_command: arguments(&["/bin/ftlproxy-relay"]),
     };
@@ -208,6 +211,7 @@ fn the_socket_and_the_scope_stop_together_and_the_units_unload_and_end_with_the_
     let served = ServedVm {
         vm: &vm,
         qemu_group: "kvm",
+        display_socket: None,
         render_node: &render_node,
         relay_command: relay.clone(),
     };
@@ -229,6 +233,7 @@ fn the_host_changes_name_each_unit_the_socket_the_groups_and_the_device() {
     let served = ServedVm {
         vm: &vm,
         qemu_group: "kvm",
+        display_socket: None,
         render_node: &render_node,
         relay_command: arguments(&["/bin/ftlproxy-relay"]),
     };
@@ -407,4 +412,228 @@ fn a_refused_scope_names_sudo_only_when_polkit_needs_authentication() {
     assert!(!granted.contains("sudo"));
     assert!(!denied.contains("sudo"));
     assert!(!denied.contains("another launcher"));
+}
+
+#[test]
+fn serve_with_display_export_adds_seqpacket_listener_without_widening_sandbox() {
+    let vm = "blender".parse::<VmName>().unwrap();
+    let display_socket = vm.display_socket().unwrap();
+    let (_tree, render_node) = render_node_tree();
+    let relay = arguments(&["/bin/ftlproxy-relay", "--executor", "node:/dev/null"]);
+    let without = ServedVm {
+        vm: &vm,
+        qemu_group: "kvm",
+        display_socket: None,
+        render_node: &render_node,
+        relay_command: relay.clone(),
+    };
+    let with = ServedVm {
+        vm: &vm,
+        qemu_group: "kvm",
+        display_socket: Some(&display_socket),
+        render_node: &render_node,
+        relay_command: relay,
+    };
+
+    let without_args = without.units_arguments();
+    let with_args = with.units_arguments();
+
+    assert!(without_args.contains(&OsString::from("--property=StandardInput=socket")));
+    assert!(!without_args.contains(&OsString::from("--property=StandardInput=null")));
+    assert!(
+        !without_args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("ListenSequentialPacket"))
+    );
+
+    assert!(with_args.contains(&OsString::from(
+        "--socket-property=ListenSequentialPacket=/run/ftlproxy-blender.display.sock"
+    )));
+    assert!(with_args.contains(&OsString::from("--property=StandardInput=null")));
+    assert!(!with_args.contains(&OsString::from("--property=StandardInput=socket")));
+
+    let expected_sandbox = [
+        "--property=DynamicUser=yes".to_owned(),
+        format!("--property=SupplementaryGroups={}", render_node.group()),
+        "--property=DevicePolicy=closed".to_owned(),
+        format!("--property=DeviceAllow={} rw", render_node.path().display()),
+        "--property=ProtectSystem=strict".to_owned(),
+        "--property=ProtectHome=yes".to_owned(),
+        "--property=NoNewPrivileges=yes".to_owned(),
+        "--property=RestrictAddressFamilies=AF_UNIX".to_owned(),
+        "--property=PrivateNetwork=yes".to_owned(),
+    ];
+    let service_properties = |args: &[OsString]| -> Vec<String> {
+        args.iter()
+            .filter_map(|arg| arg.to_str())
+            .filter(|arg| arg.starts_with("--property=") && !arg.starts_with("--property=Standard"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(service_properties(&without_args), expected_sandbox);
+    assert_eq!(service_properties(&with_args), expected_sandbox);
+
+    let host_changes_without = HostChanges(&without).to_string();
+    assert!(!host_changes_without.contains("/run/ftlproxy-blender.display.sock"));
+
+    let host_changes_with = HostChanges(&with).to_string();
+    assert!(host_changes_with.contains("/run/ftlproxy-blender.sock"));
+    assert!(host_changes_with.contains("/run/ftlproxy-blender.display.sock"));
+}
+
+#[test]
+fn serve_parses_display_export_options_and_requires_flag_for_caps() {
+    let Cli::Serve(serve) = Cli::try_parse_from([
+        "ftlproxy-relay-launcher",
+        "serve",
+        "--vm",
+        "win11",
+        "--qemu-group",
+        "kvm",
+        "--display-export",
+        "--display-max-exports",
+        "32",
+        "--display-max-bytes",
+        "67108864",
+    ])
+    .unwrap() else {
+        panic!("expected serve subcommand");
+    };
+    assert!(serve.display_export);
+    assert_eq!(serve.display_max_exports, NonZeroUsize::new(32));
+    assert_eq!(serve.display_max_bytes, NonZeroU64::new(67_108_864));
+
+    let rejected = Cli::try_parse_from([
+        "ftlproxy-relay-launcher",
+        "serve",
+        "--vm",
+        "win11",
+        "--qemu-group",
+        "kvm",
+        "--display-max-exports",
+        "32",
+    ]);
+    assert!(rejected.is_err());
+}
+
+#[test]
+fn relay_subcommand_forwards_display_options_and_rejects_conflicts() {
+    let (_tree, render_node) = render_node_tree();
+
+    let Cli::Relay(with_fd) = Cli::try_parse_from([
+        "ftlproxy-relay-launcher",
+        "relay",
+        "--display-export-fd",
+        "5",
+        "--display-max-exports",
+        "16",
+        "--display-max-bytes",
+        "1048576",
+    ])
+    .unwrap() else {
+        panic!("expected relay subcommand");
+    };
+    let args = RelayProgram::arguments_on(&render_node, &with_fd.display_args());
+    assert!(
+        args.windows(2)
+            .any(|w| w == [OsString::from("--display-export-fd"), OsString::from("5")])
+    );
+    assert!(args.windows(2).any(|w| w
+        == [
+            OsString::from("--display-max-exports"),
+            OsString::from("16")
+        ]));
+    assert!(args.windows(2).any(|w| w
+        == [
+            OsString::from("--display-max-bytes"),
+            OsString::from("1048576")
+        ]));
+
+    let Cli::Relay(with_socket) = Cli::try_parse_from([
+        "ftlproxy-relay-launcher",
+        "relay",
+        "--display-export-socket",
+        "/tmp/display.sock",
+    ])
+    .unwrap() else {
+        panic!("expected relay subcommand");
+    };
+    let args = RelayProgram::arguments_on(&render_node, &with_socket.display_args());
+    assert!(args.windows(2).any(|w| w
+        == [
+            OsString::from("--display-export-socket"),
+            OsString::from("/tmp/display.sock"),
+        ]));
+
+    let default_args = RelayProgram::arguments_on(&render_node, &DisplayArgs::default());
+    assert_eq!(default_args.len(), 4);
+
+    let conflict = Cli::try_parse_from([
+        "ftlproxy-relay-launcher",
+        "relay",
+        "--display-export-fd",
+        "5",
+        "--display-export-socket",
+        "/tmp/display.sock",
+    ]);
+    assert!(conflict.is_err());
+}
+
+#[test]
+fn display_socket_subcommand_prints_the_vm_display_socket_path() {
+    let Cli::DisplaySocket { vm } =
+        Cli::try_parse_from(["ftlproxy-relay-launcher", "display-socket", "--vm", "foo"]).unwrap()
+    else {
+        panic!("expected display-socket subcommand");
+    };
+    let mut printed = Vec::new();
+    print_display_socket(&vm, &mut printed).unwrap();
+    assert_eq!(printed, b"/run/ftlproxy-foo.display.sock\n");
+}
+
+#[test]
+fn a_max_length_vm_name_parses_while_its_display_socket_is_refused() {
+    let longest_name = (1..=usize::from(u8::MAX))
+        .map(|length| "v".repeat(length))
+        .take_while(|name| name.parse::<VmName>().is_ok())
+        .last()
+        .unwrap();
+    assert!(matches!(
+        SocketPath::new(PathBuf::from(format!("/run/ftlproxy-{longest_name}v.sock"))),
+        Err(SocketPathError::TooLongForSocketAddress { .. })
+    ));
+
+    let vm = longest_name.parse::<VmName>().unwrap();
+    assert!(matches!(
+        vm.display_socket(),
+        Err(SocketPathError::TooLongForSocketAddress { .. })
+    ));
+
+    let mut printed = Vec::new();
+    let error = print_display_socket(&vm, &mut printed).unwrap_err();
+    assert!(matches!(
+        error,
+        LaunchError::DisplaySocketPath {
+            error: SocketPathError::TooLongForSocketAddress { .. },
+            ..
+        }
+    ));
+    assert_eq!(printed, b"");
+}
+
+#[test]
+fn display_socket_path_does_not_collide_with_dash_display_vm_name() {
+    let foo = "foo".parse::<VmName>().unwrap();
+    let foo_display = "foo-display".parse::<VmName>().unwrap();
+    let display_socket = foo.display_socket().unwrap();
+
+    assert_ne!(display_socket.path(), foo_display.socket().path());
+    assert_eq!(
+        display_socket.path(),
+        Path::new("/run/ftlproxy-foo.display.sock")
+    );
+    assert_eq!(
+        foo_display.socket().path(),
+        Path::new("/run/ftlproxy-foo-display.sock")
+    );
 }

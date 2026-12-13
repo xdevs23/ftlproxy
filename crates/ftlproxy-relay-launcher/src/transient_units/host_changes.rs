@@ -11,6 +11,13 @@ impl fmt::Display for HostChanges<'_> {
         let HostChanges(served) = self;
         let vm = served.vm;
         let socket = vm.socket().path().display();
+        let (file_noun, sockets) = match served.display_socket {
+            Some(display) => (
+                "files",
+                format!("{socket} and {}", display.path().display()),
+            ),
+            None => ("file", socket.to_string()),
+        };
         writeln!(
             f,
             "ftlproxy-relay-launcher runs the relay for the VM {vm} on the GPU at {render_node}, \
@@ -20,8 +27,8 @@ impl fmt::Display for HostChanges<'_> {
         writeln!(f, "  {}, which runs this launcher", scope_unit(vm))?;
         writeln!(
             f,
-            "  {}, with the socket file {socket} of mode {SOCKET_MODE:04o}, which members of the \
-             group {group} may connect to",
+            "  {}, with the socket {file_noun} {sockets} of mode {SOCKET_MODE:04o}, which members \
+             of the group {group} may connect to",
             socket_unit(vm),
             group = served.qemu_group,
         )?;
@@ -34,7 +41,7 @@ impl fmt::Display for HostChanges<'_> {
         write!(
             f,
             "All of it goes away once this launcher ends, Ctrl-C included: systemd stops the \
-             socket, removes {socket} and unloads the units, and a relay that runs for a run of \
+             socket, removes {sockets} and unloads the units, and a relay that runs for a run of \
              QEMU then ends with that run."
         )
     }

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 
 use ftlproxy_host_driver::UnservedDriver;
+use ftlproxy_qemu::SocketPathError;
 use ftlproxy_render_nodes::{RenderNodeRefused, RenderNodeUnchosen};
 use ftlproxy_report::NextStep;
 use nix::errno::Errno;
@@ -50,7 +51,12 @@ pub(crate) enum LaunchError {
         vm: VmName,
         status: ExitStatus,
     },
+    DisplaySocketPath {
+        vm: VmName,
+        error: SocketPathError,
+    },
     WriteConfigFile(io::Error),
+    WriteDisplaySocket(io::Error),
     WriteRenderNode(io::Error),
     RunRelay {
         relay: PathBuf,
@@ -118,9 +124,17 @@ impl fmt::Display for LaunchError {
                 "{SYSTEMD_RUN} started no socket for the VM {vm} ({status}), for the reason it \
                  reported above"
             ),
+            LaunchError::DisplaySocketPath { vm, .. } => write!(
+                f,
+                "the VM name {vm} gives its display export socket a path longer than the address \
+                 of a unix socket holds"
+            ),
             LaunchError::WriteConfigFile(_) => {
                 f.write_str("the -readconfig file of the VM cannot be written to standard output")
             }
+            LaunchError::WriteDisplaySocket(_) => f.write_str(
+                "the path of the display export socket cannot be written to standard output",
+            ),
             LaunchError::WriteRenderNode(_) => {
                 f.write_str("the path of the render node cannot be written to standard output")
             }
@@ -189,7 +203,12 @@ impl NextStep for LaunchError {
                 "run the launcher again once the reason reported above is gone: ending the \
                  launcher unloaded what the failed start left of the units"
             }
-            LaunchError::WriteConfigFile(_) | LaunchError::WriteRenderNode(_) => {
+            LaunchError::DisplaySocketPath { .. } => {
+                "run the launcher again with a shorter VM name"
+            }
+            LaunchError::WriteConfigFile(_)
+            | LaunchError::WriteDisplaySocket(_)
+            | LaunchError::WriteRenderNode(_) => {
                 "run the launcher again with standard output going to a file or a terminal"
             }
             LaunchError::BlockSigterm(_) | LaunchError::WaitForSigterm(_) => {
@@ -234,6 +253,7 @@ impl Error for LaunchError {
             LaunchError::OpenRelay { error, .. }
             | LaunchError::RunSystemd { error, .. }
             | LaunchError::WriteConfigFile(error)
+            | LaunchError::WriteDisplaySocket(error)
             | LaunchError::WriteRenderNode(error)
             | LaunchError::RenderNodeVersionUnread { error, .. }
             | LaunchError::RunRelay { error, .. }
@@ -250,6 +270,7 @@ impl Error for LaunchError {
             LaunchError::RenderNodeRefused(error) => Some(error),
             LaunchError::RenderNodeUnopenable(error) => Some(error),
             LaunchError::RenderNodeDriverUnserved { error, .. } => Some(error),
+            LaunchError::DisplaySocketPath { error, .. } => Some(error),
         }
     }
 }

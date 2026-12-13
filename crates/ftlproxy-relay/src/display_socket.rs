@@ -144,10 +144,48 @@ mod tests {
             "snapshot:/tmp/s.json",
             "--display-max-exports",
             "16",
-        ]);
+        ])
+        .unwrap();
+        let err = crate::open_display::<std::convert::Infallible>(&orphan_cap.options, None)
+            .err()
+            .unwrap();
         assert!(
-            orphan_cap.is_err(),
-            "display caps require a display export listener"
+            matches!(
+                err,
+                crate::relay_error::RelayError::DisplayLimitsWithoutListener
+            ),
+            "{err:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (inherited, _guard) = bind_display_socket(&dir.path().join("inherited.sock")).unwrap();
+        let with_inherited =
+            crate::open_display::<std::convert::Infallible>(&orphan_cap.options, Some(inherited));
+        assert!(
+            matches!(with_inherited, Ok((Some(_), None))),
+            "display caps must work with an inherited display listener"
+        );
+
+        let (inherited2, _guard2) =
+            bind_display_socket(&dir.path().join("inherited2.sock")).unwrap();
+        let cli_fd = Cli::try_parse_from([
+            "ftlproxy-relay",
+            "--executor",
+            "snapshot:/tmp/s.json",
+            "--display-export-fd",
+            "5",
+        ])
+        .unwrap();
+        let conflict_err =
+            crate::open_display::<std::convert::Infallible>(&cli_fd.options, Some(inherited2))
+                .err()
+                .unwrap();
+        assert!(
+            matches!(
+                conflict_err,
+                crate::relay_error::RelayError::DisplayListenerConflict
+            ),
+            "{conflict_err:?}"
         );
     }
 }

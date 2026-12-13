@@ -6,6 +6,7 @@ use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -22,7 +23,7 @@ use ftlproxy_report::print_failure;
 use ftlproxy_vendors_host::Vendor;
 use launch_error::{LaunchError, SocketJournal};
 use nix::sys::signal::{SigSet, Signal};
-use relay::RelayProgram;
+use relay::{DisplayArgs, RelayProgram};
 use render_node::RenderNode;
 use transient_units::{
     BUSCTL, HostChanges, JOURNALCTL, PKCHECK, SYSTEMD_RUN, ScopePermission, ServedVm,
@@ -51,6 +52,12 @@ enum Cli {
         #[arg(long)]
         vm: VmName,
     },
+    /// Prints the path of the host display export socket for the VM.
+    DisplaySocket {
+        /// The name of the VM.
+        #[arg(long)]
+        vm: VmName,
+    },
     /// Prints the file that QEMU reads with -readconfig to attach the transport device on
     /// `socket`, for a VM whose relay another program serves on that socket.
     SocketConfig {
@@ -64,7 +71,7 @@ enum Cli {
     RenderNode(RenderNodeChoice),
     /// Runs the relay on the render node as the service of serve runs it, with the listening
     /// socket of the VM as its standard input, for a VM whose socket another program listens on.
-    Relay(RenderNodeChoice),
+    Relay(Relay),
 }
 
 #[derive(Args)]
@@ -76,8 +83,50 @@ struct Serve {
     /// The group that the VM's QEMU runs in, whose members may connect to the socket.
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     qemu_group: String,
+    /// Listen on /run/ftlproxy-<vm>.display.sock as well for host display redemption.
+    #[arg(long)]
+    display_export: bool,
+    /// Maximum number of simultaneously live display exports per device generation.
+    #[arg(long, requires = "display_export")]
+    display_max_exports: Option<NonZeroUsize>,
+    /// Maximum total bytes across simultaneously live display buffer exports per device
+    /// generation.
+    #[arg(long, requires = "display_export")]
+    display_max_bytes: Option<NonZeroU64>,
     #[command(flatten)]
     render_node: RenderNodeChoice,
+}
+
+#[derive(Args)]
+struct Relay {
+    #[command(flatten)]
+    render_node: RenderNodeChoice,
+    /// An inherited listening `AF_UNIX` `SOCK_SEQPACKET` file descriptor for host display
+    /// redemption.
+    #[arg(long, group = "display_export")]
+    display_export_fd: Option<i32>,
+    /// Bind a fresh `AF_UNIX` `SOCK_SEQPACKET` listening socket (mode 0600) at this path for host
+    /// display redemption.
+    #[arg(long, group = "display_export")]
+    display_export_socket: Option<PathBuf>,
+    /// Maximum number of simultaneously live display exports per device generation.
+    #[arg(long)]
+    display_max_exports: Option<NonZeroUsize>,
+    /// Maximum total bytes across simultaneously live display buffer exports per device
+    /// generation.
+    #[arg(long)]
+    display_max_bytes: Option<NonZeroU64>,
+}
+
+impl Relay {
+    fn display_args(&self) -> DisplayArgs {
+        DisplayArgs {
+            export_fd: self.display_export_fd,
+            export_socket: self.display_export_socket.clone(),
+            max_exports: self.display_max_exports,
+            max_bytes: self.display_max_bytes,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -99,6 +148,7 @@ fn main() -> ExitCode {
     let printed = match Cli::parse() {
         Cli::Serve(arguments) => serve(&arguments).map(|never| match never {}),
         Cli::Config { vm } => print_config_file(&vm.transport_device(), io::stdout().lock()),
+        Cli::DisplaySocket { vm } => print_display_socket(&vm, io::stdout().lock()),
         Cli::SocketConfig { socket } => {
             print_config_file(&TransportDevice { socket }, io::stdout().lock())
         }
@@ -108,7 +158,7 @@ fn main() -> ExitCode {
             read_drm_driver_name,
             io::stdout().lock(),
         ),
-        Cli::Relay(choice) => run_relay(&choice).map(|never| match never {}),
+        Cli::Relay(arguments) => run_relay(&arguments).map(|never| match never {}),
     };
     match printed {
         Ok(()) => ExitCode::SUCCESS,
@@ -120,15 +170,30 @@ fn main() -> ExitCode {
 }
 
 fn serve(arguments: &Serve) -> Result<Infallible, LaunchError> {
+    let display_socket = arguments
+        .display_export
+        .then(|| arguments.vm.display_socket())
+        .transpose()
+        .map_err(|error| LaunchError::DisplaySocketPath {
+            vm: arguments.vm.clone(),
+            error,
+        })?;
     let render_node = arguments.render_node.choose(&KernelDevices::running())?;
     let sigterm = SigSet::from_iter([Signal::SIGTERM]);
     sigterm.thread_block().map_err(LaunchError::BlockSigterm)?;
     let relay = RelayProgram::hold()?;
+    let display = DisplayArgs {
+        export_fd: None,
+        export_socket: None,
+        max_exports: arguments.display_max_exports,
+        max_bytes: arguments.display_max_bytes,
+    };
     let served = ServedVm {
         vm: &arguments.vm,
         qemu_group: &arguments.qemu_group,
+        display_socket: display_socket.as_ref(),
         render_node: &render_node,
-        relay_command: relay.command_on(&render_node),
+        relay_command: relay.command_on(&render_node, &display),
     };
     eprintln!("{}", HostChanges(&served));
     let status = run(BUSCTL, served.scope_arguments(process::id()))?;
@@ -166,6 +231,19 @@ fn print_config_file(device: &TransportDevice, mut out: impl Write) -> Result<()
         .map_err(LaunchError::WriteConfigFile)
 }
 
+fn print_display_socket(vm: &VmName, mut out: impl Write) -> Result<(), LaunchError> {
+    let display_socket = vm
+        .display_socket()
+        .map_err(|error| LaunchError::DisplaySocketPath {
+            vm: vm.clone(),
+            error,
+        })?;
+    out.write_all(display_socket.path().as_os_str().as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+        .map_err(LaunchError::WriteDisplaySocket)
+}
+
 fn read_drm_driver_name(file: &File) -> io::Result<Vec<u8>> {
     drm_version(file.as_fd())
         .map(|version| version.name)
@@ -198,11 +276,12 @@ fn print_usable_render_node(
         .map_err(LaunchError::WriteRenderNode)
 }
 
-fn run_relay(choice: &RenderNodeChoice) -> Result<Infallible, LaunchError> {
-    let render_node = choice.choose(&KernelDevices::running())?;
+fn run_relay(arguments: &Relay) -> Result<Infallible, LaunchError> {
+    let render_node = arguments.render_node.choose(&KernelDevices::running())?;
     let relay = RelayProgram::hold()?;
+    let display = arguments.display_args();
     let error = (Command::new(relay.path()))
-        .args(RelayProgram::arguments_on(&render_node))
+        .args(RelayProgram::arguments_on(&render_node, &display))
         .exec();
     Err(LaunchError::RunRelay {
         relay: relay.path().to_owned(),
