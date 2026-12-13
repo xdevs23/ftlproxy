@@ -12,7 +12,7 @@ use ftlproxy_amdgpu::{Amdgpu, DRIVER_NAME, nr};
 use ftlproxy_core::driver::DriverState;
 use ftlproxy_core::rewrite::ClockId;
 use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Registry};
-use ftlproxy_exec_local::{LocalSession, NodeFile};
+use ftlproxy_exec_local::{LocalSession, NodeFile, SessionTables};
 use ftlproxy_executor::Session;
 use ftlproxy_guest::{
     CallerObject, Facts, Fault, File as GuestFile, Marshal, NewObject, Object, Pass, Submitted,
@@ -257,7 +257,7 @@ fn setup_session() -> (
         Arc::new(move |event| tx.send(event).unwrap()),
         None,
         page_size(),
-        Arc::default(),
+        SessionTables::default(),
     );
     let mut create = DrmAmdgpuGemCreate::default();
     let input: &mut DrmAmdgpuGemCreateIn = zerocopy::transmute_mut!(&mut create);

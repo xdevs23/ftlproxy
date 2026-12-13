@@ -15,7 +15,7 @@ role = "test"
 workspace = true
 
 [dev-dependencies]
-rustix = { workspace = true, features = ["fs", "process", "std"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "std"] }
 tempfile.workspace = true
 vhost = { workspace = true, features = ["vhost-user-backend", "vhost-user-frontend"] }
 virtio-bindings.workspace = true
@@ -30,6 +30,7 @@ ftlproxy-backend-objects.workspace = true
 ftlproxy-backend-region.workspace = true
 ftlproxy-backend-region-fake.workspace = true
 ftlproxy-core.workspace = true
+ftlproxy-display-redeem.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-file-vm-stand-in.workspace = true
 ftlproxy-host-driver.workspace = true

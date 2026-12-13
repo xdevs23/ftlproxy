@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ftlproxy_executor::{CallError, Events, Executor, Session, discard_events, io_error};
+use ftlproxy_executor::{
+    CallError, DisplayFiles, Events, Executor, Session, discard_events, io_error,
+};
 use ftlproxy_host_driver::SessionCall;
 use ftlproxy_host_driver::sweep::{Recorded, Replied};
 use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
@@ -257,6 +259,10 @@ impl Executor for Replay {
 
     fn release_export(&self, _: ExportId) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
     }
 }
 

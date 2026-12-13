@@ -4,7 +4,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use ftlproxy_executor::{CallError, Events, Executor, Session};
+use ftlproxy_executor::{CallError, DisplayFiles, Events, Executor, Session};
 use ftlproxy_uapi_xe::DrmXeGemCreate;
 use ftlproxy_wire::session::{
     Executed, ExportId, Fence, ObjectId, QueueId, SessionEvent, SessionReply, SessionRequest,
@@ -158,6 +158,10 @@ impl Executor for FakeExecutor {
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         self.exports.ledger(Ledgered::Released(export));
         Ok(())
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
     }
 }
 

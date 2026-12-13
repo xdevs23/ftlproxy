@@ -3,14 +3,15 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::{fmt, io};
 
 use ftlproxy_host_driver::wire_errno_from_raw;
 use ftlproxy_log::Cause;
 use ftlproxy_wire::session::{
-    ChangeList, Executed, ExportId, ObjectId, QueueWatch, Range, RangeList, SessionEvent,
-    SessionReply, SessionRequest, Watch, WatchId,
+    ChangeList, Executed, ExportId, Fence, ObjectId, QueueWatch, Range, RangeList, SessionEvent,
+    SessionReply, SessionRequest, TimelineId, Watch, WatchId,
 };
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
 
@@ -27,6 +28,27 @@ pub use in_process::{
 };
 
 pub const TRANSFER_LEN: usize = 16 << 20;
+
+pub trait DisplayFiles: Send + Sync {
+    /// Duplicates the exported `dma-buf` file descriptor for `export`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` if `export` is absent, or with an OS error if duplicating the file
+    /// descriptor fails.
+    fn redeem_buffer(&self, export: ExportId) -> Result<OwnedFd, Errno>;
+
+    /// Duplicates the exported `drm_syncobj` file descriptor for `timeline`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` if `timeline` is absent, or with an OS error if duplicating the file
+    /// descriptor fails.
+    fn redeem_timeline(&self, timeline: TimelineId) -> Result<OwnedFd, Errno>;
+
+    /// Releases `timeline`, removing its exported syncobj file descriptor from the executor.
+    fn release_timeline(&self, timeline: TimelineId);
+}
 
 pub trait Executor: Send + Sync {
     /// # Errors
@@ -55,6 +77,10 @@ pub trait Executor: Send + Sync {
     /// Fails with `ENOENT` for an export that the executor does not have, and with `EOPNOTSUPP`
     /// for an executor without exports.
     fn release_export(&self, export: ExportId) -> Result<(), Errno>;
+
+    /// Returns the host-local display export file access capability if this executor supports
+    /// zero-copy display export.
+    fn display_files(&self) -> Option<&dyn DisplayFiles>;
 }
 
 impl<E: Executor + ?Sized> Executor for Box<E> {
@@ -80,6 +106,40 @@ impl<E: Executor + ?Sized> Executor for Box<E> {
 
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         (**self).release_export(export)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        (**self).display_files()
+    }
+}
+
+impl<E: Executor + ?Sized> Executor for Arc<E> {
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+        (**self).identity()
+    }
+
+    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+        (**self).open(events)
+    }
+
+    fn health(&self) -> Health {
+        (**self).health()
+    }
+
+    fn replies(&self) -> bool {
+        (**self).replies()
+    }
+
+    fn runs_work(&self) -> bool {
+        (**self).runs_work()
+    }
+
+    fn release_export(&self, export: ExportId) -> Result<(), Errno> {
+        (**self).release_export(export)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        (**self).display_files()
     }
 }
 
@@ -185,6 +245,39 @@ pub trait Session: Send {
             SessionReply::Imported(object) => Ok(object),
             _ => Err(unexpected()),
         }
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn export_timeline(&mut self) -> Result<TimelineId, CallError> {
+        match self.run(SessionRequest::ExportTimeline)? {
+            SessionReply::TimelineExported(timeline) => Ok(timeline),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn signal_timeline(
+        &mut self,
+        timeline: TimelineId,
+        point: u64,
+        after: Option<Fence>,
+    ) -> Result<(), CallError> {
+        done(&self.run(SessionRequest::SignalTimeline {
+            timeline,
+            point,
+            after,
+        })?)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn watch_timeline(&mut self, timeline: TimelineId, point: u64) -> Result<(), CallError> {
+        done(&self.run(SessionRequest::WatchTimeline { timeline, point })?)
     }
 }
 

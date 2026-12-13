@@ -25,6 +25,8 @@ pub enum New {
 }
 
 pub trait Resident: Send {
+    fn size(&self) -> u64;
+
     fn executor_form(&mut self) -> ExecutorForm<'_>;
 
     fn mappable(&mut self) -> Option<&mut dyn Mappable> {

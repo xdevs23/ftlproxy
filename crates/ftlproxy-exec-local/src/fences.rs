@@ -1,28 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use ftlproxy_executor::Events;
 use ftlproxy_host_driver::{Node, syncobj, wire_errno};
+use ftlproxy_mutex_lock::lock;
 use ftlproxy_thread_join::join;
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::{Fence, QueueId, SessionEvent};
+use ftlproxy_wire::session::{Fence, QueueId, SessionEvent, TimelineId};
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::event::{EventfdFlags, eventfd};
 
+use crate::Timelines;
+
 const MAIL: u64 = u64::MAX;
+const TIMELINE_WATCH_BASE: u64 = 1u64 << 32;
 
 const READY: usize = 16;
 
 pub(crate) struct Fences {
     node: Arc<dyn Node>,
     events: Events,
+    exported_timelines: Arc<Timelines>,
     timelines: HashMap<QueueId, Timeline>,
+    active_watches: Arc<Mutex<HashSet<(TimelineId, u64)>>>,
+    next_watch: u64,
     reporter: Option<Reporter>,
 }
 
@@ -34,7 +41,8 @@ struct Timeline {
 
 struct Reporter {
     mail: Sender<Mail>,
-    wake: OwnedFd,
+    wake: Arc<OwnedFd>,
+    watcher_id: u64,
     failed: Receiver<Errno>,
     thread: JoinHandle<()>,
 }
@@ -48,6 +56,12 @@ enum Mail {
     Untrack {
         queue: QueueId,
     },
+    WatchTimeline {
+        token: u64,
+        timeline: TimelineId,
+        point: u64,
+        eventfd: OwnedFd,
+    },
 }
 
 struct Tracked {
@@ -56,12 +70,25 @@ struct Tracked {
     reported: u64,
 }
 
+struct WatchedTimeline {
+    timeline: TimelineId,
+    point: u64,
+    eventfd: OwnedFd,
+}
+
 impl Fences {
-    pub(crate) fn new(node: Arc<dyn Node>, events: Events) -> Fences {
+    pub(crate) fn new(
+        node: Arc<dyn Node>,
+        events: Events,
+        exported_timelines: Arc<Timelines>,
+    ) -> Fences {
         Fences {
             node,
             events,
+            exported_timelines,
             timelines: HashMap::new(),
+            active_watches: Arc::default(),
+            next_watch: TIMELINE_WATCH_BASE,
             reporter: None,
         }
     }
@@ -97,6 +124,65 @@ impl Fences {
             return Ok(());
         }
         self.post(Mail::Untrack { queue })
+    }
+
+    pub(crate) fn is_watching_timeline(&self, timeline: TimelineId, point: u64) -> bool {
+        lock(&self.active_watches).contains(&(timeline, point))
+    }
+
+    pub(crate) fn watch_timeline(
+        &mut self,
+        timeline: TimelineId,
+        syncobj: u32,
+        point: u64,
+    ) -> Result<(), Errno> {
+        if self.is_watching_timeline(timeline, point) {
+            return Ok(());
+        }
+        let token = self.next_watch;
+        let next = token
+            .checked_add(1)
+            .filter(|&next| next < MAIL)
+            .ok_or(Errno::ENOMEM)?;
+        let eventfd =
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(wire_errno)?;
+        syncobj::register_eventfd(&*self.node, syncobj, point, eventfd.as_fd())?;
+        assert!(
+            lock(&self.active_watches).insert((timeline, point)),
+            "deduplicated timeline watch must not already exist"
+        );
+        if let Err(errno) = self.post(Mail::WatchTimeline {
+            token,
+            timeline,
+            point,
+            eventfd,
+        }) {
+            assert!(
+                lock(&self.active_watches).remove(&(timeline, point)),
+                "just-inserted timeline watch must be present"
+            );
+            return Err(errno);
+        }
+        self.next_watch = next;
+        Ok(())
+    }
+
+    pub(crate) fn stop(&mut self) {
+        let Some(Reporter {
+            mail,
+            wake,
+            watcher_id,
+            thread,
+            ..
+        }) = self.reporter.take()
+        else {
+            return;
+        };
+        self.exported_timelines.unregister_watcher(watcher_id);
+        drop(mail);
+        if rustix::io::write(&wake, &1u64.to_ne_bytes()).is_ok() {
+            join(thread);
+        }
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -138,28 +224,37 @@ impl Fences {
 
     fn start(&self) -> Result<Reporter, Errno> {
         let epoll = epoll::create(CreateFlags::CLOEXEC).map_err(wire_errno)?;
-        let wake =
-            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(wire_errno)?;
+        let wake = Arc::new(
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(wire_errno)?,
+        );
         let woken = wake
             .try_clone()
             .map_err(|error| ftlproxy_executor::errno(&error))?;
         epoll::add(&epoll, &woken, EventData::new_u64(MAIL), EventFlags::IN).map_err(wire_errno)?;
+        let watcher_id = self.exported_timelines.register_watcher(wake.clone())?;
         let (mail, inbox) = mpsc::channel();
         let (failure, failed) = mpsc::channel();
-        let (node, events) = (self.node.clone(), self.events.clone());
-        let thread = thread::Builder::new()
-            .name("fences".into())
-            .spawn(move || {
-                let Err(errno) = report(&*node, &epoll, &woken, &inbox, &*events) else {
-                    return;
-                };
-                let _session_gone = failure.send(errno);
-                events(SessionEvent::Lost(errno));
-            })
-            .map_err(|_| Errno::ENOMEM)?;
+        let context = ReportContext {
+            node: self.node.clone(),
+            exported_timelines: self.exported_timelines.clone(),
+            active_watches: self.active_watches.clone(),
+            events: self.events.clone(),
+        };
+        let spawned = thread::Builder::new().name("fences".into()).spawn(move || {
+            let Err(errno) = report(&context, &epoll, &woken, &inbox) else {
+                return;
+            };
+            let _session_gone = failure.send(errno);
+            (context.events)(SessionEvent::Lost(errno));
+        });
+        let Ok(thread) = spawned else {
+            self.exported_timelines.unregister_watcher(watcher_id);
+            return Err(Errno::ENOMEM);
+        };
         Ok(Reporter {
             mail,
             wake,
+            watcher_id,
             failed,
             thread,
         })
@@ -168,27 +263,25 @@ impl Fences {
 
 impl Drop for Fences {
     fn drop(&mut self) {
-        let Some(Reporter {
-            mail, wake, thread, ..
-        }) = self.reporter.take()
-        else {
-            return;
-        };
-        drop(mail);
-        if rustix::io::write(&wake, &1u64.to_ne_bytes()).is_ok() {
-            join(thread);
-        }
+        self.stop();
     }
 }
 
+struct ReportContext {
+    node: Arc<dyn Node>,
+    exported_timelines: Arc<Timelines>,
+    active_watches: Arc<Mutex<HashSet<(TimelineId, u64)>>>,
+    events: Events,
+}
+
 fn report(
-    node: &dyn Node,
+    context: &ReportContext,
     epoll: &OwnedFd,
     woken: &OwnedFd,
     inbox: &Receiver<Mail>,
-    events: &(dyn Fn(SessionEvent) + Sync),
 ) -> Result<(), Errno> {
     let mut tracked = HashMap::new();
+    let mut watched = HashMap::new();
     let idle = epoll::Event {
         flags: EventFlags::empty(),
         data: EventData::new_u64(0),
@@ -204,9 +297,31 @@ fn report(
             let data = event.data.u64();
             if data == MAIL {
                 drain(woken)?;
-                if !read_mail(node, epoll, inbox, &mut tracked)? {
+                if !read_mail(&*context.node, epoll, inbox, &mut tracked, &mut watched)? {
                     return Ok(());
                 }
+                prune_released(
+                    epoll,
+                    &context.exported_timelines,
+                    &context.active_watches,
+                    &mut watched,
+                )?;
+                continue;
+            }
+            if data >= TIMELINE_WATCH_BASE {
+                let Some(watch) = watched.remove(&data) else {
+                    continue;
+                };
+                drain(&watch.eventfd)?;
+                epoll::delete(epoll, &watch.eventfd).map_err(wire_errno)?;
+                assert!(
+                    lock(&context.active_watches).remove(&(watch.timeline, watch.point)),
+                    "fired timeline watch must be tracked as active"
+                );
+                (context.events)(SessionEvent::TimelineSignalled {
+                    timeline: watch.timeline,
+                    point: watch.point,
+                });
                 continue;
             }
             let queue = u32::try_from(data)
@@ -217,11 +332,33 @@ fn report(
             let Some(timeline) = tracked.get_mut(&queue) else {
                 continue;
             };
-            if let Some(fence) = completed(node, queue, timeline)? {
-                events(SessionEvent::FenceSignalled(fence));
+            if let Some(fence) = completed(&*context.node, queue, timeline)? {
+                (context.events)(SessionEvent::FenceSignalled(fence));
             }
         }
     }
+}
+
+fn prune_released(
+    epoll: &OwnedFd,
+    timelines: &Timelines,
+    active_watches: &Mutex<HashSet<(TimelineId, u64)>>,
+    watched: &mut HashMap<u64, WatchedTimeline>,
+) -> Result<(), Errno> {
+    let released: Vec<u64> = watched
+        .iter()
+        .filter_map(|(&token, watch)| (!timelines.contains(watch.timeline)).then_some(token))
+        .collect();
+    for token in released {
+        if let Some(watch) = watched.remove(&token) {
+            epoll::delete(epoll, &watch.eventfd).map_err(wire_errno)?;
+            assert!(
+                lock(active_watches).remove(&(watch.timeline, watch.point)),
+                "released timeline watch must be tracked as active"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn read_mail(
@@ -229,6 +366,7 @@ fn read_mail(
     epoll: &OwnedFd,
     inbox: &Receiver<Mail>,
     tracked: &mut HashMap<QueueId, Tracked>,
+    watched: &mut HashMap<u64, WatchedTimeline>,
 ) -> Result<bool, Errno> {
     loop {
         match inbox.try_recv() {
@@ -251,6 +389,24 @@ fn read_mail(
                     epoll::delete(epoll, &timeline.eventfd).map_err(wire_errno)?;
                     syncobj::destroy(node, timeline.syncobj)?;
                 }
+            }
+            Ok(Mail::WatchTimeline {
+                token,
+                timeline,
+                point,
+                eventfd,
+            }) => {
+                let data = EventData::new_u64(token);
+                epoll::add(epoll, &eventfd, data, EventFlags::IN).map_err(wire_errno)?;
+                let entry = WatchedTimeline {
+                    timeline,
+                    point,
+                    eventfd,
+                };
+                assert!(
+                    watched.insert(token, entry).is_none(),
+                    "unique timeline watch token"
+                );
             }
             Err(TryRecvError::Empty) => return Ok(true),
             Err(TryRecvError::Disconnected) => return Ok(false),

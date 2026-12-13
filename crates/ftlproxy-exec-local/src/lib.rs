@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ftlproxy_core::walk::{Completion, VmRef};
 use ftlproxy_exec_objects::{Copier, Objects, SessionLog, Table};
 use ftlproxy_executor::{
-    CallError, Events, Executor, InProcessExecutor, InProcessSession, Session, errno,
+    CallError, DisplayFiles, Events, Executor, InProcessExecutor, InProcessSession, Session, errno,
 };
 use ftlproxy_host_driver::device_file::drm_version;
-use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor};
+use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor, syncobj};
 use ftlproxy_log::{Event, Log};
 use ftlproxy_uapi::drm::DrmGemClose;
 use ftlproxy_wire::session::{
-    ExportId, ObjectId, QueueId, SessionReply, SessionRequest, SessionVm, VmId,
+    ExportId, Fence, ObjectId, QueueId, SessionReply, SessionRequest, SessionVm, TimelineId, VmId,
 };
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
 use rustix::fs::{Mode, OFlags};
@@ -30,6 +30,7 @@ use in_process::BoundMemory;
 pub use node::WakeSignal;
 use node::{RenderNode, plain};
 pub use open_error::LocalOpenError;
+pub use timelines::Timelines;
 use watches::Watches;
 
 mod call;
@@ -38,6 +39,7 @@ mod fences;
 mod in_process;
 mod node;
 mod open_error;
+mod timelines;
 mod usage;
 mod watches;
 
@@ -50,6 +52,7 @@ pub struct Local<V> {
     driver: Vec<u8>,
     sessions: AtomicU32,
     exports: Arc<Exports>,
+    timelines: Arc<Timelines>,
     log: Option<Arc<Log>>,
 }
 
@@ -75,6 +78,7 @@ impl<V: HostVendorDriver> Local<V> {
             driver: version.name,
             sessions: AtomicU32::new(0),
             exports: Arc::default(),
+            timelines: Arc::default(),
             log,
         })
     }
@@ -124,7 +128,10 @@ impl<V: HostVendorDriver> Local<V> {
             events,
             log,
             page_size(),
-            self.exports.clone(),
+            SessionTables {
+                exports: self.exports.clone(),
+                timelines: self.timelines.clone(),
+            },
         ))
     }
 
@@ -163,6 +170,24 @@ impl<V: HostVendorDriver> Executor for Local<V> {
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         self.exports.release(export)
     }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        Some(self)
+    }
+}
+
+impl<V: HostVendorDriver> DisplayFiles for Local<V> {
+    fn redeem_buffer(&self, export: ExportId) -> Result<OwnedFd, Errno> {
+        self.exports.clone_fd(export)
+    }
+
+    fn redeem_timeline(&self, timeline: TimelineId) -> Result<OwnedFd, Errno> {
+        self.timelines.clone_fd(timeline)
+    }
+
+    fn release_timeline(&self, timeline: TimelineId) {
+        self.timelines.release(timeline);
+    }
 }
 
 impl<V: HostVendorDriver> InProcessExecutor for Local<V> {
@@ -178,6 +203,13 @@ pub struct NodeFile {
     pub file: Arc<File>,
 }
 
+/// The shared executor tables handed to each [`LocalSession`].
+#[derive(Clone, Default)]
+pub struct SessionTables {
+    pub exports: Arc<Exports>,
+    pub timelines: Arc<Timelines>,
+}
+
 pub struct LocalSession<V: HostVendorDriver> {
     id: SessionId,
     vendor: V,
@@ -185,6 +217,7 @@ pub struct LocalSession<V: HostVendorDriver> {
     state: SessionState,
     file: Arc<File>,
     exports: Arc<Exports>,
+    timelines: Arc<Timelines>,
     lost: bool,
     log: Option<Arc<Log>>,
 }
@@ -212,12 +245,13 @@ impl SessionState {
         events: Events,
         log: Option<SessionLog>,
         page: NonZeroU64,
+        timelines: Arc<Timelines>,
     ) -> SessionState {
         let engine_node = node.clone();
         let copier = Copier::new(move || vendor.copy_engine(&engine_node), log);
         let file_vm = vendor.file_vm();
         SessionState {
-            fences: Fences::new(node.clone(), events),
+            fences: Fences::new(node.clone(), events, timelines),
             objects: Objects::new(copier),
             memory: BoundMemory::new(vendor, node.clone()),
             node,
@@ -285,6 +319,62 @@ impl SessionState {
         }
         imported
     }
+
+    fn export_timeline(&mut self, timelines: &Timelines) -> Result<TimelineId, Errno> {
+        let handle = syncobj::create(&*self.node, false)?;
+        let exported = syncobj::handle_to_fd(&*self.node, handle);
+        if syncobj::destroy(&*self.node, handle).is_err() {
+            self.lost = true;
+        }
+        timelines.insert(exported?)
+    }
+
+    fn signal_timeline(
+        &mut self,
+        timeline: TimelineId,
+        point: u64,
+        after: Option<Fence>,
+        timelines: &Timelines,
+    ) -> Result<(), Errno> {
+        let fd = timelines.get(timeline)?;
+        let dst_handle = syncobj::fd_to_handle(&*self.node, fd.as_fd())?;
+        let outcome = match after {
+            Some(fence) => match self.fences.syncobj(fence.queue) {
+                Some(src_handle) => syncobj::transfer_point(
+                    &*self.node,
+                    src_handle,
+                    fence.point.get(),
+                    dst_handle,
+                    point,
+                ),
+                None => Err(Errno::ENOENT),
+            },
+            None if point == 0 => syncobj::signal_binary(&*self.node, dst_handle),
+            None => syncobj::signal_timeline(&*self.node, dst_handle, point),
+        };
+        if syncobj::destroy(&*self.node, dst_handle).is_err() {
+            self.lost = true;
+        }
+        outcome
+    }
+
+    fn watch_timeline(
+        &mut self,
+        timeline: TimelineId,
+        point: u64,
+        timelines: &Timelines,
+    ) -> Result<(), Errno> {
+        let fd = timelines.get(timeline)?;
+        if self.fences.is_watching_timeline(timeline, point) {
+            return Ok(());
+        }
+        let handle = syncobj::fd_to_handle(&*self.node, fd.as_fd())?;
+        let outcome = self.fences.watch_timeline(timeline, handle, point);
+        if syncobj::destroy(&*self.node, handle).is_err() {
+            self.lost = true;
+        }
+        outcome
+    }
 }
 
 impl<V: HostVendorDriver> LocalSession<V> {
@@ -296,16 +386,17 @@ impl<V: HostVendorDriver> LocalSession<V> {
         events: Events,
         log: Option<Arc<Log>>,
         page: NonZeroU64,
-        exports: Arc<Exports>,
+        SessionTables { exports, timelines }: SessionTables,
     ) -> LocalSession<V> {
         let copier_log = (log.clone()).map(|log| SessionLog { log, session: id });
         LocalSession {
             id,
             vendor,
             watches: Watches::new(vendor, node.clone(), events.clone()),
-            state: SessionState::new(vendor, node, events, copier_log, page),
+            state: SessionState::new(vendor, node, events, copier_log, page, timelines.clone()),
             file,
             exports,
+            timelines,
             lost: false,
             log,
         }
@@ -385,10 +476,20 @@ impl<V: HostVendorDriver> LocalSession<V> {
             SessionRequest::Import(export) => {
                 SessionReply::Imported(state.import(export, &self.exports)?)
             }
-            SessionRequest::ExportTimeline
-            | SessionRequest::SignalTimeline { .. }
-            | SessionRequest::WatchTimeline { .. } => {
-                return Err(CallError::Refused(Errno::EOPNOTSUPP));
+            SessionRequest::ExportTimeline => {
+                SessionReply::TimelineExported(state.export_timeline(&self.timelines)?)
+            }
+            SessionRequest::SignalTimeline {
+                timeline,
+                point,
+                after,
+            } => {
+                state.signal_timeline(timeline, point, after, &self.timelines)?;
+                SessionReply::Done
+            }
+            SessionRequest::WatchTimeline { timeline, point } => {
+                state.watch_timeline(timeline, point, &self.timelines)?;
+                SessionReply::Done
             }
         })
     }

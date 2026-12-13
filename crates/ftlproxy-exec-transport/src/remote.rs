@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
-use ftlproxy_executor::{Events, Executor, Session};
+use ftlproxy_executor::{DisplayFiles, Events, Executor, Session};
 use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{
     ClientToken, ControlReply, ControlRequest, DeviceIdentity, EXECUTOR_PROTOCOL_VERSION, Errno,
@@ -148,6 +148,10 @@ impl Executor for Remote {
             ControlReply::Released => Some(()),
             _ => None,
         })
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
     }
 }
 

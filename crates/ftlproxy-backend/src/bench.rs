@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ftlproxy_backend_objects::ObjectsConfig;
-use ftlproxy_executor::{Events, Executor, Session};
+use ftlproxy_executor::{DisplayFiles, Events, Executor, Session};
 use ftlproxy_log::LogFile;
 use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_wire::session::ExportId;
@@ -13,6 +13,8 @@ use virtio_queue::mock::MockSplitQueue;
 use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
 use vmm_sys_util::epoll::EventSet;
 
+use crate::device::DeviceConfig;
+use crate::display::DisplayLimits;
 use crate::ring::Ring;
 use crate::{Device, Immediate};
 use ftlproxy_backend_test_support::{NoIoctls, identity};
@@ -42,6 +44,10 @@ impl Executor for Idle {
     fn release_export(&self, _: ExportId) -> Result<(), Errno> {
         unreachable!("no request reaches the device")
     }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
+    }
 }
 
 pub(crate) struct Bench {
@@ -69,9 +75,13 @@ impl Bench {
                 residency: Arc::new(Mirrored),
                 bind: None,
             },
-            None,
-            identity,
-            Arc::new(Immediate),
+            DeviceConfig {
+                region: None,
+                identity,
+                hello: Arc::new(Immediate),
+                display_enabled: false,
+                display_limits: DisplayLimits::default(),
+            },
             log.log().clone(),
         );
         device.update_memory(memory.clone()).unwrap();

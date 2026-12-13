@@ -10,16 +10,18 @@ use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::CallError;
 use ftlproxy_log::{Cause, Event as LogEvent, RegionMapOutcome, RegionStep};
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_wire::session::{ObjectId, QueueWatch, SessionEvent, Watch, WatchId};
-use ftlproxy_wire::{Errno, Event, Loss, Reply, RequestId, SessionId, ShareId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueWatch, SessionEvent, Watch, WatchId};
+use ftlproxy_wire::{DisplayToken, Errno, Event, Loss, Reply, RequestId, SessionId, ShareId};
 use vm_memory::GuestMemoryMmap;
 
 use crate::delivery::Rings;
+use crate::display::DisplayExports;
 use crate::shared::Chain;
 
 pub(crate) enum Message {
     Work(Work),
     ReleaseShare(Release),
+    ReleaseDisplay(ReleaseDisplay),
     Event(SessionEvent),
 }
 
@@ -47,6 +49,48 @@ pub(crate) enum Job {
         share: ShareId,
     },
     Import(ShareId),
+    ExportDisplayBuffer(ObjectId),
+    SyncDisplayBuffer(DisplayToken),
+    ExportDisplayTimeline,
+    SignalDisplayTimeline {
+        owner: SessionId,
+        token: DisplayToken,
+        point: u64,
+        after: Option<Fence>,
+    },
+    WatchDisplayTimeline {
+        token: DisplayToken,
+        point: u64,
+    },
+}
+
+/// A [`ftlproxy_wire::Request::ReleaseDisplay`], which runs on the thread of the exporting session
+/// after the requests that came before it, also once the session closed.
+pub(crate) struct ReleaseDisplay {
+    pub(crate) generation: u64,
+    pub(crate) id: RequestId,
+    pub(crate) chain: Chain,
+    pub(crate) session: SessionId,
+    pub(crate) token: DisplayToken,
+}
+
+impl ReleaseDisplay {
+    pub(crate) fn run(self, display: &DisplayExports, rings: &Rings) {
+        let ReleaseDisplay {
+            generation,
+            id,
+            chain,
+            session,
+            token,
+        } = self;
+        if generation != rings.shared.generation() {
+            return;
+        }
+        let released = display
+            .release_token(session, token)
+            .map(|()| Reply::<&[u8]>::Done);
+        rings.complete(generation, chain, id, released);
+    }
 }
 
 /// A [`ftlproxy_wire::Request::ReleaseShare`], which runs on the thread of the exporting session
@@ -87,12 +131,18 @@ enum Ran {
     Closed,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SessionTables<'a> {
+    pub(crate) shares: &'a Shares,
+    pub(crate) display: &'a DisplayExports,
+}
+
 pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
     id: SessionId,
     generation: u64,
     session: Box<S>,
     objects: Objects<R, S>,
-    shares: &Shares,
+    tables: SessionTables<'_>,
     messages: &Receiver<Message>,
     rings: &Rings,
 ) {
@@ -102,19 +152,23 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
         executor: session.id(),
         open: Some((session, objects)),
         lost: false,
+        display: tables.display,
         rings,
     };
     let mut deferred = None;
     while let Some(message) = deferred.take().or_else(|| messages.recv().ok()) {
         match message {
             Message::Work(work) => thread.run(work),
-            Message::ReleaseShare(release) => release.run(shares, rings),
+            Message::ReleaseShare(release) => release.run(tables.shares, rings),
+            Message::ReleaseDisplay(release) => release.run(tables.display, rings),
             Message::Event(event) => {
                 let mut events = vec![event];
                 while let Ok(message) = messages.try_recv() {
                     match message {
                         Message::Event(event) => events.push(event),
-                        request @ (Message::Work(_) | Message::ReleaseShare(_)) => {
+                        request @ (Message::Work(_)
+                        | Message::ReleaseShare(_)
+                        | Message::ReleaseDisplay(_)) => {
                             deferred = Some(request);
                             break;
                         }
@@ -124,6 +178,7 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
             }
         }
     }
+    thread.display.release_session(id);
 }
 
 struct SessionThread<'a, R, S: SessionOps + ?Sized> {
@@ -132,6 +187,7 @@ struct SessionThread<'a, R, S: SessionOps + ?Sized> {
     executor: SessionId,
     open: Option<(Box<S>, Objects<R, S>)>,
     lost: bool,
+    display: &'a DisplayExports,
     rings: &'a Rings,
 }
 
@@ -152,7 +208,9 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
             return;
         };
         let memory = rings.shared.ram();
-        let run = || run_job(session.as_mut(), objects, &memory, job);
+        let id = self.id;
+        let display = self.display;
+        let run = || run_job(id, session.as_mut(), objects, &memory, display, job);
         let ran = panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
             self.log(Cause::Panicked);
             Err(CallError::Lost.into())
@@ -163,6 +221,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
             Ok(Ran::Called(Forwarded { executed, ended })) => (Ok(Reply::Called(executed)), ended),
             Ok(Ran::Closed) => {
                 self.open = None;
+                self.display.release_session(self.id);
                 (Ok(Reply::SessionClosed), Vec::new())
             }
             Err(failure) => {
@@ -204,7 +263,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
     fn post(&self, events: Vec<SessionEvent>) {
         let rings = self.rings;
         for event in events {
-            if let Some(event) = guest_event(self.id, event) {
+            if let Some(event) = guest_event(self.id, event, self.display) {
                 rings
                     .shared
                     .post(Some(&event), self.generation, &rings.events);
@@ -263,15 +322,18 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
     fn lose(&mut self) {
         if !self.lost {
             self.lost = true;
+            self.display.release_session(self.id);
             self.rings.lose(self.generation, self.id);
         }
     }
 }
 
 fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
+    id: SessionId,
     session: &mut S,
     objects: &mut Objects<R, S>,
     memory: &GuestMemoryMmap,
+    display: &DisplayExports,
     job: Job,
 ) -> Result<Ran, Failure> {
     match job {
@@ -308,11 +370,47 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
             let object = objects.import(session, share)?;
             Ok(Ran::Reply(Reply::Imported { object }))
         }
+        Job::ExportDisplayBuffer(object) => {
+            let (export, size) = objects.export_display_buffer(session, memory, object)?;
+            let token = display.insert_buffer(id, object, export, size)?;
+            Ok(Ran::Reply(Reply::DisplayBufferExported { token, size }))
+        }
+        Job::SyncDisplayBuffer(token) => {
+            let object = display.buffer_for_session(id, token)?;
+            objects.sync_display_buffer(session, memory, object)?;
+            Ok(Ran::Reply(Reply::Done))
+        }
+        Job::ExportDisplayTimeline => {
+            let timeline = session.as_session().export_timeline()?;
+            let token = display.insert_timeline(id, timeline)?;
+            Ok(Ran::Reply(Reply::DisplayTimelineExported { token }))
+        }
+        Job::SignalDisplayTimeline {
+            owner,
+            token,
+            point,
+            after,
+        } => {
+            let timeline = display.timeline_for_session(owner, token)?;
+            session
+                .as_session()
+                .signal_timeline(timeline, point, after)?;
+            Ok(Ran::Reply(Reply::Done))
+        }
+        Job::WatchDisplayTimeline { token, point } => {
+            if let Some(timeline) = display.watch_timeline(id, token, point)?
+                && let Err(error) = session.as_session().watch_timeline(timeline, point)
+            {
+                display.unwatch_timeline(timeline, point);
+                return Err(error.into());
+            }
+            Ok(Ran::Reply(Reply::Done))
+        }
         Job::Close => Ok(Ran::Closed),
     }
 }
 
-fn guest_event(id: SessionId, event: SessionEvent) -> Option<Event> {
+fn guest_event(id: SessionId, event: SessionEvent, display: &DisplayExports) -> Option<Event> {
     match event {
         SessionEvent::FenceSignalled(fence) => Some(Event::FenceSignalled { session: id, fence }),
         SessionEvent::WatchFired { watch, result } => Some(Event::WatchFired {
@@ -324,7 +422,14 @@ fn guest_event(id: SessionId, event: SessionEvent) -> Option<Event> {
             session: id,
             reason,
         })),
-        SessionEvent::TimelineSignalled { .. } => None,
+        SessionEvent::TimelineSignalled { timeline, point } => {
+            let (session, token) = display.complete_timeline_watch(timeline, point)?;
+            Some(Event::DisplayTimelineSignalled {
+                session,
+                token,
+                point,
+            })
+        }
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use ftlproxy_core::walk::Completion;
-use ftlproxy_exec_local::LocalSession;
+use ftlproxy_exec_local::{LocalSession, SessionTables};
 use ftlproxy_executor::{
     BindCall, CallError, InProcess, MemoryChange, MemoryError, MemoryRun, Session,
 };
@@ -50,7 +50,7 @@ fn session(
         Arc::new(move |event| sender.send(event).unwrap()),
         None,
         page_size(),
-        Arc::default(),
+        SessionTables::default(),
     );
     (node, session, events)
 }

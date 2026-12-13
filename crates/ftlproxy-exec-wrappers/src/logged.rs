@@ -8,7 +8,7 @@ use ftlproxy_core::walk::{
     Dir, Field, Link, Name, Queue, RecordList, Registry, Rule, SubmittedWork, Syncs, Visitor, Walk,
 };
 use ftlproxy_executor::{
-    BindCall, CallError, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
+    BindCall, CallError, DisplayFiles, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
     InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, ObjectBytes, Requested};
@@ -81,6 +81,10 @@ impl<E: Executor, R: Registry + Copy + Send + Sync + 'static> Executor for Logge
             errno: released.err().map(Errno::get),
         });
         released
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        self.inner.display_files()
     }
 }
 

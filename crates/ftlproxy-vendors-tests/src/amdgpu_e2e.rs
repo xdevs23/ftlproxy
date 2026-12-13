@@ -15,7 +15,7 @@ use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_core::policy::{HostRewrite, Policy};
 use ftlproxy_core::rewrite::{ClockId, SystemMemory};
 use ftlproxy_core::walk::Registry;
-use ftlproxy_exec_local::{LocalSession, NodeFile};
+use ftlproxy_exec_local::{LocalSession, NodeFile, SessionTables};
 use ftlproxy_executor::Session;
 use ftlproxy_host_driver::{DeviceFile, Mapped, Node, page_size};
 use ftlproxy_residency_mirrored::Mirrored;
@@ -354,7 +354,7 @@ impl Harness {
             Arc::new(move |event| sender.send(event).unwrap()),
             None,
             page_size(),
-            Arc::default(),
+            SessionTables::default(),
         ));
         let objects = Objects::new(
             vendor,

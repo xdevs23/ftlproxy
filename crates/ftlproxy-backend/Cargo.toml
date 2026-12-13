@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rustix = { workspace = true, features = ["rand"] }
 vhost = { workspace = true, features = ["vhost-user-backend"] }
 vhost-user-backend.workspace = true
 virtio-bindings.workspace = true
@@ -21,6 +22,7 @@ vmm-sys-util.workspace = true
 ftlproxy-backend-objects.workspace = true
 ftlproxy-backend-region.workspace = true
 ftlproxy-core.workspace = true
+ftlproxy-display-redeem.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-log.workspace = true

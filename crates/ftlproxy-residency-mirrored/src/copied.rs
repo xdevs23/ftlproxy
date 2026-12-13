@@ -38,6 +38,10 @@ impl Copied {
 }
 
 impl Resident for Copied {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::Synced(self)
     }

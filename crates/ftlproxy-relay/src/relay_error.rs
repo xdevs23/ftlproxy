@@ -7,6 +7,7 @@ use std::io;
 use ftlproxy_exec::{DEVICE_UNANSWERED_NEXT_STEP, OpenError};
 use ftlproxy_executor::{CallError, io_error};
 use ftlproxy_host_driver::region::RegionSizeError;
+use ftlproxy_inherited_fd::AdoptError;
 use ftlproxy_log::LogIncomplete;
 use ftlproxy_report::NextStep;
 use ftlproxy_wire::Errno;
@@ -16,6 +17,8 @@ use crate::listener::ListenerError;
 #[derive(Debug)]
 pub(crate) enum RelayError<H> {
     Listener(ListenerError),
+    DisplayListener(AdoptError),
+    DisplaySocket(io::Error),
     CreateLog(io::Error),
     Open(OpenError),
     Identity(Errno),
@@ -37,6 +40,12 @@ impl<H> fmt::Display for RelayError<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RelayError::Listener(_) => f.write_str("standard input is not a listening unix socket"),
+            RelayError::DisplayListener(_) => f.write_str(
+                "the display export file descriptor is not a listening seqpacket unix socket",
+            ),
+            RelayError::DisplaySocket(_) => {
+                f.write_str("the display export socket cannot be bound")
+            }
             RelayError::CreateLog(_) => f.write_str("the log does not open"),
             RelayError::Open(_) => f.write_str("the executor does not open"),
             RelayError::Identity(errno) => {
@@ -64,7 +73,10 @@ impl<H: Error + 'static> Error for RelayError<H> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             RelayError::Listener(error) => Some(error),
-            RelayError::CreateLog(error) | RelayError::Serve(error) => Some(error),
+            RelayError::DisplayListener(error) => Some(error),
+            RelayError::DisplaySocket(error)
+            | RelayError::CreateLog(error)
+            | RelayError::Serve(error) => Some(error),
             RelayError::Open(error) => Some(error),
             RelayError::Region(error) => Some(error),
             RelayError::Hook(error) => Some(error),
@@ -81,6 +93,12 @@ impl<H: NextStep> NextStep for RelayError<H> {
         match self {
             RelayError::Listener(_) => {
                 "run the relay with a listening unix socket as its standard input, as the launcher passes it"
+            }
+            RelayError::DisplayListener(_) => {
+                "pass an inherited listening AF_UNIX SOCK_SEQPACKET descriptor (>= 3) to --display-export-fd"
+            }
+            RelayError::DisplaySocket(_) => {
+                "check that the parent directory of --display-export-socket exists and is writable, and that no stale socket exists there"
             }
             RelayError::CreateLog(_) => "check that the log directory exists and is writable",
             RelayError::Open(error) => error.next_step(),

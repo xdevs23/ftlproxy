@@ -13,13 +13,14 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-rustix = { workspace = true, features = ["net", "std"] }
+rustix = { workspace = true, features = ["fs", "net", "std"] }
 ftlproxy-backend.workspace = true
 ftlproxy-causes.workspace = true
 ftlproxy-exec.workspace = true
 ftlproxy-exec-wrappers.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-host-driver.workspace = true
+ftlproxy-inherited-fd.workspace = true
 ftlproxy-log.workspace = true
 ftlproxy-report.workspace = true
 ftlproxy-residency.workspace = true

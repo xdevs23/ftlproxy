@@ -20,40 +20,51 @@ use crate::no_extensions;
 
 struct InPlace;
 
-struct InPlaceObject;
+struct InPlaceObject(u64);
 
 struct InPlacePages {
+    size: u64,
     runs: Runs,
 }
 
 impl Residency for InPlace {
     fn resident(&self, new: New, _: &GuestMemoryMmap) -> Result<Box<dyn Resident>, Errno> {
         Ok(match new {
-            New::GuestRam { runs, .. } => Box::new(InPlacePages {
+            New::GuestRam { size, runs } => Box::new(InPlacePages {
+                size,
                 runs: Runs::new(runs),
             }),
-            New::Host { .. } => Box::new(InPlaceObject),
+            New::Host { size } => Box::new(InPlaceObject(size)),
         })
     }
 }
 
 impl Resident for InPlaceObject {
+    fn size(&self) -> u64 {
+        self.0
+    }
+
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::Object
     }
 
     fn share(&self) -> Result<Box<dyn Resident>, Errno> {
-        Ok(Box::new(InPlaceObject))
+        Ok(Box::new(InPlaceObject(self.0)))
     }
 }
 
 impl Resident for InPlacePages {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::GuestPages(&self.runs)
     }
 
     fn share(&self) -> Result<Box<dyn Resident>, Errno> {
         Ok(Box::new(InPlacePages {
+            size: self.size,
             runs: self.runs.clone(),
         }))
     }

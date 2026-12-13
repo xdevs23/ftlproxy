@@ -6,10 +6,12 @@ use std::io;
 use std::num::NonZeroU64;
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
+use std::thread;
 
 use ftlproxy_backend_objects::{Bind, ObjectsConfig, SessionOps};
 use ftlproxy_backend_region::{HostKernelVhost, Region};
 use ftlproxy_core::host::HostVendor;
+use ftlproxy_display_redeem::Server as RedeemServer;
 use ftlproxy_executor::{Events, Executor, InProcessExecutor, Session, io_error};
 use ftlproxy_host_driver::page_size;
 use ftlproxy_log::{Event as LogEvent, Log};
@@ -23,13 +25,23 @@ use vhost_user_backend::{Error as DaemonError, VhostUserBackend, VhostUserDaemon
 mod bench;
 mod delivery;
 mod device;
+mod display;
 mod hello;
 mod ring;
 mod session;
 mod shared;
 
-use device::Device;
+use device::{Device, DeviceConfig};
+use display::DisplayRedeemer;
+pub use display::{DisplayConfig, DisplayLimits};
 pub use hello::{Answer, HelloReplies, Immediate, Sent};
+
+/// Optional features and configuration for serving a backend device.
+pub struct ServeOptions {
+    pub region: Option<NonZeroU64>,
+    pub display: Option<DisplayConfig>,
+    pub hello: Arc<dyn HelloReplies>,
+}
 
 /// # Errors
 ///
@@ -44,11 +56,36 @@ pub fn serve<R: HostVendor>(
     log: &Arc<Log>,
     hello: Arc<dyn HelloReplies>,
 ) -> io::Result<()> {
+    serve_with_options(
+        executor,
+        registry,
+        residency,
+        listener,
+        log,
+        ServeOptions {
+            region,
+            display: None,
+            hello,
+        },
+    )
+}
+
+/// # Errors
+///
+/// As [`serve`] fails, or when starting or running the display redemption server fails.
+pub fn serve_with_options<R: HostVendor>(
+    executor: Arc<dyn Executor>,
+    registry: R,
+    residency: Arc<dyn Residency>,
+    listener: UnixListener,
+    log: &Arc<Log>,
+    options: ServeOptions,
+) -> io::Result<()> {
     let objects = ObjectsConfig {
         residency,
         bind: None,
     };
-    serve_with(executor, registry, objects, region, listener, log, hello)
+    serve_with(executor, registry, objects, listener, log, options)
 }
 
 /// # Errors
@@ -63,22 +100,46 @@ pub fn serve_in_process<R: HostVendor, B: Residency + Bind + 'static>(
     log: &Arc<Log>,
     hello: Arc<dyn HelloReplies>,
 ) -> io::Result<()> {
+    serve_in_process_with_options(
+        executor,
+        registry,
+        residency,
+        listener,
+        log,
+        ServeOptions {
+            region,
+            display: None,
+            hello,
+        },
+    )
+}
+
+/// # Errors
+///
+/// As [`serve_with_options`] fails.
+pub fn serve_in_process_with_options<R: HostVendor, B: Residency + Bind + 'static>(
+    executor: Arc<dyn InProcessExecutor>,
+    registry: R,
+    residency: Arc<B>,
+    listener: UnixListener,
+    log: &Arc<Log>,
+    options: ServeOptions,
+) -> io::Result<()> {
     let bind: Arc<dyn Bind> = residency.clone();
     let objects = ObjectsConfig {
         residency,
         bind: Some(bind),
     };
-    serve_with(executor, registry, objects, region, listener, log, hello)
+    serve_with(executor, registry, objects, listener, log, options)
 }
 
 fn serve_with<R, E>(
     executor: Arc<E>,
     registry: R,
     objects: ObjectsConfig,
-    region: Option<NonZeroU64>,
     listener: UnixListener,
     log: &Arc<Log>,
-    hello: Arc<dyn HelloReplies>,
+    options: ServeOptions,
 ) -> io::Result<()>
 where
     R: HostVendor,
@@ -88,20 +149,82 @@ where
         version: PROTOCOL_VERSION,
         device: executor.identity().map_err(io_error)?,
     };
-    let region = region.map(|size| {
+    let region = options.region.map(|size| {
         let kernel_vhost = Arc::new(HostKernelVhost);
         Arc::new(Region::new(size, page_size(), log.clone(), kernel_vhost))
     });
-    let device = Device::new(
+    let (redeem_server, display_limits) = match options.display {
+        Some(DisplayConfig { listener, limits }) => {
+            let server = RedeemServer::new(listener).map_err(io::Error::other)?;
+            (Some(server), limits)
+        }
+        None => (None, DisplayLimits::default()),
+    };
+    let display_enabled = redeem_server.is_some();
+    let config = DeviceConfig {
+        region,
+        identity,
+        hello: options.hello,
+        display_enabled,
+        display_limits,
+    };
+    let device = Arc::new(Device::new(
         executor,
         registry,
         objects,
-        region,
-        identity,
-        hello,
+        config,
         log.clone(),
-    );
-    let device = Arc::new(device);
+    ));
+    thread::scope(|scope| {
+        let redeemer = DisplayRedeemer::new(device.executor(), device.display(), log.clone());
+        let redeem_thread = match redeem_server {
+            Some((server, shutdown)) => {
+                let redeem_log = log.clone();
+                let handle = thread::Builder::new()
+                    .name("display-redeem".into())
+                    .spawn_scoped(scope, move || {
+                        let outcome = server.serve_with(&redeemer);
+                        if let Err(error) = &outcome {
+                            redeem_log.write(LogEvent::RequestFailed {
+                                error: format!("display redeem server failed: {error}"),
+                            });
+                        }
+                        outcome
+                    })?;
+                Some((handle, shutdown))
+            }
+            None => None,
+        };
+        let result = run_vhost_daemon(&device, listener, log);
+        if let Some((handle, shutdown)) = redeem_thread {
+            shutdown.stop();
+            let redeem_result = match handle.join() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(io::Error::other(error)),
+                Err(_) => {
+                    log.write(LogEvent::RequestFailed {
+                        error: "display redeem thread panicked".into(),
+                    });
+                    Err(io::Error::other("display redeem thread panicked"))
+                }
+            };
+            result?;
+            redeem_result?;
+            return Ok(());
+        }
+        result
+    })
+}
+
+fn run_vhost_daemon<R, E>(
+    device: &Arc<Device<R, E>>,
+    listener: UnixListener,
+    log: &Arc<Log>,
+) -> io::Result<()>
+where
+    R: HostVendor,
+    E: DeviceExecutor + ?Sized + 'static,
+{
     let memory = lock(&device.shared.memory).clone();
     let mut daemon = VhostUserDaemon::new("ftlproxy".into(), device.clone(), memory)
         .map_err(|error| daemon_error(&error))?;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_exec_objects::Table;
@@ -30,6 +30,20 @@ impl Exports {
 
     pub(crate) fn get(&self, export: ExportId) -> Result<Export, Errno> {
         lock(&self.0).get(export.0).cloned()
+    }
+
+    /// Duplicates the dma-buf file descriptor for `export`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` for an export that the table lacks, or with the OS error if duplicating
+    /// the descriptor fails.
+    pub fn clone_fd(&self, export: ExportId) -> Result<OwnedFd, Errno> {
+        let buffer = self.get(export)?.buffer;
+        buffer
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|error| ftlproxy_executor::errno(&error))
     }
 
     /// Releases the export: sessions can no longer import it, and the dma-buf closes once no

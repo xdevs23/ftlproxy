@@ -15,8 +15,8 @@ pub use counters::{
     UncountedClass,
 };
 pub use event::{
-    CallQueue, Cause, CompletionStep, Event, GpuBytes, ObjectBytes, Record, RecordedId, Requested,
-    Scope,
+    CallQueue, Cause, CompletionStep, DisplayKind, Event, GpuBytes, ObjectBytes, Record,
+    RecordedId, Requested, Scope,
 };
 pub use expected::{Expected, queue_engines};
 pub use file::{Log, LogDestination, LogFile, LogIncomplete, ReadError};

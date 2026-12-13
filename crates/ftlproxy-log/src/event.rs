@@ -127,6 +127,14 @@ pub enum Event {
         export: u32,
         errno: Option<u32>,
     },
+    DisplayRedeemed {
+        kind: DisplayKind,
+        pid: Option<i32>,
+        uid: u32,
+        gid: u32,
+        size: Option<u64>,
+        errno: Option<u32>,
+    },
     #[serde(rename = "engine_cycles")]
     EngineBusy {
         session: u32,
@@ -155,6 +163,13 @@ pub enum Event {
         error: String,
         next_step: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayKind {
+    Dmabuf,
+    Syncobj,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,7 +325,8 @@ impl Event {
             Event::FrontendConnected
             | Event::FrontendGone
             | Event::SharedRegionAbsent { .. }
-            | Event::ExportReleased { .. } => Scope::Device,
+            | Event::ExportReleased { .. }
+            | Event::DisplayRedeemed { .. } => Scope::Device,
             Event::Serving { .. }
             | Event::AcceptFailed { .. }
             | Event::PeerRefused { .. }

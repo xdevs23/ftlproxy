@@ -31,6 +31,7 @@ impl Residency for Mirrored {
 /// shares it share the record of the bytes that the executor and the guest last exchanged, so that
 /// a change that one session brings over is no change for the other.
 struct Mirror {
+    size: u64,
     runs: Arc<Runs>,
     written: Arc<Mutex<Written>>,
 }
@@ -39,6 +40,7 @@ impl Mirror {
     fn new(memory: &GuestMemoryMmap, size: u64, runs: Vec<PageRun>) -> Result<Mirror, Errno> {
         pages::check(memory, &runs)?;
         Ok(Mirror {
+            size,
             runs: Arc::new(Runs::new(runs)),
             written: Arc::new(Mutex::new(Written::zeroed(size)?)),
         })
@@ -46,12 +48,17 @@ impl Mirror {
 }
 
 impl Resident for Mirror {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::Synced(self)
     }
 
     fn share(&self) -> Result<Box<dyn Resident>, Errno> {
         Ok(Box::new(Mirror {
+            size: self.size,
             runs: self.runs.clone(),
             written: self.written.clone(),
         }))

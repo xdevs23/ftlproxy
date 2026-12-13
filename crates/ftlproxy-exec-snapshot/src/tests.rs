@@ -47,6 +47,10 @@ impl Executor for StandInExecutor {
     fn release_export(&self, _: ExportId) -> Result<(), Errno> {
         Err(Errno::ENOENT)
     }
+
+    fn display_files(&self) -> Option<&dyn ftlproxy_executor::DisplayFiles> {
+        None
+    }
 }
 
 struct StandInSession;

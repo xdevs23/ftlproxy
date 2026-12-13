@@ -8,8 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_executor::{
-    BindCall, CallError, Events, Executor, InProcess, InProcessExecutor, InProcessSession,
-    MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
+    BindCall, CallError, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
+    InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::{
@@ -110,6 +110,10 @@ impl<E: Executor> Executor for Held<E> {
 
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         self.inner.release_export(export)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        self.inner.display_files()
     }
 }
 

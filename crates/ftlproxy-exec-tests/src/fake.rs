@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -14,9 +14,11 @@ use ftlproxy_host_driver::{DeviceFile, Mapped, Node};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_uapi::drm::{
     DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY,
-    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_QUERY, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
-    DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd, DrmSyncobjTimelineArray,
-    DrmSyncobjTimelineWait,
+    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
+    DRM_IOCTL_SYNCOBJ_QUERY, DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
+    DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DrmSyncobjArray, DrmSyncobjCreate,
+    DrmSyncobjDestroy, DrmSyncobjEventfd, DrmSyncobjHandle, DrmSyncobjTimelineArray,
+    DrmSyncobjTimelineWait, DrmSyncobjTransfer,
 };
 use ftlproxy_uapi_xe::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_EXEC, DRM_IOCTL_XE_EXEC_QUEUE_CREATE,
@@ -84,6 +86,9 @@ pub(crate) struct State {
     pub(crate) copies: Vec<u64>,
     pub(crate) batches: usize,
     dma_bufs: HashMap<DmaBuf, u32>,
+    syncobj_fds: HashMap<DmaBuf, u32>,
+    pub(crate) syncobj_aliases: HashMap<u32, u32>,
+    transfers: Vec<(u32, u64, u32, u64)>,
     pub(crate) exported: Vec<u32>,
 }
 
@@ -128,6 +133,7 @@ enum Target {
 #[derive(Default)]
 pub(crate) struct Syncobj {
     signalled: u64,
+    binary_signalled: bool,
     waiting: Vec<(u64, OwnedFd)>,
 }
 
@@ -215,24 +221,25 @@ impl FakeNode {
 
     pub(crate) fn complete(&self) {
         let mut state = self.state();
-        let State {
-            submitted,
-            syncobjs,
-            ..
-        } = &mut *state;
-        for (handle, point) in submitted.iter() {
-            let syncobj = syncobjs.get_mut(handle).expect("a syncobj of an exec");
-            syncobj.signalled = syncobj.signalled.max(*point);
+        let submitted: Vec<(u32, u64)> = state.submitted.clone();
+        for (handle, point) in submitted {
+            state.signal_syncobj(handle, point);
         }
-        for syncobj in syncobjs.values_mut() {
-            let signalled = syncobj.signalled;
-            syncobj.waiting.retain(|(point, eventfd)| {
-                if *point <= signalled {
-                    signal(eventfd);
-                }
-                *point > signalled
-            });
-        }
+    }
+
+    pub(crate) fn signal_syncobj_fd(&self, fd: BorrowedFd<'_>, point: u64) {
+        let mut state = self.state();
+        let key = DmaBuf::of(fd);
+        let root = *state.syncobj_fds.get(&key).expect("an exported syncobj fd");
+        state.signal_syncobj(root, point);
+    }
+
+    pub(crate) fn query_syncobj_fd(&self, fd: BorrowedFd<'_>) -> (u64, bool) {
+        let state = self.state();
+        let key = DmaBuf::of(fd);
+        let root = *state.syncobj_fds.get(&key).expect("an exported syncobj fd");
+        let syncobj = state.syncobjs.get(&root).expect("backing syncobj");
+        (syncobj.signalled, syncobj.binary_signalled)
     }
 
     pub(crate) fn update<T: FromBytes + IntoBytes + Immutable + KnownLayout>(
@@ -545,16 +552,121 @@ impl State {
         }
     }
 
+    fn resolve_syncobj(&self, handle: u32) -> Result<u32, Errno> {
+        let root = self.syncobj_aliases.get(&handle).copied().unwrap_or(handle);
+        self.syncobjs
+            .contains_key(&root)
+            .then_some(root)
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn signal_syncobj(&mut self, handle: u32, point: u64) {
+        let Ok(root) = self.resolve_syncobj(handle) else {
+            return;
+        };
+        let syncobj = self.syncobjs.get_mut(&root).expect("resolved syncobj");
+        if point == 0 {
+            syncobj.binary_signalled = true;
+        } else {
+            syncobj.signalled = syncobj.signalled.max(point);
+        }
+        let signalled = syncobj.signalled;
+        let binary_signalled = syncobj.binary_signalled;
+        syncobj.waiting.retain(|(wait_point, eventfd)| {
+            let ready = if *wait_point == 0 {
+                binary_signalled
+            } else {
+                *wait_point <= signalled
+            };
+            if ready {
+                signal(eventfd);
+            }
+            !ready
+        });
+        let mut ready_transfers = Vec::new();
+        self.transfers.retain(|&(src, src_point, dst, dst_point)| {
+            let satisfied = src == root
+                && if src_point == 0 {
+                    binary_signalled
+                } else {
+                    src_point <= signalled
+                };
+            if satisfied {
+                ready_transfers.push((dst, dst_point));
+                false
+            } else {
+                true
+            }
+        });
+        for (dst, dst_point) in ready_transfers {
+            self.signal_syncobj(dst, dst_point);
+        }
+    }
+
     fn eventfd(&mut self, wait: &DrmSyncobjEventfd) -> Result<(), Errno> {
         // SAFETY: the eventfd of the struct is open for as long as the ioctl runs.
         let eventfd = unsafe { BorrowedFd::borrow_raw(wait.fd) };
         let eventfd = rustix::io::fcntl_dupfd_cloexec(eventfd, 0).unwrap();
-        let syncobj = self.syncobjs.get_mut(&wait.handle).ok_or(Errno::ENOENT)?;
+        let root = self.resolve_syncobj(wait.handle)?;
+        let syncobj = self.syncobjs.get_mut(&root).ok_or(Errno::ENOENT)?;
         self.eventfds += 1;
-        if wait.point <= syncobj.signalled {
+        let ready = if wait.point == 0 {
+            syncobj.binary_signalled
+        } else {
+            wait.point <= syncobj.signalled
+        };
+        if ready {
             signal(&eventfd);
         } else {
             syncobj.waiting.push((wait.point, eventfd));
+        }
+        Ok(())
+    }
+
+    fn syncobj_handle_to_fd(&mut self, export: &mut DrmSyncobjHandle) -> Result<(), Errno> {
+        let root = self.resolve_syncobj(export.handle)?;
+        let fd = memfd_create("ftlproxy-stand-in-syncobj", MemfdFlags::CLOEXEC)
+            .expect("a memfd that stands in for a syncobj");
+        assert!(
+            self.syncobj_fds
+                .insert(DmaBuf::of(fd.as_fd()), root)
+                .is_none(),
+            "fresh memfd inode cannot collide"
+        );
+        export.fd = fd.into_raw_fd();
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// `import.fd` must be a valid open file descriptor for the duration of the call.
+    unsafe fn syncobj_fd_to_handle(&mut self, import: &mut DrmSyncobjHandle) -> Result<(), Errno> {
+        // SAFETY: the caller guarantees `import.fd` is open for the duration of the ioctl.
+        let fd = unsafe { BorrowedFd::borrow_raw(import.fd) };
+        let root = *self.syncobj_fds.get(&DmaBuf::of(fd)).ok_or(Errno::EINVAL)?;
+        let alias = self.next();
+        assert!(
+            self.syncobj_aliases.insert(alias, root).is_none(),
+            "fresh syncobj handle cannot collide"
+        );
+        import.handle = alias;
+        Ok(())
+    }
+
+    fn syncobj_transfer(&mut self, transfer: &DrmSyncobjTransfer) -> Result<(), Errno> {
+        let src = self.resolve_syncobj(transfer.src_handle)?;
+        let dst = self.resolve_syncobj(transfer.dst_handle)?;
+        let src_obj = self.syncobjs.get(&src).ok_or(Errno::ENOENT)?;
+        let already_signalled = if transfer.src_point == 0 {
+            src_obj.binary_signalled
+        } else {
+            transfer.src_point <= src_obj.signalled
+        };
+        if already_signalled {
+            self.signal_syncobj(dst, transfer.dst_point);
+        } else {
+            self.transfers
+                .push((src, transfer.src_point, dst, transfer.dst_point));
         }
         Ok(())
     }
@@ -648,6 +760,110 @@ impl FakeNode {
             _ => unreachable!("the copier issues no ioctl {cmd:#x}"),
         }
     }
+
+    /// # Safety
+    ///
+    /// `arg` must point to the argument struct of `cmd`, and any pointer or fd fields must remain
+    /// valid for the duration of the ioctl.
+    unsafe fn syncobj_ioctl(&self, cmd: u32, arg: *mut c_void) -> Result<(), Errno> {
+        match cmd {
+            DRM_IOCTL_SYNCOBJ_DESTROY => {
+                // SAFETY: the argument is the struct of the command.
+                let destroy = unsafe { &*arg.cast::<DrmSyncobjDestroy>() };
+                let mut state = self.state();
+                if state.syncobj_aliases.remove(&destroy.handle).is_some() {
+                    return Ok(());
+                }
+                let referenced_by_export = state
+                    .syncobj_fds
+                    .values()
+                    .any(|&root| root == destroy.handle)
+                    || state
+                        .syncobj_aliases
+                        .values()
+                        .any(|&root| root == destroy.handle);
+                if referenced_by_export {
+                    return Ok(());
+                }
+                state
+                    .syncobjs
+                    .remove(&destroy.handle)
+                    .is_some()
+                    .then_some(())
+                    .ok_or(Errno::ENOENT)
+            }
+            DRM_IOCTL_SYNCOBJ_CREATE => {
+                // SAFETY: the argument is the struct of the command.
+                let create = unsafe { &mut *arg.cast::<DrmSyncobjCreate>() };
+                let mut state = self.state();
+                create.handle = state.next();
+                let replaced = state.syncobjs.insert(create.handle, Syncobj::default());
+                assert!(replaced.is_none(), "syncobj {} is new", create.handle);
+                Ok(())
+            }
+            DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => {
+                // SAFETY: the argument is the struct of the command.
+                self.state()
+                    .syncobj_handle_to_fd(unsafe { &mut *arg.cast() })
+            }
+            DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => {
+                // SAFETY: the argument is the struct of the command.
+                let import = unsafe { &mut *arg.cast() };
+                // SAFETY: `import.fd` is open for the duration of the ioctl.
+                unsafe { self.state().syncobj_fd_to_handle(import) }
+            }
+            DRM_IOCTL_SYNCOBJ_TRANSFER => {
+                // SAFETY: the argument is the struct of the command.
+                self.state().syncobj_transfer(unsafe { &*arg.cast() })
+            }
+            DRM_IOCTL_SYNCOBJ_SIGNAL => {
+                // SAFETY: the argument is the struct of the command.
+                let array = unsafe { &*arg.cast::<DrmSyncobjArray>() };
+                assert_eq!(array.count_handles, 1);
+                // SAFETY: the struct points to one handle.
+                let handle = unsafe { *(array.handles as *const u32) };
+                let mut state = self.state();
+                let root = state.resolve_syncobj(handle)?;
+                state.signal_syncobj(root, 0);
+                Ok(())
+            }
+            DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => {
+                // SAFETY: the argument is the struct of the command.
+                let array = unsafe { &*arg.cast::<DrmSyncobjTimelineArray>() };
+                assert_eq!(array.count_handles, 1);
+                // SAFETY: the struct points to one handle.
+                let handle = unsafe { *(array.handles as *const u32) };
+                // SAFETY: the struct points to one point.
+                let point = unsafe { *(array.points as *const u64) };
+                let mut state = self.state();
+                let root = state.resolve_syncobj(handle)?;
+                state.signal_syncobj(root, point);
+                Ok(())
+            }
+            DRM_IOCTL_SYNCOBJ_EVENTFD => {
+                // SAFETY: the argument is the struct of the command.
+                self.state().eventfd(unsafe { &*arg.cast() })
+            }
+            DRM_IOCTL_SYNCOBJ_QUERY => {
+                // SAFETY: the argument is the struct of the command.
+                let query = unsafe { &*arg.cast::<DrmSyncobjTimelineArray>() };
+                assert_eq!(query.count_handles, 1);
+                // SAFETY: the struct of the command points to its one handle.
+                let handle = unsafe { *(query.handles as *const u32) };
+                // SAFETY: the struct of the command points to its one point, which the caller
+                // reads back once the call returns.
+                let point = unsafe { &mut *(query.points as *mut u64) };
+                let state = self.state();
+                if let Some(errno) = state.query_fails {
+                    return Err(errno);
+                }
+                let root = state.resolve_syncobj(handle)?;
+                *point = state.syncobjs.get(&root).ok_or(Errno::ENOENT)?.signalled;
+                Ok(())
+            }
+            _ => unreachable!("only syncobj ioctls are routed here"),
+        }
+    }
 }
 
 impl DeviceFile for FakeNode {
@@ -681,44 +897,17 @@ impl DeviceFile for FakeNode {
                 self.shared.changed.notify_all();
                 Ok(())
             }
-            DRM_IOCTL_SYNCOBJ_DESTROY => {
-                // SAFETY: the argument is the struct of the command.
-                let destroy = unsafe { &*arg.cast::<DrmSyncobjDestroy>() };
-                self.state()
-                    .syncobjs
-                    .remove(&destroy.handle)
-                    .is_some()
-                    .then_some(())
-                    .ok_or(Errno::ENOENT)
-            }
-            DRM_IOCTL_SYNCOBJ_CREATE => {
-                // SAFETY: the argument is the struct of the command.
-                let create = unsafe { &mut *arg.cast::<DrmSyncobjCreate>() };
-                let mut state = self.state();
-                create.handle = state.next();
-                let replaced = state.syncobjs.insert(create.handle, Syncobj::default());
-                assert!(replaced.is_none(), "syncobj {} is new", create.handle);
-                Ok(())
-            }
-            DRM_IOCTL_SYNCOBJ_EVENTFD => {
-                // SAFETY: the argument is the struct of the command.
-                self.state().eventfd(unsafe { &*arg.cast() })
-            }
-            DRM_IOCTL_SYNCOBJ_QUERY => {
-                // SAFETY: the argument is the struct of the command.
-                let query = unsafe { &*arg.cast::<DrmSyncobjTimelineArray>() };
-                assert_eq!(query.count_handles, 1);
-                // SAFETY: the struct of the command points to its one handle.
-                let handle = unsafe { *(query.handles as *const u32) };
-                // SAFETY: the struct of the command points to its one point, which the caller
-                // reads back once the call returns.
-                let point = unsafe { &mut *(query.points as *mut u64) };
-                let state = self.state();
-                if let Some(errno) = state.query_fails {
-                    return Err(errno);
-                }
-                *point = state.syncobjs.get(&handle).ok_or(Errno::ENOENT)?.signalled;
-                Ok(())
+            DRM_IOCTL_SYNCOBJ_DESTROY
+            | DRM_IOCTL_SYNCOBJ_CREATE
+            | DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD
+            | DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE
+            | DRM_IOCTL_SYNCOBJ_TRANSFER
+            | DRM_IOCTL_SYNCOBJ_SIGNAL
+            | DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL
+            | DRM_IOCTL_SYNCOBJ_EVENTFD
+            | DRM_IOCTL_SYNCOBJ_QUERY => {
+                // SAFETY: the caller vouches for the syncobj ioctl argument.
+                unsafe { self.syncobj_ioctl(cmd, arg) }
             }
             // SAFETY: the waits of the host are on objects and on user fences that it accesses as
             // atomics, and the session accesses their timeouts as atomics only.

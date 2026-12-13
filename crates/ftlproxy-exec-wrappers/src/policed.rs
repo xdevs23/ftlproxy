@@ -3,8 +3,8 @@
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::policy::HostRewrite;
 use ftlproxy_executor::{
-    BindCall, CallError, Events, Executor, InProcess, InProcessExecutor, InProcessSession,
-    MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
+    BindCall, CallError, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
+    InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
@@ -59,6 +59,10 @@ impl<E: Executor, R: HostVendor> Executor for Policed<E, R> {
 
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         self.inner.release_export(export)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        self.inner.display_files()
     }
 }
 

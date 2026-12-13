@@ -14,12 +14,14 @@ use ftlproxy_backend_test_support::NoIoctls;
 impl Bench {
     fn logged_for(&self, session: u32, failure: Failure) -> Vec<LogEvent> {
         let rings = Rings::new(&self.vrings, &self.device.shared);
+        let display = self.device.current_display();
         let mut thread: SessionThread<'_, NoIoctls, dyn Session> = SessionThread {
             id: SessionId(1),
             generation: self.generation(),
             executor: SessionId(session),
             open: None,
             lost: false,
+            display: &display,
             rings: &rings,
         };
         thread.fail(failure);

@@ -27,36 +27,53 @@ impl<V> Direct<V> {
 impl<V: Send + Sync> Residency for Direct<V> {
     fn resident(&self, new: New, memory: &GuestMemoryMmap) -> Result<Box<dyn Resident>, Errno> {
         Ok(match new {
-            New::GuestRam { size: _, runs } => {
+            New::GuestRam { size, runs } => {
                 pages::check(memory, &runs)?;
-                Box::new(Guest(Runs::new(runs)))
+                Box::new(Guest {
+                    size,
+                    runs: Runs::new(runs),
+                })
             }
-            New::Host { size: _ } => Box::new(Host),
+            New::Host { size } => Box::new(Host(size)),
         })
     }
 }
 
-struct Host;
+struct Host(u64);
 
 impl Resident for Host {
+    fn size(&self) -> u64 {
+        self.0
+    }
+
     fn executor_form(&mut self) -> ExecutorForm<'_> {
         ExecutorForm::Object
     }
 
     fn share(&self) -> Result<Box<dyn Resident>, Errno> {
-        Ok(Box::new(Host))
+        Ok(Box::new(Host(self.0)))
     }
 }
 
-struct Guest(Runs);
+struct Guest {
+    size: u64,
+    runs: Runs,
+}
 
 impl Resident for Guest {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
     fn executor_form(&mut self) -> ExecutorForm<'_> {
-        ExecutorForm::GuestPages(&self.0)
+        ExecutorForm::GuestPages(&self.runs)
     }
 
     fn share(&self) -> Result<Box<dyn Resident>, Errno> {
-        Ok(Box::new(Guest(self.0.clone())))
+        Ok(Box::new(Guest {
+            size: self.size,
+            runs: self.runs.clone(),
+        }))
     }
 }
 

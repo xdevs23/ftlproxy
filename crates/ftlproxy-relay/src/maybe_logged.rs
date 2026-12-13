@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use ftlproxy_exec_wrappers::Logged;
-use ftlproxy_executor::{Events, Executor, InProcessExecutor, InProcessSession, Session};
+use ftlproxy_executor::{
+    DisplayFiles, Events, Executor, InProcessExecutor, InProcessSession, Session,
+};
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{DeviceIdentity, Errno, Health};
@@ -43,6 +45,10 @@ impl<E: Executor> Executor for MaybeLogged<E> {
 
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         self.executor().release_export(export)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        self.executor().display_files()
     }
 }
 

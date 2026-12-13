@@ -9,7 +9,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::Arc;
 
-use ftlproxy_exec_local::{Exports, LocalSession, NodeFile};
+use ftlproxy_exec_local::{Exports, LocalSession, NodeFile, SessionTables};
 use ftlproxy_executor::{Session, discard_events};
 use ftlproxy_host_driver::device_file::{drm_version, ioctl};
 use ftlproxy_host_driver::{DeviceFile, Mapped, Node, page_size, prime, wire_errno};
@@ -203,7 +203,10 @@ fn session(path: &PathBuf, id: u32, exports: &Arc<Exports>) -> LocalSession<Vend
         events,
         None,
         page_size(),
-        exports.clone(),
+        SessionTables {
+            exports: exports.clone(),
+            timelines: Arc::default(),
+        },
     )
 }
 

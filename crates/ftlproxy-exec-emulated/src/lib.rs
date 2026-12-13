@@ -16,7 +16,7 @@ use ftlproxy_core::walk::{
 use ftlproxy_exec_objects::Objects;
 use ftlproxy_exec_snapshot::{Replay, Snapshot};
 use ftlproxy_executor::{
-    BindCall, CallError, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
+    BindCall, CallError, DisplayFiles, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
     InProcessSession, MemoryBind, MemoryChange, MemoryError, MemoryWatch, ObjectFile,
     ObjectFileError, Session, errno,
 };
@@ -118,6 +118,10 @@ impl<R: Registry + Copy + Send + Sync + 'static> Executor for Emulated<R> {
 
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         self.exports.release(export)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
     }
 }
 

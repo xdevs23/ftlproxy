@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use ftlproxy_core::rewrite::ClockId;
+use ftlproxy_exec_local::SessionTables;
 use ftlproxy_executor::{Session, discard_events};
 use ftlproxy_host_driver::page_size;
 use ftlproxy_uapi_xe::*;
@@ -117,7 +118,7 @@ fn run_on(
         discard_events(),
         None,
         page_size(),
-        Arc::default(),
+        SessionTables::default(),
     );
     let executed = session
         .call(DEVICE_QUERY, args.as_bytes(), &list(sent))

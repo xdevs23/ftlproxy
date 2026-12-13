@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ftlproxy_exec_local::SessionTables;
 use ftlproxy_executor::discard_events;
 use ftlproxy_host_driver::{HostDriver, Node, page_size};
 use ftlproxy_log::{Event, Log, LogFile};
@@ -30,7 +31,7 @@ fn session_logging(version: u16, log: Option<Arc<Log>>) -> (Arc<FakeNode>, Local
         discard_events(),
         log,
         page_size(),
-        Arc::default(),
+        SessionTables::default(),
     );
     (node, session)
 }

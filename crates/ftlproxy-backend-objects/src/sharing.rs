@@ -5,8 +5,9 @@ use std::collections::hash_map::Entry;
 use ftlproxy_core::drm::{GEM_CLOSE, close_object};
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_residency::ExecutorForm;
-use ftlproxy_wire::session::ObjectId;
+use ftlproxy_wire::session::{ExportId, ObjectId};
 use ftlproxy_wire::{Errno, ShareId};
+use vm_memory::GuestMemoryMmap;
 use zerocopy::IntoBytes;
 
 use super::shares::{Imported, Share};
@@ -59,5 +60,48 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         let resident = vacant.insert(resident);
         self.synced += usize::from(resident.synced().is_some());
         Ok(id)
+    }
+
+    /// Exports `object` for host display presentation, flushing any dirty mirrored guest pages
+    /// before creating a dedicated executor export.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` if `object` is absent, with `EOPNOTSUPP` if `object` resides only in
+    /// guest pages without a host GEM object, or with the error of the write-back or export.
+    pub fn export_display_buffer(
+        &mut self,
+        session: &mut S,
+        memory: &GuestMemoryMmap,
+        object: ObjectId,
+    ) -> Result<(ExportId, u64), Failure> {
+        let resident = self.residents.get_mut(&object).ok_or(Errno::ENOENT)?;
+        if matches!(resident.executor_form(), ExecutorForm::GuestPages(_)) {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        let size = resident.size();
+        self.write_back(session, memory, vec![object])?;
+        let export = session.as_session().export(object)?;
+        Ok((export, size))
+    }
+
+    /// Flushes any dirty mirrored guest pages of `object` to the host object before host display
+    /// presentation. No-op when `object` is not mirrored.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` if `object` is no longer open in the session, or with the error of the
+    /// write-back.
+    pub fn sync_display_buffer(
+        &mut self,
+        session: &mut S,
+        memory: &GuestMemoryMmap,
+        object: ObjectId,
+    ) -> Result<(), Failure> {
+        if !self.residents.contains_key(&object) {
+            return Err(Errno::ENOENT.into());
+        }
+        self.write_back(session, memory, vec![object])?;
+        Ok(())
     }
 }

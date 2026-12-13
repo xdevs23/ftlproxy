@@ -31,6 +31,7 @@ impl Event {
             | Event::MemoryUnbound { .. }
             | Event::SessionClosed { .. }
             | Event::ExportReleased { .. }
+            | Event::DisplayRedeemed { .. }
             | Event::EngineBusy { .. }
             | Event::FrontendConnected
             | Event::FrontendGone

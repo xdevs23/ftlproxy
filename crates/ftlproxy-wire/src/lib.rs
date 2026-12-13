@@ -138,6 +138,8 @@ impl Errno {
     pub const ENODEV: Errno = Errno::known(linux::ENODEV);
     /// Invalid argument.
     pub const EINVAL: Errno = Errno::known(linux::EINVAL);
+    /// No space left on device: a configured limit on resources was reached.
+    pub const ENOSPC: Errno = Errno::known(linux::ENOSPC);
     /// Operation not supported.
     pub const EOPNOTSUPP: Errno = Errno::known(linux::EOPNOTSUPP);
     /// Operation canceled.

@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ftlproxy_core::EngineClass;
-use ftlproxy_exec_local::{Exports, LocalSession, NodeFile};
+use ftlproxy_exec_local::{Exports, LocalSession, NodeFile, SessionTables};
 use ftlproxy_exec_snapshot::{Origin, Snapshot};
 use ftlproxy_exec_wrappers::{Logged, Policed};
 use ftlproxy_executor::{
-    BindCall, CallError, Events, Executor, GpuAccess, InProcessExecutor, InProcessSession,
-    MemoryBind, MemoryError, ObjectFileError, Session, discard_events,
+    BindCall, CallError, DisplayFiles, Events, Executor, GpuAccess, InProcessExecutor,
+    InProcessSession, MemoryBind, MemoryError, ObjectFileError, Session, discard_events,
 };
 use ftlproxy_host_driver::sweep::{Recorded, Replied};
 use ftlproxy_host_driver::{HostDriver, page_size};
@@ -43,7 +43,18 @@ impl FakeXe {
         let file = node.file().clone();
         let node = NodeFile { node, file };
         let exports = self.exports.clone();
-        LocalSession::new(id, xe_vendor(), node, events, None, page_size(), exports)
+        LocalSession::new(
+            id,
+            xe_vendor(),
+            node,
+            events,
+            None,
+            page_size(),
+            SessionTables {
+                exports,
+                timelines: Arc::default(),
+            },
+        )
     }
 }
 
@@ -94,6 +105,10 @@ impl Executor for FakeXe {
 
     fn release_export(&self, export: ExportId) -> Result<(), Errno> {
         self.exports.release(export)
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
     }
 }
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
-use ftlproxy_exec_local::Exports;
+use ftlproxy_exec_local::{Exports, SessionTables};
 use ftlproxy_executor::{CallError, Session};
 use ftlproxy_host_driver::page_size;
 use ftlproxy_uapi_xe::*;
@@ -21,6 +21,7 @@ mod busy_cycles;
 mod bytes;
 mod copier;
 mod device_query;
+mod display_timelines;
 mod file_vm;
 mod ids;
 mod in_process;
@@ -63,7 +64,10 @@ fn session_sharing_exports(
         Arc::new(move |event| sender.send(event).unwrap()),
         None,
         page_size(),
-        exports,
+        SessionTables {
+            exports,
+            timelines: Arc::default(),
+        },
     );
     (session, events)
 }

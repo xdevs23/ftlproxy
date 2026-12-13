@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ftlproxy_exec_local::SessionTables;
 use ftlproxy_executor::discard_events;
 use ftlproxy_host_driver::page_size;
 use ftlproxy_log::{EngineCounters, Event, Log, LogFile};
@@ -24,7 +25,7 @@ fn a_session_records_the_busy_cycles_of_its_file_once_as_it_closes() {
         discard_events(),
         Some(log.clone()),
         page_size(),
-        Arc::default(),
+        SessionTables::default(),
     );
     let events = || -> Vec<Event> {
         let records = Log::read(file.path()).unwrap();

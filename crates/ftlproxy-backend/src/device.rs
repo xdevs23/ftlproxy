@@ -19,14 +19,25 @@ use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
 
 use crate::DeviceExecutor;
 use crate::delivery::{Outgoing, Rings, SessionQueues};
+use crate::display::{DisplayExports, DisplayLimits, DisplayRelease};
 use crate::hello::{Answer, HelloReplies};
 use crate::ring::{Ring, Start};
-use crate::session::{Job, Message, Release, SessionGuest, Work, run_session};
+use crate::session::{
+    Job, Message, Release, ReleaseDisplay, SessionGuest, SessionTables, Work, run_session,
+};
 use crate::shared::{Chain, Shared};
 
 #[cfg(test)]
 mod tests;
 mod vhost_user;
+
+pub(crate) struct DeviceConfig {
+    pub(crate) region: Option<Arc<Region>>,
+    pub(crate) identity: Identity<Vec<u8>>,
+    pub(crate) hello: Arc<dyn HelloReplies>,
+    pub(crate) display_enabled: bool,
+    pub(crate) display_limits: DisplayLimits,
+}
 
 pub(crate) struct Device<R, E: DeviceExecutor + ?Sized = dyn Executor> {
     executor: Arc<E>,
@@ -38,6 +49,10 @@ pub(crate) struct Device<R, E: DeviceExecutor + ?Sized = dyn Executor> {
     hello: Arc<dyn HelloReplies>,
     release: ReleaseExport,
     shares: Mutex<Arc<Shares>>,
+    display_enabled: bool,
+    display_release: DisplayRelease,
+    display_limits: DisplayLimits,
+    display: Arc<Mutex<Arc<DisplayExports>>>,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -56,9 +71,7 @@ where
         executor: Arc<E>,
         registry: R,
         objects: ObjectsConfig,
-        region: Option<Arc<Region>>,
-        identity: Identity<Vec<u8>>,
-        hello: Arc<dyn HelloReplies>,
+        config: DeviceConfig,
         log: Arc<Log>,
     ) -> Device<R, E> {
         let release: ReleaseExport = {
@@ -67,16 +80,35 @@ where
                 let _outcome_logged_by_the_executor = executor.release_export(export);
             })
         };
+        let display_release = DisplayRelease {
+            export: release.clone(),
+            timeline: {
+                let executor = executor.clone();
+                Arc::new(move |timeline| {
+                    if let Some(files) = executor.display_files() {
+                        files.release_timeline(timeline);
+                    }
+                })
+            },
+        };
+        let display = Arc::new(DisplayExports::new(
+            display_release.clone(),
+            config.display_limits,
+        ));
         Device {
             shares: Mutex::new(Arc::new(Shares::new(release.clone()))),
             release,
+            display_enabled: config.display_enabled,
+            display_release,
+            display_limits: config.display_limits,
+            display: Arc::new(Mutex::new(display)),
             executor,
             registry,
             residency: objects.residency,
             bind: objects.bind,
-            region,
-            identity,
-            hello,
+            region: config.region,
+            identity: config.identity,
+            hello: config.hello,
             shared: Arc::new(Shared {
                 sessions: Mutex::default(),
                 memory: Mutex::new(GuestMemoryAtomic::new(GuestMemoryMmap::new())),
@@ -91,6 +123,19 @@ where
                 log,
             }),
         }
+    }
+
+    pub(crate) fn executor(&self) -> Arc<E> {
+        self.executor.clone()
+    }
+
+    pub(crate) fn display(&self) -> Arc<Mutex<Arc<DisplayExports>>> {
+        self.display.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_display(&self) -> Arc<DisplayExports> {
+        lock(&self.display).clone()
     }
 
     fn requests(&self, rings: &Rings) -> io::Result<()> {
@@ -186,7 +231,7 @@ where
             | Request::SignalDisplayTimeline { .. }
             | Request::WatchDisplayTimeline { .. }
             | Request::ReleaseDisplay { .. } => {
-                rings.complete::<&[u8]>(generation, chain, id, Err(Errno::EOPNOTSUPP));
+                self.display_request(generation, chain, id, &request, rings);
                 return generation;
             }
         };
@@ -198,6 +243,73 @@ where
         };
         self.queue(session, work, rings);
         generation
+    }
+
+    fn display_request(
+        &self,
+        generation: u64,
+        chain: Chain,
+        id: RequestId,
+        request: &Request<&mut [u8]>,
+        rings: &Rings,
+    ) {
+        if !self.display_enabled || self.executor.display_files().is_none() {
+            rings.complete::<&[u8]>(generation, chain, id, Err(Errno::EOPNOTSUPP));
+            return;
+        }
+        let (session, job) = match *request {
+            Request::ExportDisplayBuffer { object } => {
+                (object.session, Job::ExportDisplayBuffer(object.object))
+            }
+            Request::SyncDisplayBuffer { session, token } => {
+                (session, Job::SyncDisplayBuffer(token))
+            }
+            Request::ExportDisplayTimeline { session } => (session, Job::ExportDisplayTimeline),
+            Request::SignalDisplayTimeline {
+                session,
+                token,
+                point,
+                after,
+            } => {
+                let (target, after) = match after {
+                    Some((render_session, fence)) => (render_session, Some(fence)),
+                    None => (session, None),
+                };
+                (
+                    target,
+                    Job::SignalDisplayTimeline {
+                        owner: session,
+                        token,
+                        point,
+                        after,
+                    },
+                )
+            }
+            Request::WatchDisplayTimeline {
+                session,
+                token,
+                point,
+            } => (session, Job::WatchDisplayTimeline { token, point }),
+            Request::ReleaseDisplay { session, token } => {
+                let release = ReleaseDisplay {
+                    generation,
+                    id,
+                    chain,
+                    session,
+                    token,
+                };
+                self.release_display(release, rings);
+                return;
+            }
+            _ => unreachable!("only display requests are routed here"),
+        };
+        let work = Work {
+            generation,
+            id,
+            chain,
+            job,
+        };
+        self.queue(session, work, rings);
     }
 
     fn hello(&self, generation: u64, chain: Chain, id: RequestId, rings: &Rings) -> u64 {
@@ -285,6 +397,25 @@ where
         }
     }
 
+    fn release_display(&self, release: ReleaseDisplay, rings: &Rings) {
+        let (thread, display) = {
+            let sessions = lock(&self.shared.sessions);
+            if release.generation != self.shared.generation() {
+                return;
+            }
+            let thread = sessions.open.get(&release.session).cloned();
+            (thread, lock(&self.display).clone())
+        };
+        let Some(thread) = thread else {
+            return release.run(&display, rings);
+        };
+        if let Err(SendError(Message::ReleaseDisplay(release))) =
+            thread.send(Message::ReleaseDisplay(release))
+        {
+            release.run(&display, rings);
+        }
+    }
+
     fn open(&self, generation: u64, rings: &Rings) -> Result<SessionId, Errno> {
         let id = {
             let mut sessions = lock(&self.shared.sessions);
@@ -327,6 +458,7 @@ where
             executor,
         };
         let shares = lock(&self.shares).clone();
+        let display = lock(&self.display).clone();
         let objects = Objects::<R, E::Session>::new(
             self.registry,
             self.residency.clone(),
@@ -338,7 +470,11 @@ where
         let thread = thread::Builder::new()
             .name(format!("session {}", id.0))
             .spawn(move || {
-                run_session(id, generation, session, objects, &shares, &receiver, &rings);
+                let tables = SessionTables {
+                    shares: &shares,
+                    display: &display,
+                };
+                run_session(id, generation, session, objects, tables, &receiver, &rings);
             })
             .map_err(|_| Errno::ENOMEM)?;
         let _none_for_a_new_id = sessions.open.insert(id, sender);
@@ -364,13 +500,22 @@ where
         sessions.open.clear();
         let fresh = Arc::new(Shares::new(self.release.clone()));
         let ended = std::mem::replace(&mut *lock(&self.shares), fresh);
+        let fresh_display = Arc::new(DisplayExports::new(
+            self.display_release.clone(),
+            self.display_limits,
+        ));
+        let ended_display = std::mem::replace(&mut *lock(&self.display), fresh_display);
         drop(sessions);
         lock(&self.shared.pending).clear();
         waiting.clear();
         self.shared.started.notify_all();
         lock(&self.shared.held).clear();
         self.shared.confirmed.notify_all();
-        Restart { generation, ended }
+        Restart {
+            generation,
+            ended,
+            ended_display,
+        }
     }
 
     fn settle_start(&self, rings: &Rings) -> Option<Resumption> {
@@ -410,17 +555,21 @@ where
     }
 }
 
-/// A generation that started while the shares of the one before it still hold their exports.
+/// A generation that started while the shares and display exports of the one before it still hold
+/// their executor resources.
 #[must_use]
 struct Restart {
     generation: u64,
     ended: Arc<Shares>,
+    ended_display: Arc<DisplayExports>,
 }
 
 impl Restart {
-    /// Releases the exports of the ended generation, and gives the new generation.
+    /// Releases the shares and display exports of the ended generation, and gives the new
+    /// generation.
     fn finish(self) -> u64 {
         self.ended.close();
+        self.ended_display.close();
         self.generation
     }
 }

@@ -115,6 +115,10 @@ impl Executor for StandInExecutor {
         }
         Ok(())
     }
+
+    fn display_files(&self) -> Option<&dyn ftlproxy_executor::DisplayFiles> {
+        None
+    }
 }
 
 struct StandInSession {

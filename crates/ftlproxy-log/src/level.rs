@@ -36,6 +36,7 @@ impl Event {
             | Event::Region { .. }
             | Event::SessionClosed { .. }
             | Event::ExportReleased { .. }
+            | Event::DisplayRedeemed { .. }
             | Event::EngineBusy { .. }
             | Event::CopierOff { .. }
             | Event::RequestFailed { .. }

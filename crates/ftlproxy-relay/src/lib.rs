@@ -4,20 +4,21 @@
 
 use std::convert::Infallible;
 use std::error::Error;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Args;
-use ftlproxy_backend::{HelloReplies, Immediate};
+use ftlproxy_backend::{DisplayConfig, DisplayLimits, HelloReplies, Immediate, ServeOptions};
 use ftlproxy_causes::causes;
 use ftlproxy_exec::{Opened, Source};
 use ftlproxy_exec_wrappers::Logged;
 use ftlproxy_executor::{CallError, Executor, InProcessExecutor, discard_events};
 use ftlproxy_host_driver::HostDriver;
 use ftlproxy_host_driver::region::RegionSizeError;
+use ftlproxy_inherited_fd::{ListenerKind, clone_unix_listener};
 use ftlproxy_log::{Event, Level, Log, LogFile};
 use ftlproxy_report::{NextStep, print_failure};
 use ftlproxy_residency::ResidencyKind;
@@ -26,10 +27,12 @@ use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::Called;
 
+use display_socket::{DisplaySocketGuard, bind_display_socket};
 use listener::listener;
 use maybe_logged::MaybeLogged;
 use relay_error::RelayError;
 
+mod display_socket;
 mod listener;
 mod maybe_logged;
 mod relay_error;
@@ -49,6 +52,21 @@ pub struct Options {
     /// only its lifecycle events, to standard error.
     #[arg(long)]
     log_dir: Option<PathBuf>,
+    /// An inherited listening `AF_UNIX` `SOCK_SEQPACKET` file descriptor for host display
+    /// redemption.
+    #[arg(long, group = "display_export")]
+    display_export_fd: Option<i32>,
+    /// Bind a fresh `AF_UNIX` `SOCK_SEQPACKET` listening socket (mode 0600) at this path for host
+    /// display redemption.
+    #[arg(long, group = "display_export")]
+    display_export_socket: Option<PathBuf>,
+    /// Maximum number of simultaneously live display exports per device generation.
+    #[arg(long, requires = "display_export")]
+    display_max_exports: Option<NonZeroUsize>,
+    /// Maximum total bytes across simultaneously live display buffer exports per device
+    /// generation.
+    #[arg(long, requires = "display_export")]
+    display_max_bytes: Option<NonZeroU64>,
 }
 
 pub trait Hooks {
@@ -114,19 +132,41 @@ fn serve<H: Hooks>(
     log: &Arc<Log>,
 ) -> Result<(), RelayError<H::Error>> {
     let listener = listener().map_err(RelayError::Listener)?;
+    let (display, display_guard) = open_display(options)?;
     match options.residency {
-        ResidencyKind::Mirrored => run_mirrored(options, hooks, listener, log)?,
-        ResidencyKind::Direct => run_direct(options, hooks, listener, log)?,
+        ResidencyKind::Mirrored => run_mirrored(options, hooks, listener, display, log)?,
+        ResidencyKind::Direct => run_direct(options, hooks, listener, display, log)?,
     }
+    drop(display_guard);
     log.write_failure()
         .map(RelayError::LogIncomplete)
         .map_or(Ok(()), Err)
+}
+
+fn open_display<H>(
+    options: &Options,
+) -> Result<(Option<DisplayConfig>, Option<DisplaySocketGuard>), RelayError<H>> {
+    let limits = DisplayLimits {
+        max_exports: options.display_max_exports.map(NonZeroUsize::get),
+        max_bytes: options.display_max_bytes.map(NonZeroU64::get),
+    };
+    if let Some(fd) = options.display_export_fd {
+        let listener = clone_unix_listener(fd, ListenerKind::Seqpacket)
+            .map_err(RelayError::DisplayListener)?;
+        return Ok((Some(DisplayConfig { listener, limits }), None));
+    }
+    if let Some(path) = &options.display_export_socket {
+        let (listener, guard) = bind_display_socket(path).map_err(RelayError::DisplaySocket)?;
+        return Ok((Some(DisplayConfig { listener, limits }), Some(guard)));
+    }
+    Ok((None, None))
 }
 
 fn run_mirrored<H: Hooks>(
     options: &Options,
     hooks: &H,
     listener: UnixListener,
+    display: Option<DisplayConfig>,
     log: &Arc<Log>,
 ) -> Result<(), RelayError<H::Error>> {
     let Opened { executor, vendor } = options
@@ -139,14 +179,26 @@ fn run_mirrored<H: Hooks>(
     } = device(options, hooks, log, executor, vendor)?;
     let executor = hooks.executor(executor).map_err(RelayError::Hook)?;
     let residency = Arc::new(Mirrored);
-    ftlproxy_backend::serve(executor, vendor, residency, region, listener, log, hello)
-        .map_err(RelayError::Serve)
+    ftlproxy_backend::serve_with_options(
+        executor,
+        vendor,
+        residency,
+        listener,
+        log,
+        ServeOptions {
+            region,
+            display,
+            hello,
+        },
+    )
+    .map_err(RelayError::Serve)
 }
 
 fn run_direct<H: Hooks>(
     options: &Options,
     hooks: &H,
     listener: UnixListener,
+    display: Option<DisplayConfig>,
     log: &Arc<Log>,
 ) -> Result<(), RelayError<H::Error>> {
     let Opened { executor, vendor } = options
@@ -161,8 +213,19 @@ fn run_direct<H: Hooks>(
         .in_process_executor(executor)
         .map_err(RelayError::Hook)?;
     let residency = Arc::new(Direct::new(vendor));
-    ftlproxy_backend::serve_in_process(executor, vendor, residency, region, listener, log, hello)
-        .map_err(RelayError::Serve)
+    ftlproxy_backend::serve_in_process_with_options(
+        executor,
+        vendor,
+        residency,
+        listener,
+        log,
+        ServeOptions {
+            region,
+            display,
+            hello,
+        },
+    )
+    .map_err(RelayError::Serve)
 }
 
 struct Device<E> {
