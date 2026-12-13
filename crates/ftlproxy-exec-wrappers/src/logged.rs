@@ -240,6 +240,17 @@ impl<S: Session + ?Sized, R: Registry> LoggedSession<S, R> {
                 object: object.get(),
             },
             SessionRequest::Import(export) => Requested::Import { export: export.0 },
+            SessionRequest::ExportTimeline => Requested::ExportTimeline,
+            SessionRequest::SignalTimeline {
+                timeline, point, ..
+            } => Requested::SignalTimeline {
+                timeline: timeline.get(),
+                point,
+            },
+            SessionRequest::WatchTimeline { timeline, point } => Requested::WatchTimeline {
+                timeline: timeline.get(),
+                point,
+            },
         };
         let replied = match reply {
             Ok(SessionReply::Bytes(bytes) | SessionReply::Changes(bytes)) => {

@@ -2,21 +2,18 @@
 
 use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use ftlproxy_executor::Events;
-use ftlproxy_host_driver::{Node, wire_errno};
+use ftlproxy_host_driver::{Node, syncobj, wire_errno};
 use ftlproxy_thread_join::join;
-use ftlproxy_uapi::drm::{DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd};
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Fence, QueueId, SessionEvent};
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::event::{EventfdFlags, eventfd};
-
-use super::node::{plain, timeline_point};
 
 const MAIL: u64 = u64::MAX;
 
@@ -85,14 +82,12 @@ impl Fences {
 
     pub(crate) fn submitted(&mut self, fence: Fence) -> Result<(), Errno> {
         let timeline = self.timelines.get_mut(&fence.queue).ok_or(Errno::EIO)?;
-        let mut wait = DrmSyncobjEventfd {
-            handle: timeline.syncobj,
-            flags: 0,
-            point: fence.point.get(),
-            fd: timeline.eventfd.as_raw_fd(),
-            pad: 0,
-        };
-        plain(&*self.node, &mut wait)?;
+        syncobj::register_eventfd(
+            &*self.node,
+            timeline.syncobj,
+            fence.point.get(),
+            timeline.eventfd.as_fd(),
+        )?;
         timeline.submitted = fence.point.get();
         Ok(())
     }
@@ -111,11 +106,7 @@ impl Fences {
     }
 
     fn create(&mut self, queue: QueueId) -> Result<Timeline, Errno> {
-        let mut create = DrmSyncobjCreate {
-            handle: 0,
-            flags: 0,
-        };
-        plain(&*self.node, &mut create)?;
+        let handle = syncobj::create(&*self.node, false)?;
         let eventfd =
             eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(wire_errno)?;
         let tracked = eventfd
@@ -123,11 +114,11 @@ impl Fences {
             .map_err(|error| ftlproxy_executor::errno(&error))?;
         self.post(Mail::Track {
             queue,
-            syncobj: create.handle,
+            syncobj: handle,
             eventfd: tracked,
         })?;
         Ok(Timeline {
-            syncobj: create.handle,
+            syncobj: handle,
             eventfd,
             submitted: 0,
         })
@@ -258,11 +249,7 @@ fn read_mail(
             Ok(Mail::Untrack { queue }) => {
                 if let Some(timeline) = tracked.remove(&queue) {
                     epoll::delete(epoll, &timeline.eventfd).map_err(wire_errno)?;
-                    let mut destroy = DrmSyncobjDestroy {
-                        handle: timeline.syncobj,
-                        pad: 0,
-                    };
-                    plain(node, &mut destroy)?;
+                    syncobj::destroy(node, timeline.syncobj)?;
                 }
             }
             Err(TryRecvError::Empty) => return Ok(true),
@@ -285,7 +272,7 @@ fn completed(
     timeline: &mut Tracked,
 ) -> Result<Option<Fence>, Errno> {
     drain(&timeline.eventfd)?;
-    let point = timeline_point(node, timeline.syncobj)?;
+    let point = syncobj::query_timeline(node, timeline.syncobj)?;
     let Some(point) = NonZeroU64::new(point).filter(|point| point.get() > timeline.reported) else {
         return Ok(None);
     };

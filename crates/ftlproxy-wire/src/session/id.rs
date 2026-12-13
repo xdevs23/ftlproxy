@@ -38,6 +38,11 @@ pub struct WatchId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExportId(pub u32);
 
+/// An exported display timeline of a session, by the id that the executor gave it. No timeline
+/// has the id 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimelineId(pub NonZeroU32);
+
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -63,6 +68,12 @@ impl fmt::Display for WatchId {
 }
 
 impl fmt::Display for ExportId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Display for TimelineId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
@@ -124,5 +135,26 @@ impl QueueId {
 
     pub(super) fn raw(queue: Option<QueueId>) -> u32 {
         queue.map_or(0, QueueId::get)
+    }
+}
+
+impl TimelineId {
+    /// The timeline of the id `raw`, unless it is 0.
+    #[must_use]
+    pub const fn new(raw: u32) -> Option<TimelineId> {
+        match NonZeroU32::new(raw) {
+            Some(id) => Some(TimelineId(id)),
+            None => None,
+        }
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    pub(crate) fn read(raw: u32) -> Result<TimelineId, WireError> {
+        TimelineId::new(raw).ok_or(WireError::Malformed)
     }
 }

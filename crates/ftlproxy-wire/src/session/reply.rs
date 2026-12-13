@@ -4,7 +4,7 @@ use core::num::NonZeroU64;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use super::{ExportId, ExportIdBody, ObjectId, QueueId, WatchId};
+use super::{ExportId, ExportIdBody, ObjectId, QueueId, TimelineId, TimelinePointBody, WatchId};
 use crate::frame::{Payload, encode, len32, split};
 use crate::message::{ErrnoBody, Kind, encode_object, failed, read_object, userspace_errno};
 use crate::{Buffer, Called, Errno, OutOfMemory, RequestId, WireError};
@@ -25,6 +25,8 @@ pub enum SessionReply<B> {
     Exported(ExportId),
     /// The new object of a [`SessionRequest::Import`].
     Imported(ObjectId),
+    /// The timeline created by a [`SessionRequest::ExportTimeline`].
+    TimelineExported(TimelineId),
 }
 
 /// The result of a forwarded ioctl.
@@ -62,6 +64,13 @@ pub enum SessionEvent {
     /// The session is lost, for the reason of the error number: the host reports nothing more
     /// of it, and every later request fails.
     Lost(Errno),
+    /// A watched point on an exported timeline has been signalled.
+    TimelineSignalled {
+        /// The timeline.
+        timeline: TimelineId,
+        /// The point that signalled.
+        point: u64,
+    },
 }
 
 /// A frame from the host service on a session stream.
@@ -96,6 +105,12 @@ struct FenceBody {
 struct WatchFiredBody {
     watch: u32,
     errno: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct TimelineIdBody {
+    timeline: u32,
 }
 
 impl Fence {
@@ -192,6 +207,9 @@ impl<B: AsRef<[u8]>> FromHost<B> {
                 let body = ErrnoBody { errno: errno.get() };
                 encode(out, Kind::Lost, event, &[body.as_bytes()])
             }
+            FromHost::Event(SessionEvent::TimelineSignalled { timeline, point }) => {
+                TimelinePointBody::encode(*timeline, *point, Kind::TimelineSignalled, event, out)
+            }
         }
     }
 }
@@ -208,6 +226,12 @@ impl<B: AsRef<[u8]>> SessionReply<B> {
                 encode(out, Kind::Exported, request, &[body.as_bytes()])
             }
             SessionReply::Imported(object) => encode_object(*object, Kind::Imported, request, out),
+            SessionReply::TimelineExported(timeline) => {
+                let body = TimelineIdBody {
+                    timeline: timeline.get(),
+                };
+                encode(out, Kind::TimelineExported, request, &[body.as_bytes()])
+            }
         }
     }
 }
@@ -229,6 +253,9 @@ impl<'a> FromHost<&'a mut [u8]> {
                 payload.head::<ExportIdBody>()?.export,
             ))),
             Kind::Imported => reply(SessionReply::Imported(read_object(&mut payload)?)),
+            Kind::TimelineExported => reply(SessionReply::TimelineExported(TimelineId::read(
+                payload.head::<TimelineIdBody>()?.timeline,
+            )?)),
             Kind::Failed => FromHost::Reply(
                 request,
                 Err(userspace_errno(payload.head::<ErrnoBody>()?.errno)?),
@@ -255,6 +282,10 @@ impl<'a> FromHost<&'a mut [u8]> {
             Kind::Lost => FromHost::Event(SessionEvent::Lost(userspace_errno(
                 payload.head::<ErrnoBody>()?.errno,
             )?)),
+            Kind::TimelineSignalled => {
+                let (timeline, point) = TimelinePointBody::read(&mut payload)?;
+                FromHost::Event(SessionEvent::TimelineSignalled { timeline, point })
+            }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };
         if matches!(message, FromHost::Event(_)) && request != RequestId(0) {
@@ -281,6 +312,9 @@ mod owned {
                 SessionReply::Done => SessionReply::Done,
                 SessionReply::Exported(export) => SessionReply::Exported(export),
                 SessionReply::Imported(object) => SessionReply::Imported(object),
+                SessionReply::TimelineExported(timeline) => {
+                    SessionReply::TimelineExported(timeline)
+                }
             }
         }
     }

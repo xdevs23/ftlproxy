@@ -13,12 +13,12 @@ mod watch;
 #[cfg(any(test, feature = "alloc"))]
 pub use changes::JoinedChanges;
 pub use changes::{CHANGE_BLOCK, CHANGE_HEAD_LEN, Change, ChangeList, Changes, push_change};
-pub use id::{ExportId, ObjectId, QueueId, SessionVm, VmId, WatchId};
+pub use id::{ExportId, ObjectId, QueueId, SessionVm, TimelineId, VmId, WatchId};
 pub(crate) use open::ClientBody;
 pub use open::SessionOpen;
 pub use range::{Range, RangeList};
 pub(crate) use reply::EXECUTED_HEAD_LEN;
 pub use reply::{Executed, Fence, FromHost, SessionEvent, SessionReply};
-pub(crate) use request::ExportIdBody;
 pub use request::SessionRequest;
+pub(crate) use request::{ExportIdBody, TimelinePointBody};
 pub use watch::{Compare, QueueWatch, Watch};

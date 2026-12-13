@@ -5,12 +5,14 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 #[cfg(doc)]
 use super::{Call, Request};
 use super::{
-    ErrnoBody, Kind, ObjectIdBody, SessionBody, encode_object, longest, read_object,
-    userspace_errno,
+    ErrnoBody, Kind, ObjectIdBody, SessionBody, encode_object, longest, read_display_token,
+    read_object, userspace_errno,
 };
 use crate::frame::{HEADER_LEN, Payload, encode, len32, split};
 use crate::session::{EXECUTED_HEAD_LEN, Executed, ObjectId};
-use crate::{Buffer, Errno, OutOfMemory, PciConfigHeader, RequestId, SessionId, WireError};
+use crate::{
+    Buffer, DisplayToken, Errno, OutOfMemory, PciConfigHeader, RequestId, SessionId, WireError,
+};
 
 /// The reply to a [`Request`].
 #[derive(Debug, PartialEq, Eq)]
@@ -34,7 +36,9 @@ pub enum Reply<B> {
     /// The reply to a [`Request::ReleaseAck`] and a [`Request::ReleaseRegion`].
     Released,
     /// The reply to a [`Request::Watch`], a [`Request::WatchQueue`], a [`Request::CancelWatch`],
-    /// a [`Request::Export`] and a [`Request::ReleaseShare`].
+    /// a [`Request::Export`], a [`Request::ReleaseShare`], a [`Request::SyncDisplayBuffer`], a
+    /// [`Request::SignalDisplayTimeline`], a [`Request::WatchDisplayTimeline`] and a
+    /// [`Request::ReleaseDisplay`].
     Done,
     /// The reply to a [`Request::HoldAck`].
     Held,
@@ -42,6 +46,18 @@ pub enum Reply<B> {
     Imported {
         /// The object, by the id that the backend gave it in the importing session.
         object: ObjectId,
+    },
+    /// The display buffer exported by a [`Request::ExportDisplayBuffer`].
+    DisplayBufferExported {
+        /// The display token identifying the exported host buffer.
+        token: DisplayToken,
+        /// The buffer size in bytes.
+        size: u64,
+    },
+    /// The display timeline exported by a [`Request::ExportDisplayTimeline`].
+    DisplayTimelineExported {
+        /// The display token identifying the exported host timeline.
+        token: DisplayToken,
     },
     /// The request could not run at all.
     Failed(Errno),
@@ -121,6 +137,8 @@ pub const REPLY_LEN: usize = longest(&[
     0,
     size_of::<OffsetBody>(),
     size_of::<ObjectIdBody>(),
+    size_of::<DisplayBufferExportedBody>(),
+    size_of::<DisplayTokenBody>(),
     size_of::<ErrnoBody>(),
     size_of::<LenBody>(),
 ]);
@@ -147,6 +165,12 @@ mod owned {
                 Reply::Done => Reply::Done,
                 Reply::Held => Reply::Held,
                 Reply::Imported { object } => Reply::Imported { object },
+                Reply::DisplayBufferExported { token, size } => {
+                    Reply::DisplayBufferExported { token, size }
+                }
+                Reply::DisplayTimelineExported { token } => {
+                    Reply::DisplayTimelineExported { token }
+                }
                 Reply::Failed(errno) => Reply::Failed(errno),
                 Reply::TooShort { needed } => Reply::TooShort { needed },
             }
@@ -192,6 +216,19 @@ struct LenBody {
 #[repr(C)]
 struct OffsetBody {
     offset: u64,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct DisplayBufferExportedBody {
+    size: u64,
+    token: DisplayToken,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct DisplayTokenBody {
+    token: DisplayToken,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -274,6 +311,27 @@ impl<B: AsRef<[u8]>> Reply<B> {
             Reply::Done => encode(out, Kind::SessionDone, request, &[]),
             Reply::Held => encode(out, Kind::Held, request, &[]),
             Reply::Imported { object } => encode_object(*object, Kind::Imported, request, out),
+            Reply::DisplayBufferExported { token, size } => {
+                let body = DisplayBufferExportedBody {
+                    size: *size,
+                    token: *token,
+                };
+                encode(
+                    out,
+                    Kind::DisplayBufferExported,
+                    request,
+                    &[body.as_bytes()],
+                )
+            }
+            Reply::DisplayTimelineExported { token } => {
+                let body = DisplayTokenBody { token: *token };
+                encode(
+                    out,
+                    Kind::DisplayTimelineExported,
+                    request,
+                    &[body.as_bytes()],
+                )
+            }
             Reply::Failed(errno) => failed(*errno, request, out),
             Reply::TooShort { needed } => {
                 let body = LenBody { len: *needed };
@@ -320,6 +378,19 @@ impl<'a> Reply<&'a mut [u8]> {
             Kind::Imported => Reply::Imported {
                 object: read_object(&mut payload)?,
             },
+            Kind::DisplayBufferExported => {
+                let body: DisplayBufferExportedBody = payload.head()?;
+                Reply::DisplayBufferExported {
+                    token: read_display_token(body.token)?,
+                    size: body.size,
+                }
+            }
+            Kind::DisplayTimelineExported => {
+                let body: DisplayTokenBody = payload.head()?;
+                Reply::DisplayTimelineExported {
+                    token: read_display_token(body.token)?,
+                }
+            }
             Kind::Failed => Reply::Failed(userspace_errno(payload.head::<ErrnoBody>()?.errno)?),
             Kind::TooShort => Reply::TooShort {
                 needed: payload.head::<LenBody>()?.len,

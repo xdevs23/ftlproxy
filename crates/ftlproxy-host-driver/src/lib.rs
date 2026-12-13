@@ -25,6 +25,7 @@ mod errno;
 pub mod prime;
 pub mod region;
 pub mod sweep;
+pub mod syncobj;
 pub mod unknown_device;
 
 pub use errno::{wire_errno, wire_errno_from_raw};

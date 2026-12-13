@@ -276,6 +276,9 @@ pub enum Requested {
     CancelWatch,
     Export { object: u32 },
     Import { export: u32 },
+    ExportTimeline,
+    SignalTimeline { timeline: u32, point: u64 },
+    WatchTimeline { timeline: u32, point: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -385,6 +385,11 @@ impl<V: HostVendorDriver> LocalSession<V> {
             SessionRequest::Import(export) => {
                 SessionReply::Imported(state.import(export, &self.exports)?)
             }
+            SessionRequest::ExportTimeline
+            | SessionRequest::SignalTimeline { .. }
+            | SessionRequest::WatchTimeline { .. } => {
+                return Err(CallError::Refused(Errno::EOPNOTSUPP));
+            }
         })
     }
 }

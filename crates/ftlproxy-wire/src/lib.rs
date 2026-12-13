@@ -31,6 +31,7 @@ pub use control::{
     ClientToken, ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Health, Status,
 };
 pub use frame::{HEADER_LEN, frame_len, frame_request};
+pub use ftlproxy_display_uapi::DisplayToken;
 pub use message::{
     CANCEL_WATCH_LEN, Call, Called, DeviceIdentity, DrmVersion, EVENT_LEN, Event, HELLO_REPLY_LEN,
     HOLD_ACK_LEN, Identity, Loss, OBJECT_REQUEST_LEN, REPLY_LEN, Reply, Request, SHARE_REQUEST_LEN,
@@ -39,7 +40,7 @@ pub use message::{
 pub use pci::{PCI_CONFIG_HEADER_LEN, PciConfigHeader};
 
 /// The version of the guest protocol. Both ends of a link must use the same one.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The id of the only shared memory region of the transport device.
 pub const SHM_ID: u8 = 0;

@@ -173,7 +173,10 @@ impl<R: Registry + Send> Session for EmulatedSession<R> {
             }
             SessionRequest::Watch(_)
             | SessionRequest::WatchQueue(_)
-            | SessionRequest::CancelWatch { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
+            | SessionRequest::CancelWatch { .. }
+            | SessionRequest::ExportTimeline
+            | SessionRequest::SignalTimeline { .. }
+            | SessionRequest::WatchTimeline { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
         }
     }
 }

@@ -76,6 +76,8 @@ ftlproxy-clcompute = { path = "crates/ftlproxy-clcompute" }
 ftlproxy-compute = { path = "crates/ftlproxy-compute" }
 ftlproxy-core = { path = "crates/ftlproxy-core" }
 ftlproxy-desktop = { path = "crates/ftlproxy-desktop" }
+ftlproxy-display-redeem = { path = "crates/ftlproxy-display-redeem" }
+ftlproxy-display-uapi = { path = "crates/ftlproxy-display-uapi" }
 ftlproxy-exec = { path = "crates/ftlproxy-exec" }
 ftlproxy-exec-emulated = { path = "crates/ftlproxy-exec-emulated" }
 ftlproxy-exec-held = { path = "crates/ftlproxy-exec-held" }
@@ -94,6 +96,7 @@ ftlproxy-gltest = { path = "crates/ftlproxy-gltest" }
 ftlproxy-harness = { path = "crates/ftlproxy-harness" }
 ftlproxy-host-driver = { path = "crates/ftlproxy-host-driver" }
 ftlproxy-hostd = { path = "crates/ftlproxy-hostd" }
+ftlproxy-inherited-fd = { path = "crates/ftlproxy-inherited-fd" }
 ftlproxy-init = { path = "crates/ftlproxy-init" }
 ftlproxy-levelzero = { path = "crates/ftlproxy-levelzero" }
 ftlproxy-log = { path = "crates/ftlproxy-log" }

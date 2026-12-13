@@ -6,13 +6,14 @@ use crate::message::tests::reply_frame;
 use crate::session;
 use crate::tests::{assert_same, device, fence, object};
 use crate::{
-    Called, Errno, HELLO_REPLY_LEN, Identity, REPLY_LEN, Reply, RequestId, SessionId, WireError,
-    called_len,
+    Called, DisplayToken, Errno, HELLO_REPLY_LEN, Identity, REPLY_LEN, Reply, RequestId, SessionId,
+    WireError, called_len,
 };
 
 #[test]
 fn replies_survive_encoding() {
-    let replies: [Reply<&[u8]>; 12] = [
+    let token = DisplayToken([3; 16]);
+    let replies: [Reply<&[u8]>; 14] = [
         Reply::Identity(Identity {
             version: 1,
             device: device(),
@@ -40,6 +41,8 @@ fn replies_survive_encoding() {
         Reply::Done,
         Reply::Held,
         Reply::Imported { object: object(12) },
+        Reply::DisplayBufferExported { token, size: 65536 },
+        Reply::DisplayTimelineExported { token },
         Reply::Failed(Errno::ECANCELED),
         Reply::TooShort { needed: 300 },
     ];
@@ -61,7 +64,8 @@ fn an_identity_without_strings_fills_the_hello_reply_length() {
 
 #[test]
 fn every_session_reply_fits_the_reply_length() {
-    let replies: [Reply<&[u8]>; 9] = [
+    let token = DisplayToken([4; 16]);
+    let replies: [Reply<&[u8]>; 11] = [
         Reply::SessionOpened {
             session: SessionId(1),
         },
@@ -71,6 +75,8 @@ fn every_session_reply_fits_the_reply_length() {
         Reply::Done,
         Reply::Held,
         Reply::Imported { object: object(1) },
+        Reply::DisplayBufferExported { token, size: 4096 },
+        Reply::DisplayTimelineExported { token },
         Reply::Failed(Errno::EIO),
         Reply::TooShort { needed: 1 },
     ];
@@ -127,4 +133,20 @@ fn an_import_of_object_0_does_not_decode() {
     let mut frame = reply_frame(&Reply::Imported { object: object(1) }, 0);
     frame[crate::HEADER_LEN] = 0;
     assert_eq!(Reply::decode(&mut frame), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_display_reply_with_zero_token_does_not_decode() {
+    for reply in [
+        Reply::<&[u8]>::DisplayBufferExported {
+            token: DisplayToken::ZERO,
+            size: 4096,
+        },
+        Reply::DisplayTimelineExported {
+            token: DisplayToken::ZERO,
+        },
+    ] {
+        let mut frame = reply_frame(&reply, 0);
+        assert_eq!(Reply::decode(&mut frame), Err(WireError::Malformed));
+    }
 }

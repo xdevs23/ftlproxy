@@ -3,13 +3,13 @@
 use alloc::vec::Vec;
 
 use crate::session;
-use crate::tests::{assert_same, fence, object};
+use crate::tests::{assert_same, fence, object, timeline};
 use crate::{Called, Errno, HEADER_LEN, RequestId, WireError};
 
 #[test]
 fn session_replies_and_events_survive_encoding() {
     let fence = fence(3, 9);
-    let messages: [session::FromHost<&[u8]>; 11] = [
+    let messages: [session::FromHost<&[u8]>; 13] = [
         session::FromHost::Reply(
             RequestId(7),
             Ok(session::SessionReply::Executed(session::Executed {
@@ -41,6 +41,10 @@ fn session_replies_and_events_survive_encoding() {
             RequestId(7),
             Ok(session::SessionReply::Imported(object(u32::MAX))),
         ),
+        session::FromHost::Reply(
+            RequestId(7),
+            Ok(session::SessionReply::TimelineExported(timeline(5))),
+        ),
         session::FromHost::Reply(RequestId(7), Err(Errno::ENODEV)),
         session::FromHost::Event(session::SessionEvent::FenceSignalled(fence)),
         session::FromHost::Event(session::SessionEvent::WatchFired {
@@ -48,6 +52,10 @@ fn session_replies_and_events_survive_encoding() {
             result: Err(Errno::EIO),
         }),
         session::FromHost::Event(session::SessionEvent::Lost(Errno::EIO)),
+        session::FromHost::Event(session::SessionEvent::TimelineSignalled {
+            timeline: timeline(5),
+            point: 77,
+        }),
     ];
     for message in messages {
         let mut frame = Vec::new();

@@ -61,6 +61,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                     }
                 }
                 SessionEvent::Lost(errno) => return Err(CallError::Refused(errno).into()),
+                SessionEvent::TimelineSignalled { .. } => {}
             }
         }
         self.read_back(session, memory, changed)?;

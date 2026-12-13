@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-display-redeem"
+description = "Unix SEQPACKET server and client for redeeming exported host display file descriptors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-display-uapi.workspace = true
+ftlproxy-inherited-fd.workspace = true
+ftlproxy-mutex-lock.workspace = true
+ftlproxy-wire.workspace = true
+rustix = { workspace = true, features = ["event", "net", "pipe", "process"] }
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["fs"] }
+tempfile.workspace = true

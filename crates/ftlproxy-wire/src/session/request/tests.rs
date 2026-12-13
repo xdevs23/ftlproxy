@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::session;
-use crate::tests::{assert_same, object, queue_watch, watch};
+use crate::tests::{assert_same, fence, object, queue_watch, timeline, watch};
 use crate::{HEADER_LEN, RequestId, WireError};
 
 #[test]
@@ -24,7 +24,7 @@ fn session_requests_survive_encoding() {
             ..range
         })
         .unwrap();
-    let requests: [session::SessionRequest<&[u8]>; 9] = [
+    let requests: [session::SessionRequest<&[u8]>; 13] = [
         session::SessionRequest::Call {
             nr: 0x41,
             args: &[1, 2, 3, 4],
@@ -40,6 +40,21 @@ fn session_requests_survive_encoding() {
         },
         session::SessionRequest::Export(object(7)),
         session::SessionRequest::Import(session::ExportId(u32::MAX)),
+        session::SessionRequest::ExportTimeline,
+        session::SessionRequest::SignalTimeline {
+            timeline: timeline(4),
+            point: 12,
+            after: None,
+        },
+        session::SessionRequest::SignalTimeline {
+            timeline: timeline(4),
+            point: 13,
+            after: Some(fence(2, 99)),
+        },
+        session::SessionRequest::WatchTimeline {
+            timeline: timeline(4),
+            point: 20,
+        },
     ];
     for request in requests {
         let mut frame = Vec::new();
@@ -73,6 +88,36 @@ fn an_export_of_object_0_does_not_decode() {
         .encode(RequestId(1), &mut frame)
         .unwrap();
     frame[HEADER_LEN] = 0;
+    assert_eq!(
+        session::SessionRequest::decode(&mut frame),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn malformed_timeline_requests_do_not_decode() {
+    let mut frame = Vec::new();
+    session::SessionRequest::<&[u8]>::WatchTimeline {
+        timeline: timeline(1),
+        point: 5,
+    }
+    .encode(RequestId(1), &mut frame)
+    .unwrap();
+    frame[HEADER_LEN] = 0;
+    assert_eq!(
+        session::SessionRequest::decode(&mut frame),
+        Err(WireError::Malformed)
+    );
+
+    let mut frame = Vec::new();
+    session::SessionRequest::<&[u8]>::SignalTimeline {
+        timeline: timeline(1),
+        point: 5,
+        after: Some(fence(2, 3)),
+    }
+    .encode(RequestId(1), &mut frame)
+    .unwrap();
+    frame[HEADER_LEN + 16..HEADER_LEN + 24].fill(0);
     assert_eq!(
         session::SessionRequest::decode(&mut frame),
         Err(WireError::Malformed)

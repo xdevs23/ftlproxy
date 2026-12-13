@@ -477,7 +477,9 @@ fn record_list_exec_translates_waits_injects_timeline_signal_and_returns_union_s
     let mut got = vec![events.recv().unwrap(), events.recv().unwrap()];
     got.sort_by_key(|event| match event {
         SessionEvent::FenceSignalled(f) => (f.queue.get(), f.point.get()),
-        SessionEvent::Lost(_) | SessionEvent::WatchFired { .. } => (0, 0),
+        SessionEvent::Lost(_)
+        | SessionEvent::WatchFired { .. }
+        | SessionEvent::TimelineSignalled { .. } => (0, 0),
     });
     assert_eq!(
         got,

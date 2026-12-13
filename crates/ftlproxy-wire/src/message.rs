@@ -6,7 +6,7 @@ use crate::frame::{HEADER_LEN, Payload, encode};
 use ftlproxy_uapi::linux;
 
 use crate::session::ObjectId;
-use crate::{Buffer, Errno, OutOfMemory, RequestId, SessionId, WireError};
+use crate::{Buffer, DisplayToken, Errno, OutOfMemory, RequestId, SessionId, WireError};
 
 mod event;
 mod reply;
@@ -79,6 +79,20 @@ pub(crate) enum Kind {
     Import = 53,
     ReleaseExport = 54,
     OpenSessionStream = 55,
+    ExportDisplayBuffer = 56,
+    SyncDisplayBuffer = 57,
+    ExportDisplayTimeline = 58,
+    SignalDisplayTimeline = 59,
+    WatchDisplayTimeline = 60,
+    ReleaseDisplay = 61,
+    DisplayBufferExported = 62,
+    DisplayTimelineExported = 63,
+    DisplayTimelineSignalled = 64,
+    ExportTimeline = 65,
+    TimelineExported = 66,
+    SignalTimeline = 67,
+    WatchTimeline = 68,
+    TimelineSignalled = 69,
 }
 
 impl Kind {
@@ -137,6 +151,55 @@ struct ObjectBody {
 #[repr(C)]
 pub(crate) struct ObjectIdBody {
     pub(crate) object: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub(crate) struct DisplayTimelinePointBody {
+    pub(crate) session: u32,
+    pub(crate) reserved: u32,
+    pub(crate) point: u64,
+    pub(crate) token: DisplayToken,
+}
+
+pub(crate) fn read_display_token(token: DisplayToken) -> Result<DisplayToken, WireError> {
+    if token.is_zero() {
+        return Err(WireError::Malformed);
+    }
+    Ok(token)
+}
+
+impl DisplayTimelinePointBody {
+    pub(crate) fn encode(
+        session: SessionId,
+        token: DisplayToken,
+        point: u64,
+        kind: Kind,
+        request: RequestId,
+        out: &mut impl Buffer,
+    ) -> Result<(), OutOfMemory> {
+        let body = DisplayTimelinePointBody {
+            session: session.0,
+            reserved: 0,
+            point,
+            token,
+        };
+        encode(out, kind, request, &[body.as_bytes()])
+    }
+
+    pub(crate) fn read(
+        payload: &mut Payload<'_>,
+    ) -> Result<(SessionId, DisplayToken, u64), WireError> {
+        let body: DisplayTimelinePointBody = payload.head()?;
+        if body.reserved != 0 {
+            return Err(WireError::Malformed);
+        }
+        Ok((
+            SessionId(body.session),
+            read_display_token(body.token)?,
+            body.point,
+        ))
+    }
 }
 
 pub(crate) fn encode_object(

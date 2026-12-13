@@ -571,6 +571,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ftlproxy-display-redeem"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-display-uapi",
+ "ftlproxy-inherited-fd",
+ "ftlproxy-mutex-lock",
+ "ftlproxy-wire",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
+name = "ftlproxy-display-uapi"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-uapi",
+ "zerocopy",
+]
+
+[[package]]
 name = "ftlproxy-exec"
 version = "0.1.0"
 dependencies = [
@@ -858,6 +878,15 @@ dependencies = [
  "rustix",
  "tempfile",
  "time",
+]
+
+[[package]]
+name = "ftlproxy-inherited-fd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -1283,6 +1312,7 @@ dependencies = [
 name = "ftlproxy-wire"
 version = "0.1.0"
 dependencies = [
+ "ftlproxy-display-uapi",
  "ftlproxy-uapi",
  "serde",
  "zerocopy",

@@ -2,12 +2,15 @@
 
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
+use super::{
+    DisplayTimelinePointBody, Kind, ObjectBody, SessionBody, SessionObject, VersionBody,
+    read_display_token,
+};
 #[cfg(doc)]
 use super::{Event, Reply};
-use super::{Kind, ObjectBody, SessionBody, SessionObject, VersionBody};
 use crate::frame::{HEADER_LEN, Payload, encode, len32, split};
-use crate::session::{ObjectId, QueueWatch, Watch, WatchId};
-use crate::{Buffer, OutOfMemory, RequestId, SessionId, ShareId, WireError};
+use crate::session::{Fence, ObjectId, QueueWatch, Watch, WatchId};
+use crate::{Buffer, DisplayToken, OutOfMemory, RequestId, SessionId, ShareId, WireError};
 
 /// A request of the guest protocol. Every request gets exactly one [`Reply`].
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +106,55 @@ pub enum Request<B> {
         /// The share.
         share: ShareId,
     },
+    /// Exports a host object for host display presentation. The reply is a
+    /// [`Reply::DisplayBufferExported`] with the display token and size.
+    ExportDisplayBuffer {
+        /// The object to export.
+        object: SessionObject,
+    },
+    /// Synchronizes guest CPU writes to an exported display buffer before host presentation. The
+    /// reply is a [`Reply::Done`].
+    SyncDisplayBuffer {
+        /// The session that exported the buffer.
+        session: SessionId,
+        /// The display token of the exported buffer.
+        token: DisplayToken,
+    },
+    /// Exports a display synchronization timeline for the session. The reply is a
+    /// [`Reply::DisplayTimelineExported`] with the display token.
+    ExportDisplayTimeline {
+        /// The session that owns the display timeline.
+        session: SessionId,
+    },
+    /// Signals a point on an exported display timeline, optionally after a fence on a rendering
+    /// session's queue completes. The reply is a [`Reply::Done`].
+    SignalDisplayTimeline {
+        /// The session that owns the display timeline.
+        session: SessionId,
+        /// The display token of the timeline.
+        token: DisplayToken,
+        /// The timeline point to signal.
+        point: u64,
+        /// Optional rendering session and queue fence to wait for before signalling.
+        after: Option<(SessionId, Fence)>,
+    },
+    /// Watches a point on an exported display timeline until the host signals it. The reply is a
+    /// [`Reply::Done`], and an [`Event::DisplayTimelineSignalled`] follows once the point signals.
+    WatchDisplayTimeline {
+        /// The session that owns the display timeline.
+        session: SessionId,
+        /// The display token of the timeline.
+        token: DisplayToken,
+        /// The timeline point to watch.
+        point: u64,
+    },
+    /// Releases an exported display buffer or timeline token. The reply is a [`Reply::Done`].
+    ReleaseDisplay {
+        /// The session that exported the token.
+        session: SessionId,
+        /// The display token to release.
+        token: DisplayToken,
+    },
 }
 
 /// The length of the frame of a [`Request::MapRegion`] or a [`Request::ReleaseAck`].
@@ -174,6 +226,97 @@ struct SessionShareBody {
     session: u32,
     reserved: u32,
     share: u64,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct SessionTokenBody {
+    session: u32,
+    token: DisplayToken,
+}
+
+impl SessionTokenBody {
+    fn encode(
+        session: SessionId,
+        token: DisplayToken,
+        kind: Kind,
+        request: RequestId,
+        out: &mut impl Buffer,
+    ) -> Result<(), OutOfMemory> {
+        let body = SessionTokenBody {
+            session: session.0,
+            token,
+        };
+        encode(out, kind, request, &[body.as_bytes()])
+    }
+
+    fn read(payload: &mut Payload<'_>) -> Result<(SessionId, DisplayToken), WireError> {
+        let body: SessionTokenBody = payload.head()?;
+        Ok((SessionId(body.session), read_display_token(body.token)?))
+    }
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct SignalDisplayTimelineBody {
+    session: u32,
+    after_session: u32,
+    point: u64,
+    after_point: u64,
+    after_queue: u32,
+    reserved: u32,
+    token: DisplayToken,
+}
+
+impl SignalDisplayTimelineBody {
+    fn encode(
+        session: SessionId,
+        token: DisplayToken,
+        point: u64,
+        after: Option<(SessionId, Fence)>,
+        request: RequestId,
+        out: &mut impl Buffer,
+    ) -> Result<(), OutOfMemory> {
+        let (after_session, after_queue, after_point) = match after {
+            Some((after_session, fence)) => (after_session.0, fence.queue.get(), fence.point.get()),
+            None => (0, 0, 0),
+        };
+        let body = SignalDisplayTimelineBody {
+            session: session.0,
+            after_session,
+            point,
+            after_point,
+            after_queue,
+            reserved: 0,
+            token,
+        };
+        encode(
+            out,
+            Kind::SignalDisplayTimeline,
+            request,
+            &[body.as_bytes()],
+        )
+    }
+
+    fn read<B>(payload: &mut Payload<'_>) -> Result<Request<B>, WireError> {
+        let body: SignalDisplayTimelineBody = payload.head()?;
+        if body.reserved != 0 {
+            return Err(WireError::Malformed);
+        }
+        let after = match (body.after_session, body.after_queue, body.after_point) {
+            (0, 0, 0) => None,
+            (after_session, after_queue, after_point) => Some((
+                SessionId(after_session),
+                Fence::read(after_queue, after_point)?,
+            )),
+        };
+        Ok(Request::SignalDisplayTimeline {
+            session: SessionId(body.session),
+            token: read_display_token(body.token)?,
+            point: body.point,
+            after,
+        })
+    }
 }
 
 impl SessionShareBody {
@@ -259,6 +402,36 @@ impl<B: AsRef<[u8]>> Request<B> {
                 let body = SessionShareBody::new(*exporter, *share);
                 encode(out, Kind::ReleaseShare, request, &[body.as_bytes()])
             }
+            Request::ExportDisplayBuffer { object } => {
+                object.encode(Kind::ExportDisplayBuffer, request, out)
+            }
+            Request::SyncDisplayBuffer { session, token } => {
+                SessionTokenBody::encode(*session, *token, Kind::SyncDisplayBuffer, request, out)
+            }
+            Request::ExportDisplayTimeline { session } => {
+                session.encode(Kind::ExportDisplayTimeline, request, out)
+            }
+            Request::SignalDisplayTimeline {
+                session,
+                token,
+                point,
+                after,
+            } => SignalDisplayTimelineBody::encode(*session, *token, *point, *after, request, out),
+            Request::WatchDisplayTimeline {
+                session,
+                token,
+                point,
+            } => DisplayTimelinePointBody::encode(
+                *session,
+                *token,
+                *point,
+                Kind::WatchDisplayTimeline,
+                request,
+                out,
+            ),
+            Request::ReleaseDisplay { session, token } => {
+                SessionTokenBody::encode(*session, *token, Kind::ReleaseDisplay, request, out)
+            }
         }
     }
 }
@@ -323,6 +496,29 @@ impl<'a> Request<&'a mut [u8]> {
             Kind::ReleaseShare => {
                 let (exporter, share) = SessionShareBody::read(&mut payload)?;
                 Request::ReleaseShare { exporter, share }
+            }
+            Kind::ExportDisplayBuffer => Request::ExportDisplayBuffer {
+                object: SessionObject::read(&mut payload)?,
+            },
+            Kind::SyncDisplayBuffer => {
+                let (session, token) = SessionTokenBody::read(&mut payload)?;
+                Request::SyncDisplayBuffer { session, token }
+            }
+            Kind::ExportDisplayTimeline => Request::ExportDisplayTimeline {
+                session: SessionId::read(&mut payload)?,
+            },
+            Kind::SignalDisplayTimeline => SignalDisplayTimelineBody::read(&mut payload)?,
+            Kind::WatchDisplayTimeline => {
+                let (session, token, point) = DisplayTimelinePointBody::read(&mut payload)?;
+                Request::WatchDisplayTimeline {
+                    session,
+                    token,
+                    point,
+                }
+            }
+            Kind::ReleaseDisplay => {
+                let (session, token) = SessionTokenBody::read(&mut payload)?;
+                Request::ReleaseDisplay { session, token }
             }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };

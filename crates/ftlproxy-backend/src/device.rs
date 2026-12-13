@@ -180,6 +180,15 @@ where
                 rings.complete::<&[u8]>(generation, chain, id, Ok(Reply::Held));
                 return generation;
             }
+            Request::ExportDisplayBuffer { .. }
+            | Request::SyncDisplayBuffer { .. }
+            | Request::ExportDisplayTimeline { .. }
+            | Request::SignalDisplayTimeline { .. }
+            | Request::WatchDisplayTimeline { .. }
+            | Request::ReleaseDisplay { .. } => {
+                rings.complete::<&[u8]>(generation, chain, id, Err(Errno::EOPNOTSUPP));
+                return generation;
+            }
         };
         let work = Work {
             generation,

@@ -14,11 +14,7 @@ use ftlproxy_host_driver::device_file::ioctl;
 use ftlproxy_host_driver::{
     DeviceFile, HostVendorDriver, Mapped, Node, call, prime, wire_errno, wire_errno_from_raw,
 };
-use ftlproxy_uapi::drm::{
-    DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY,
-    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_QUERY, DrmGemClose, DrmSyncobjCreate,
-    DrmSyncobjDestroy, DrmSyncobjEventfd, DrmSyncobjTimelineArray,
-};
+use ftlproxy_uapi::drm::{DRM_IOCTL_GEM_CLOSE, DrmGemClose};
 use ftlproxy_wire::Errno;
 use rustix::mm::{MapFlags, ProtFlags};
 
@@ -30,21 +26,6 @@ pub(crate) unsafe trait Plain {
     const CMD: u32;
 }
 
-// SAFETY: the handle and the flags.
-unsafe impl Plain for DrmSyncobjCreate {
-    const CMD: u32 = DRM_IOCTL_SYNCOBJ_CREATE;
-}
-
-// SAFETY: the handle and the padding.
-unsafe impl Plain for DrmSyncobjDestroy {
-    const CMD: u32 = DRM_IOCTL_SYNCOBJ_DESTROY;
-}
-
-// SAFETY: a handle, a point and a file descriptor.
-unsafe impl Plain for DrmSyncobjEventfd {
-    const CMD: u32 = DRM_IOCTL_SYNCOBJ_EVENTFD;
-}
-
 // SAFETY: the handle and the padding.
 unsafe impl Plain for DrmGemClose {
     const CMD: u32 = DRM_IOCTL_GEM_CLOSE;
@@ -53,24 +34,6 @@ unsafe impl Plain for DrmGemClose {
 pub(crate) fn plain<T: Plain>(node: &dyn Node, arg: &mut T) -> Result<(), Errno> {
     // SAFETY: the kernel follows no field of the struct.
     unsafe { call(node, T::CMD, arg) }
-}
-
-pub(crate) fn timeline_point(node: &dyn Node, syncobj: u32) -> Result<u64, Errno> {
-    let mut point = 0u64;
-    let mut query = DrmSyncobjTimelineArray {
-        handles: (&raw const syncobj).addr() as u64,
-        points: (&raw mut point).addr() as u64,
-        count_handles: 1,
-        flags: 0,
-    };
-    loop {
-        // SAFETY: the struct points to one handle and to one point.
-        match unsafe { call(node, DRM_IOCTL_SYNCOBJ_QUERY, &mut query) } {
-            Ok(()) => return Ok(point),
-            Err(errno) if errno == Errno::EINTR => {}
-            Err(errno) => return Err(errno),
-        }
-    }
 }
 
 pub(crate) struct RenderNode<V> {

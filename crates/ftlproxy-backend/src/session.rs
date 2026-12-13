@@ -204,10 +204,11 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
     fn post(&self, events: Vec<SessionEvent>) {
         let rings = self.rings;
         for event in events {
-            let event = guest_event(self.id, event);
-            rings
-                .shared
-                .post(Some(&event), self.generation, &rings.events);
+            if let Some(event) = guest_event(self.id, event) {
+                rings
+                    .shared
+                    .post(Some(&event), self.generation, &rings.events);
+            }
         }
     }
 
@@ -311,18 +312,19 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
     }
 }
 
-fn guest_event(id: SessionId, event: SessionEvent) -> Event {
+fn guest_event(id: SessionId, event: SessionEvent) -> Option<Event> {
     match event {
-        SessionEvent::FenceSignalled(fence) => Event::FenceSignalled { session: id, fence },
-        SessionEvent::WatchFired { watch, result } => Event::WatchFired {
+        SessionEvent::FenceSignalled(fence) => Some(Event::FenceSignalled { session: id, fence }),
+        SessionEvent::WatchFired { watch, result } => Some(Event::WatchFired {
             session: id,
             watch,
             result,
-        },
-        SessionEvent::Lost(reason) => Event::Lost(Loss::Session {
+        }),
+        SessionEvent::Lost(reason) => Some(Event::Lost(Loss::Session {
             session: id,
             reason,
-        }),
+        })),
+        SessionEvent::TimelineSignalled { .. } => None,
     }
 }
 

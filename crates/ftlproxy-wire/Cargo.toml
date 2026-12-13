@@ -17,5 +17,6 @@ serde = ["dep:serde"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
+ftlproxy-display-uapi.workspace = true
 ftlproxy-uapi.workspace = true
 zerocopy.workspace = true

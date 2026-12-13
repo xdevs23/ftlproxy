@@ -2,8 +2,10 @@
 
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use super::{ChangeList, ExportId, ObjectId, QueueWatch, Range, RangeList, Watch, WatchId};
-use crate::frame::{encode, len32, split};
+use super::{
+    ChangeList, ExportId, Fence, ObjectId, QueueWatch, Range, RangeList, TimelineId, Watch, WatchId,
+};
+use crate::frame::{Payload, encode, len32, split};
 use crate::message::{Kind, encode_object, read_object};
 use crate::{Buffer, OutOfMemory, RequestId, WireError};
 
@@ -59,6 +61,27 @@ pub enum SessionRequest<B> {
     /// [`SessionReply::Imported`] with the new object. An export that does not exist fails the
     /// request with `ENOENT`, and one whose host object the session has already with `EEXIST`.
     Import(ExportId),
+    /// Creates an exportable syncobj timeline owned by the session. The reply is
+    /// [`SessionReply::TimelineExported`] with the new timeline id.
+    ExportTimeline,
+    /// Signals `point` on `timeline`, optionally waiting for `after` on a queue of the session.
+    /// The reply is [`SessionReply::Done`].
+    SignalTimeline {
+        /// The timeline to signal.
+        timeline: TimelineId,
+        /// The point to signal.
+        point: u64,
+        /// Optional queue fence to wait for before signalling.
+        after: Option<Fence>,
+    },
+    /// Watches `point` on `timeline`. The reply is [`SessionReply::Done`], and a
+    /// [`SessionEvent::TimelineSignalled`] follows once the point signals.
+    WatchTimeline {
+        /// The timeline to watch.
+        timeline: TimelineId,
+        /// The point to watch.
+        point: u64,
+    },
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -80,6 +103,48 @@ pub(crate) struct ExportIdBody {
     pub(crate) export: u32,
 }
 
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct SignalTimelineBody {
+    timeline: u32,
+    after_queue: u32,
+    point: u64,
+    after_point: u64,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub(crate) struct TimelinePointBody {
+    pub(crate) timeline: u32,
+    pub(crate) reserved: u32,
+    pub(crate) point: u64,
+}
+
+impl TimelinePointBody {
+    pub(crate) fn encode(
+        timeline: TimelineId,
+        point: u64,
+        kind: Kind,
+        request: RequestId,
+        out: &mut impl Buffer,
+    ) -> Result<(), OutOfMemory> {
+        let body = TimelinePointBody {
+            timeline: timeline.get(),
+            reserved: 0,
+            point,
+        };
+        encode(out, kind, request, &[body.as_bytes()])
+    }
+
+    pub(crate) fn read(payload: &mut Payload<'_>) -> Result<(TimelineId, u64), WireError> {
+        let body: TimelinePointBody = payload.head()?;
+        if body.reserved != 0 {
+            return Err(WireError::Malformed);
+        }
+        Ok((TimelineId::read(body.timeline)?, body.point))
+    }
+}
+
 impl<B: AsRef<[u8]>> SessionRequest<B> {
     /// The request, with its byte parts borrowed.
     pub fn shared(&self) -> SessionRequest<&[u8]> {
@@ -97,6 +162,20 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
             SessionRequest::CancelWatch { watch } => SessionRequest::CancelWatch { watch: *watch },
             SessionRequest::Export(object) => SessionRequest::Export(*object),
             SessionRequest::Import(export) => SessionRequest::Import(*export),
+            SessionRequest::ExportTimeline => SessionRequest::ExportTimeline,
+            SessionRequest::SignalTimeline {
+                timeline,
+                point,
+                after,
+            } => SessionRequest::SignalTimeline {
+                timeline: *timeline,
+                point: *point,
+                after: *after,
+            },
+            SessionRequest::WatchTimeline { timeline, point } => SessionRequest::WatchTimeline {
+                timeline: *timeline,
+                point: *point,
+            },
         }
     }
 
@@ -140,6 +219,27 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
                 let body = ExportIdBody { export: export.0 };
                 encode(out, Kind::Import, request, &[body.as_bytes()])
             }
+            SessionRequest::ExportTimeline => encode(out, Kind::ExportTimeline, request, &[]),
+            SessionRequest::SignalTimeline {
+                timeline,
+                point,
+                after,
+            } => {
+                let (after_queue, after_point) = match *after {
+                    Some(fence) => (fence.queue.get(), fence.point.get()),
+                    None => (0, 0),
+                };
+                let body = SignalTimelineBody {
+                    timeline: timeline.get(),
+                    after_queue,
+                    point: *point,
+                    after_point,
+                };
+                encode(out, Kind::SignalTimeline, request, &[body.as_bytes()])
+            }
+            SessionRequest::WatchTimeline { timeline, point } => {
+                TimelinePointBody::encode(*timeline, *point, Kind::WatchTimeline, request, out)
+            }
         }
     }
 }
@@ -170,6 +270,24 @@ impl<'a> SessionRequest<&'a mut [u8]> {
             Kind::Export => SessionRequest::Export(read_object(&mut payload)?),
             Kind::Import => {
                 SessionRequest::Import(ExportId(payload.head::<ExportIdBody>()?.export))
+            }
+            Kind::ExportTimeline => SessionRequest::ExportTimeline,
+            Kind::SignalTimeline => {
+                let body: SignalTimelineBody = payload.head()?;
+                let timeline = TimelineId::read(body.timeline)?;
+                let after = match (body.after_queue, body.after_point) {
+                    (0, 0) => None,
+                    (queue, point) => Some(Fence::read(queue, point)?),
+                };
+                SessionRequest::SignalTimeline {
+                    timeline,
+                    point: body.point,
+                    after,
+                }
+            }
+            Kind::WatchTimeline => {
+                let (timeline, point) = TimelinePointBody::read(&mut payload)?;
+                SessionRequest::WatchTimeline { timeline, point }
             }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };

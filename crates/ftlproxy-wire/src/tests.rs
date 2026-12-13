@@ -110,6 +110,10 @@ pub(crate) fn object(id: u32) -> session::ObjectId {
     session::ObjectId::new(id).unwrap()
 }
 
+pub(crate) fn timeline(id: u32) -> session::TimelineId {
+    session::TimelineId::new(id).unwrap()
+}
+
 pub(crate) fn watch() -> session::Watch {
     session::Watch {
         watch: session::WatchId(5),

@@ -162,6 +162,45 @@ pub const fn narrow_usize(value: u64) -> usize {
     narrow_u32(value) as usize
 }
 
+/// Encodes an ioctl command, as Linux's `_IOC` macro does.
+///
+/// # Panics
+///
+/// Panics if `dir` exceeds `_IOC_DIRMASK`, `ty` exceeds `_IOC_TYPEMASK`, `nr` exceeds
+/// `_IOC_NRMASK`, or `size` exceeds `_IOC_SIZEMASK`.
+#[must_use]
+pub const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
+    let ty = ty as u32;
+    let nr = nr as u32;
+    assert!(
+        dir <= drm::_IOC_DIRMASK,
+        "ioctl direction exceeds _IOC_DIRMASK"
+    );
+    assert!(ty <= drm::_IOC_TYPEMASK, "ioctl type exceeds _IOC_TYPEMASK");
+    assert!(nr <= drm::_IOC_NRMASK, "ioctl number exceeds _IOC_NRMASK");
+    assert!(
+        size <= drm::_IOC_SIZEMASK as usize,
+        "ioctl argument size exceeds _IOC_SIZEMASK"
+    );
+    let size = narrow_u32(size as u64);
+    (dir << drm::_IOC_DIRSHIFT)
+        | (ty << drm::_IOC_TYPESHIFT)
+        | (nr << drm::_IOC_NRSHIFT)
+        | (size << drm::_IOC_SIZESHIFT)
+}
+
+/// Encodes a write-only ioctl command (`_IOW`) for argument type `T`.
+#[must_use]
+pub const fn iow<T>(ty: u8, nr: u8) -> u32 {
+    ioc(drm::_IOC_WRITE, ty, nr, size_of::<T>())
+}
+
+/// Encodes a read-write ioctl command (`_IOWR`) for argument type `T`.
+#[must_use]
+pub const fn iowr<T>(ty: u8, nr: u8) -> u32 {
+    ioc(drm::_IOC_READ | drm::_IOC_WRITE, ty, nr, size_of::<T>())
+}
+
 /// The number field of an ioctl command, as `_IOC_NR` reads it.
 #[must_use]
 pub const fn ioc_nr(cmd: u32) -> u32 {
@@ -307,5 +346,21 @@ mod tests {
     #[should_panic(expected = "a constant beyond 32 bits")]
     fn a_constant_beyond_32_bits_does_not_narrow() {
         let _unreachable = narrow_u32(0x1_0000_0000);
+    }
+
+    #[test]
+    fn ioc_helpers_match_linux_drm_commands() {
+        use super::{drm, ioc_nr, ioc_size, iow, iowr};
+
+        let prime = iowr::<drm::DrmPrimeHandle>(b'd', 0x2d);
+        assert_eq!(prime, drm::DRM_IOCTL_PRIME_HANDLE_TO_FD);
+        assert_eq!(ioc_nr(prime), 0x2d);
+        assert_eq!(ioc_size(prime), size_of::<drm::DrmPrimeHandle>());
+
+        let create = iowr::<drm::DrmSyncobjCreate>(b'd', 0xbf);
+        assert_eq!(create, drm::DRM_IOCTL_SYNCOBJ_CREATE);
+
+        let gem_close = iow::<drm::DrmGemClose>(b'd', 0x09);
+        assert_eq!(gem_close, drm::DRM_IOCTL_GEM_CLOSE);
     }
 }

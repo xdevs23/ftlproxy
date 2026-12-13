@@ -4,10 +4,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(doc)]
 use super::Request;
-use super::{Kind, ObjectBody, SessionBody, SessionObject, longest, userspace_errno};
+use super::{
+    DisplayTimelinePointBody, Kind, ObjectBody, SessionBody, SessionObject, longest,
+    userspace_errno,
+};
 use crate::frame::{encode, split};
 use crate::session::{Fence, WatchId};
-use crate::{Buffer, Errno, OutOfMemory, RequestId, SessionId, WireError};
+use crate::{Buffer, DisplayToken, Errno, OutOfMemory, RequestId, SessionId, WireError};
 
 /// A message from the backend that is not the reply to a request.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +48,15 @@ pub enum Event {
     /// The backend brought what work of the GPU wrote into the objects of a session, which the
     /// program of the session may map again.
     Resume(SessionId),
+    /// A watched point on an exported display timeline has been signalled by the host.
+    DisplayTimelineSignalled {
+        /// The session that owns the display timeline.
+        session: SessionId,
+        /// The display token of the timeline.
+        token: DisplayToken,
+        /// The timeline point that signalled.
+        point: u64,
+    },
 }
 
 /// What the host lost.
@@ -69,6 +81,7 @@ pub const EVENT_LEN: usize = longest(&[
     size_of::<SessionFenceBody>(),
     size_of::<SessionWatchFiredBody>(),
     size_of::<SessionBody>(),
+    size_of::<DisplayTimelinePointBody>(),
 ]);
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -137,6 +150,18 @@ impl Event {
             }
             Event::Hold(session) => session.encode(Kind::Hold, request, out),
             Event::Resume(session) => session.encode(Kind::Resume, request, out),
+            Event::DisplayTimelineSignalled {
+                session,
+                token,
+                point,
+            } => DisplayTimelinePointBody::encode(
+                *session,
+                *token,
+                *point,
+                Kind::DisplayTimelineSignalled,
+                request,
+                out,
+            ),
         }
     }
 
@@ -175,6 +200,14 @@ impl Event {
             }
             Kind::Hold => Event::Hold(SessionId::read(&mut payload)?),
             Kind::Resume => Event::Resume(SessionId::read(&mut payload)?),
+            Kind::DisplayTimelineSignalled => {
+                let (session, token, point) = DisplayTimelinePointBody::read(&mut payload)?;
+                Event::DisplayTimelineSignalled {
+                    session,
+                    token,
+                    point,
+                }
+            }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };
         payload.end()?;

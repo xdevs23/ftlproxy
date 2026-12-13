@@ -947,6 +947,12 @@ impl Link {
                         watch,
                         result,
                     }) => state.watches.fired(session, watch, result),
+                    Ok(Event::DisplayTimelineSignalled { session, point, .. }) => {
+                        self.warn(format_args!(
+                            "unexpected display timeline signal for session {} point {point}",
+                            session.0
+                        ));
+                    }
                     Err(broken) => self.warn(format_args!("an event does not decode: {broken:?}")),
                 },
                 None => self.warn(format_args!("an event of {written} bytes does not fit")),

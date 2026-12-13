@@ -2,15 +2,16 @@
 
 use crate::message::tests::session_object;
 use crate::session;
-use crate::tests::{Limited, assert_same, queue_watch, request_frame, watch};
+use crate::tests::{Limited, assert_same, fence, queue_watch, request_frame, watch};
 use crate::{
-    CANCEL_WATCH_LEN, Call, HEADER_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, OutOfMemory, Request,
-    RequestId, SHARE_REQUEST_LEN, SessionId, ShareId, WireError, call_len,
+    CANCEL_WATCH_LEN, Call, DisplayToken, HEADER_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN,
+    OutOfMemory, Request, RequestId, SHARE_REQUEST_LEN, SessionId, ShareId, WireError, call_len,
 };
 
 #[test]
 fn requests_survive_encoding() {
-    let requests: [Request<&[u8]>; 14] = [
+    let token = DisplayToken([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    let requests: [Request<&[u8]>; 21] = [
         Request::Hello { version: 1 },
         Request::OpenSession,
         Request::CloseSession {
@@ -52,6 +53,37 @@ fn requests_survive_encoding() {
         Request::ReleaseShare {
             exporter: SessionId(3),
             share: ShareId(7),
+        },
+        Request::ExportDisplayBuffer {
+            object: session_object(3, 8),
+        },
+        Request::SyncDisplayBuffer {
+            session: SessionId(3),
+            token,
+        },
+        Request::ExportDisplayTimeline {
+            session: SessionId(3),
+        },
+        Request::SignalDisplayTimeline {
+            session: SessionId(3),
+            token,
+            point: 42,
+            after: None,
+        },
+        Request::SignalDisplayTimeline {
+            session: SessionId(3),
+            token,
+            point: 43,
+            after: Some((SessionId(9), fence(2, 100))),
+        },
+        Request::WatchDisplayTimeline {
+            session: SessionId(3),
+            token,
+            point: 77,
+        },
+        Request::ReleaseDisplay {
+            session: SessionId(3),
+            token,
         },
     ];
     for (id, request) in requests.iter().enumerate() {
@@ -175,6 +207,62 @@ fn a_share_request_with_reserved_bytes_set_does_not_decode() {
     ] {
         let mut frame = request_frame(&request, 0);
         frame[HEADER_LEN + 4] = 1;
+        assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
+    }
+}
+
+#[test]
+fn malformed_display_requests_do_not_decode() {
+    let token = DisplayToken([7; 16]);
+    let signal = Request::<&[u8]>::SignalDisplayTimeline {
+        session: SessionId(1),
+        token,
+        point: 5,
+        after: Some((SessionId(2), fence(3, 4))),
+    };
+    // Non-zero reserved field at offset 28 inside SignalDisplayTimelineBody.
+    let mut frame = request_frame(&signal, 0);
+    frame[HEADER_LEN + 28] = 1;
+    assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
+
+    // Zero after_point while after_queue is non-zero.
+    let mut frame = request_frame(&signal, 0);
+    frame[HEADER_LEN + 16..HEADER_LEN + 24].fill(0);
+    assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
+
+    // Non-zero reserved field in WatchDisplayTimeline.
+    let watch = Request::<&[u8]>::WatchDisplayTimeline {
+        session: SessionId(1),
+        token,
+        point: 5,
+    };
+    let mut frame = request_frame(&watch, 0);
+    frame[HEADER_LEN + 4] = 1;
+    assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
+
+    // Zero DisplayToken is rejected across display requests.
+    for request in [
+        Request::<&[u8]>::SyncDisplayBuffer {
+            session: SessionId(1),
+            token: DisplayToken::ZERO,
+        },
+        Request::SignalDisplayTimeline {
+            session: SessionId(1),
+            token: DisplayToken::ZERO,
+            point: 1,
+            after: None,
+        },
+        Request::WatchDisplayTimeline {
+            session: SessionId(1),
+            token: DisplayToken::ZERO,
+            point: 1,
+        },
+        Request::ReleaseDisplay {
+            session: SessionId(1),
+            token: DisplayToken::ZERO,
+        },
+    ] {
+        let mut frame = request_frame(&request, 0);
         assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
     }
 }

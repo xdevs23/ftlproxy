@@ -154,6 +154,9 @@ impl Session for RecordingSession {
                 self.objects += 1;
                 Ok(SessionReply::Imported(ObjectId::new(self.objects).unwrap()))
             }
+            SessionRequest::ExportTimeline
+            | SessionRequest::SignalTimeline { .. }
+            | SessionRequest::WatchTimeline { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
         }
     }
 }
