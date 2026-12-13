@@ -44,6 +44,7 @@ use zerocopy::IntoBytes;
 
 use local::LocalCall;
 
+pub mod display;
 pub mod file;
 mod local;
 mod marshal;

@@ -801,6 +801,7 @@ name = "ftlproxy-guest"
 version = "0.1.0"
 dependencies = [
  "ftlproxy-core",
+ "ftlproxy-display-uapi",
  "ftlproxy-vm",
  "ftlproxy-walk",
  "ftlproxy-wire",

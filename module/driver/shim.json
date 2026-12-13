@@ -31,5 +31,8 @@
   "ftlproxy_proxy_hold_module": "__module_get of THIS_MODULE, a macro of the module that links the shim, for each proxy fence",
   "ftlproxy_vma_object": "mmap_read_lock and vma_lookup: static inline, which find the mapping of an object at an address of the caller under the lock of its address space, and drm_vma_node_start and drm_gem_object_get: static inline, which give the offset in the object and its reference",
   "ftlproxy_charge_pinned": "rlimit and atomic64_add_return: static inline, which charge long-term pins against RLIMIT_MEMLOCK in pinned_vm without the lock of the address space, as ib_umem_get in drivers/infiniband/core/umem.c of Linux 7.3.5 does (checked on 2026-11-28)",
-  "ftlproxy_uncharge_pinned": "atomic64_sub: static inline, which releases the charge of long-term pins without the lock of the address space, which a fault that waits for the link can hold, as ib_umem_release does"
+  "ftlproxy_uncharge_pinned": "atomic64_sub: static inline, which releases the charge of long-term pins without the lock of the address space, which a fault that waits for the link can hold, as ib_umem_release does",
+  "ftlproxy_dma_buf_object": "THIS_MODULE: macro that identifies dma-bufs exported by this module, before taking a GEM reference via ftlproxy_gem_get_unless_zero",
+  "ftlproxy_drm_file_of": "ftlproxy_fops: static file_operations defined by DEFINE_DRM_GEM_FOPS in this shim, which identifies an open DRM file of this module",
+  "ftlproxy_syncobj_fence_get": "drm_syncobj_fence_get: static inline, which acquires a reference of the current fence in a DRM syncobj under RCU"
 }

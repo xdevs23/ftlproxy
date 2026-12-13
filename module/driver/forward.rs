@@ -67,6 +67,14 @@ struct Forwarder {
     used: Arc<AtomicU64>,
 }
 
+/// # Safety
+///
+/// `file` is a valid open DRM file whose `file_operations` match `ftlproxy_gem_fops`.
+pub(crate) unsafe fn link_of_drm_file(file: *mut sys::drm_file) -> Option<Arc<Link>> {
+    // SAFETY: the caller vouches for `file`, and the link is cloned before returning.
+    unsafe { drm::files_of::<Forwarder>(file) }.map(|forwarder| forwarder.link.clone())
+}
+
 #[pin_data]
 struct File {
     #[pin]
@@ -553,7 +561,10 @@ impl ftlproxy_guest::File for Names<'_> {
 
     fn host_fence(&mut self, handle: u32, point: Option<u64>) -> Result<Option<Fence>, Errno> {
         let fence = self.syncobj_fence(handle, point)?;
-        Ok(self.session().and_then(|session| classify(&fence, session)))
+        let link_id = self.forwarder.link.id();
+        Ok(self
+            .session()
+            .and_then(|session| classify(&fence, link_id, session)))
     }
 
     fn wait(&mut self, handle: u32, point: Option<u64>) -> Result<(), Errno> {

@@ -4,7 +4,7 @@ use core::mem::MaybeUninit;
 use core::num::NonZeroU64;
 use core::ptr::{self, NonNull};
 
-use ftlproxy_guest::timeline::{self, Behind, Timeline};
+use ftlproxy_guest::timeline::{self, Behind, Timeline, WaitChoice};
 use ftlproxy_wire::session::{Fence, QueueId};
 use ftlproxy_wire::{Errno, SessionId};
 use kernel::alloc::flags::__GFP_ZERO;
@@ -39,10 +39,10 @@ impl FenceRef {
         self.0.as_ptr()
     }
 
-    fn signal(&self, result: Result<(), Errno>) {
+    pub(crate) fn signal(&self, result: Result<(), Errno>) {
         let error = result.err().map_or(0, |errno| error(errno).to_errno());
-        // SAFETY: the fence is valid while the reference exists, and every proxy signals once, as
-        // it leaves the track of its queue or never enters it.
+        // SAFETY: the fence is valid while the reference exists, and every fence signals once, as
+        // it leaves the track or watch table or never enters it.
         unsafe { sys::ftlproxy_dma_fence_signal(self.as_ptr(), error) };
     }
 }
@@ -66,6 +66,7 @@ impl Drop for FenceRef {
 #[repr(C)]
 struct Proxy {
     fence: sys::dma_fence,
+    link_id: u64,
     session: SessionId,
     queue: QueueId,
 }
@@ -120,6 +121,7 @@ pub(crate) fn context() -> u64 {
 fn make_proxy(
     memory: KBox<MaybeUninit<Proxy>>,
     context: u64,
+    link_id: u64,
     session: SessionId,
     fence: Fence,
 ) -> FenceRef {
@@ -130,6 +132,7 @@ fn make_proxy(
     // reference of the module.
     unsafe {
         sys::ftlproxy_proxy_hold_module();
+        (&raw mut (*proxy).link_id).write(link_id);
         (&raw mut (*proxy).session).write(session);
         (&raw mut (*proxy).queue).write(fence.queue);
         sys::dma_fence_init64(
@@ -145,12 +148,13 @@ fn make_proxy(
 
 pub(crate) fn ended_proxy(
     context: u64,
+    link_id: u64,
     session: SessionId,
     fence: Fence,
     room: ProxyRoom,
     errno: Errno,
 ) -> FenceRef {
-    let proxy = make_proxy(room.proxy, context, session, fence);
+    let proxy = make_proxy(room.proxy, context, link_id, session, fence);
     proxy.signal(Err(errno));
     proxy
 }
@@ -164,10 +168,16 @@ impl Track {
         }
     }
 
-    pub(crate) fn proxy(&mut self, session: SessionId, fence: Fence, room: ProxyRoom) -> FenceRef {
+    pub(crate) fn proxy(
+        &mut self,
+        link_id: u64,
+        session: SessionId,
+        fence: Fence,
+        room: ProxyRoom,
+    ) -> FenceRef {
         let point = fence.point.get();
         let ProxyRoom { proxy, node } = room;
-        let proxy = make_proxy(proxy, self.context, session, fence);
+        let proxy = make_proxy(proxy, self.context, link_id, session, fence);
         match self.timeline.signals(point) {
             Some(result) => proxy.signal(result),
             None => {
@@ -210,46 +220,61 @@ impl Track {
     }
 }
 
-pub(crate) fn classify(head: &FenceRef, session: SessionId) -> Option<Fence> {
-    // SAFETY: the head is valid while the reference exists; the call takes a reference of it.
-    let chain = Chain(unsafe { sys::ftlproxy_dma_fence_get(head.as_ptr()) });
+pub(crate) fn classify(head: &FenceRef, link_id: u64, session: SessionId) -> Option<Fence> {
+    let chain = Chain {
+        // SAFETY: the head is valid while the reference exists; the call takes a reference of it.
+        head: unsafe { sys::ftlproxy_dma_fence_get(head.as_ptr()) },
+        link_id,
+    };
     timeline::host_wait(session, chain)
 }
 
-struct Chain(*mut sys::dma_fence);
+pub(crate) fn classify_any(head: &FenceRef, link_id: u64) -> WaitChoice {
+    let chain = Chain {
+        // SAFETY: the head is valid while the reference exists; the call takes a reference of it.
+        head: unsafe { sys::ftlproxy_dma_fence_get(head.as_ptr()) },
+        link_id,
+    };
+    timeline::host_wait_any(chain)
+}
+
+struct Chain {
+    head: *mut sys::dma_fence,
+    link_id: u64,
+}
 
 impl Iterator for Chain {
     type Item = Behind;
 
     fn next(&mut self) -> Option<Behind> {
-        if self.0.is_null() {
+        if self.head.is_null() {
             return None;
         }
         // SAFETY: the walk has a reference of the link, which has a reference of its fence.
-        let fence = unsafe { sys::ftlproxy_dma_fence_chain_contained(self.0) };
+        let fence = unsafe { sys::ftlproxy_dma_fence_chain_contained(self.head) };
         // SAFETY: as above.
         let open = !unsafe { sys::ftlproxy_dma_fence_is_signaled(fence) };
         let behind = Behind {
-            point: proxy_of(fence),
+            point: proxy_of(fence, self.link_id),
             open,
         };
         // SAFETY: the walk has a reference of the link, which it drops, and takes one of the
         // next link that it returns.
-        self.0 = unsafe { sys::dma_fence_chain_walk(self.0) };
+        self.head = unsafe { sys::dma_fence_chain_walk(self.head) };
         Some(behind)
     }
 }
 
 impl Drop for Chain {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.head.is_null() {
             // SAFETY: the walk has a reference of the link.
-            unsafe { sys::ftlproxy_dma_fence_put(self.0) };
+            unsafe { sys::ftlproxy_dma_fence_put(self.head) };
         }
     }
 }
 
-fn proxy_of(fence: *mut sys::dma_fence) -> Option<(SessionId, Fence)> {
+fn proxy_of(fence: *mut sys::dma_fence, link_id: u64) -> Option<(SessionId, Fence)> {
     // SAFETY: the caller has a reference of the fence. The kernel may clear the operations of a
     // fence as it signals, so they are read once.
     let ops = unsafe { core::ptr::read_volatile(&raw const (*fence).ops) };
@@ -259,7 +284,17 @@ fn proxy_of(fence: *mut sys::dma_fence) -> Option<(SessionId, Fence)> {
     let proxy = fence.cast::<Proxy>();
     // SAFETY: a fence with the operations of a proxy is the start of a proxy, whose parts never
     // change after it was made.
-    let (session, queue, seqno) = unsafe { ((*proxy).session, (*proxy).queue, (*fence).seqno) };
+    let (owner_link, session, queue, seqno) = unsafe {
+        (
+            (*proxy).link_id,
+            (*proxy).session,
+            (*proxy).queue,
+            (*fence).seqno,
+        )
+    };
+    if owner_link != link_id {
+        return None;
+    }
     let point = NonZeroU64::new(seqno)?;
     Some((session, Fence { queue, point }))
 }

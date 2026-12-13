@@ -11,8 +11,9 @@ use ftlproxy_guest::wait::{List, WatchRecord, WatchState, Watches};
 use ftlproxy_guest::Wait;
 use ftlproxy_wire::session::{Fence, QueueId, WatchId};
 use ftlproxy_wire::{
-    Buffer, Errno, Event, Loss, OutOfMemory, Reply, Request, RequestId, SessionId, SessionObject,
-    ShareId, CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, REPLY_LEN, SHM_ID,
+    Buffer, DisplayToken, Errno, Event, Loss, OutOfMemory, Reply, Request, RequestId, SessionId,
+    SessionObject, ShareId, CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN,
+    REPLY_LEN, SHM_ID,
 };
 use kernel::alloc::KVVec;
 use kernel::device::Device;
@@ -24,6 +25,7 @@ use kernel::types::Opaque;
 use kernel::workqueue::{impl_has_work, new_work, Queue, Work, WorkItem};
 use kernel::{new_condvar, new_mutex};
 
+use crate::display_fence::{DisplayWatchRoom, DisplayWatches};
 use crate::errno::{errno, error};
 use crate::fence::{self, FenceRef, ProxyRoom, Track};
 use crate::gem::RegisteredObject;
@@ -39,8 +41,11 @@ use crate::sys;
 // ends a reboot whose backend is gone within a minute.
 const RELEASE_LIMIT: Delta = Delta::from_secs(60);
 
+static NEXT_LINK_ID: AtomicU64 = AtomicU64::new(1);
+
 #[pin_data]
 pub(crate) struct Link {
+    id: u64,
     vdev: NonNull<sys::virtio_device>,
     region: Option<ShmRegion>,
     next_request: AtomicU64,
@@ -76,6 +81,7 @@ struct State {
     objects: RBTree<SessionObject, Registered>,
     region_released: bool,
     session_queues: RBTree<(SessionId, QueueId), SessionQueue>,
+    display_watches: DisplayWatches,
     watches: Watches<WatchList>,
     cancels: RBTree<(SessionId, WatchId), KBox<InFlight>>,
     holds: RBTree<SessionId, Holds>,
@@ -197,6 +203,7 @@ impl Link {
         let region = unsafe { ShmRegion::find(vdev) }?;
         Arc::pin_init(
             pin_init!(Self {
+                id: NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed),
                 vdev,
                 region,
                 next_request: AtomicU64::new(1),
@@ -209,6 +216,7 @@ impl Link {
                     objects: RBTree::new(),
                     region_released: false,
                     session_queues: RBTree::new(),
+                    display_watches: DisplayWatches::new(),
                     watches: Watches::new(WatchList(KVec::new())),
                     cancels: RBTree::new(),
                     holds: RBTree::new(),
@@ -270,6 +278,7 @@ impl Link {
         }
         state.end(|_| true);
         state.session_queues = RBTree::new();
+        state.display_watches.cancel_all();
         state.watches.lose(&Loss::Device);
         state.woken = state.woken.wrapping_add(1);
         drop(guard);
@@ -349,6 +358,10 @@ impl Link {
             Err(_) => state.prepared = state.prepared.saturating_sub(1),
         }
         opened
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn resumes(&self) -> u64 {
@@ -450,6 +463,7 @@ impl Link {
             state.session_queues.remove(&key);
         }
         let reason = Errno::ECANCELED;
+        state.display_watches.cancel_session(session);
         state.watches.lose(&Loss::Session { session, reason });
         state.woken = state.woken.wrapping_add(1);
         self.close(&mut state, session);
@@ -497,11 +511,41 @@ impl Link {
         let mut state = self.state.lock();
         let ended = state.ended;
         let Some(found) = state.session_queues.get_mut(&(session, fence.queue)) else {
-            let ended = |room| fence::ended_proxy(ended, session, fence, room, Errno::ECANCELED);
+            let ended =
+                |room| fence::ended_proxy(ended, self.id, session, fence, room, Errno::ECANCELED);
             return room.map(ended);
         };
         found.track.submit(fence.point.get());
-        room.map(|room| found.track.proxy(session, fence, room))
+        room.map(|room| found.track.proxy(self.id, session, fence, room))
+    }
+
+    pub(crate) fn add_display_watch(
+        &self,
+        session: SessionId,
+        token: DisplayToken,
+        point: u64,
+        fence: FenceRef,
+        room: DisplayWatchRoom,
+    ) -> Result<u64, Errno> {
+        let mut state = self.state.lock();
+        if state.queues.is_none() || state.sessions.check(session).is_err() {
+            fence.signal(Err(Errno::ECANCELED));
+            return Err(Errno::ECANCELED);
+        }
+        Ok(state
+            .display_watches
+            .register(session, token, point, fence, room))
+    }
+
+    pub(crate) fn cancel_display_watch(&self, id: u64) {
+        self.state.lock().display_watches.cancel_watch(id);
+    }
+
+    pub(crate) fn cancel_display_token(&self, session: SessionId, token: DisplayToken) {
+        self.state
+            .lock()
+            .display_watches
+            .cancel_token(session, token);
     }
 
     pub(crate) fn wait_idle(&self, session: SessionId, queue: QueueId) -> Result<(), Errno> {
@@ -777,11 +821,13 @@ impl Link {
             Loss::Session { session, .. } => {
                 state.unmap_objects(|object| object.session == session);
                 state.end(|ended| ended == session);
+                state.display_watches.cancel_session(session);
                 self.resume(state, session);
             }
             Loss::Device => {
                 state.unmap_objects(|_| true);
                 state.end(|_| true);
+                state.display_watches.cancel_all();
                 for holds in state.holds.values_mut() {
                     holds.held = false;
                 }
@@ -947,12 +993,11 @@ impl Link {
                         watch,
                         result,
                     }) => state.watches.fired(session, watch, result),
-                    Ok(Event::DisplayTimelineSignalled { session, point, .. }) => {
-                        self.warn(format_args!(
-                            "unexpected display timeline signal for session {} point {point}",
-                            session.0
-                        ));
-                    }
+                    Ok(Event::DisplayTimelineSignalled {
+                        session,
+                        token,
+                        point,
+                    }) => state.display_watches.signal(session, token, point),
                     Err(broken) => self.warn(format_args!("an event does not decode: {broken:?}")),
                 },
                 None => self.warn(format_args!("an event of {written} bytes does not fit")),

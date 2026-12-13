@@ -5,6 +5,8 @@
 #![no_std]
 
 pub mod device;
+pub mod display_device;
+mod display_fence;
 pub mod drm;
 mod errno;
 mod fence;

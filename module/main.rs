@@ -2,7 +2,9 @@
 
 //! The ftlproxy module, which presents a GPU of the host in a virtual machine.
 
-use ftlproxy_driver::{device, function};
+use ftlproxy_driver::{device, display_device, function};
+use kernel::fs::File;
+use kernel::miscdevice::{MiscDevice, MiscDeviceOptions, MiscDeviceRegistration};
 use kernel::prelude::*;
 
 module! {
@@ -39,14 +41,43 @@ const fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 #[export_name = "__mod_device_table__ftlproxy__kmod_ftlproxy__virtio__device_ids"]
 static DEVICE_TABLE: device::VirtioDeviceTable = device::IDS;
 
+struct DisplayDevice;
+
+#[vtable]
+impl MiscDevice for DisplayDevice {
+    type Ptr = Pin<KBox<display_device::DisplayFile>>;
+
+    fn open(_file: &File, _misc: &MiscDeviceRegistration<Self>) -> Result<Self::Ptr> {
+        display_device::DisplayFile::open()
+    }
+
+    fn ioctl(
+        me: Pin<&display_device::DisplayFile>,
+        _file: &File,
+        cmd: u32,
+        arg: usize,
+    ) -> Result<isize> {
+        me.ioctl(cmd, arg)
+    }
+}
+
 struct FtlProxy {
+    _display: Pin<KBox<MiscDeviceRegistration<DisplayDevice>>>,
     _transport: device::Driver,
 }
 
 impl kernel::Module for FtlProxy {
     fn init(module: &'static ThisModule) -> Result<Self> {
+        let transport = device::Driver::register(module)?;
+        let display = KBox::pin_init(
+            MiscDeviceRegistration::register(MiscDeviceOptions {
+                name: display_device::DEVICE_NAME,
+            }),
+            GFP_KERNEL,
+        )?;
         Ok(FtlProxy {
-            _transport: device::Driver::register(module)?,
+            _display: display,
+            _transport: transport,
         })
     }
 }

@@ -488,7 +488,7 @@ impl ObjectRef {
     /// # Safety
     ///
     /// `gem` is a valid object, and the caller hands its reference of the object over.
-    unsafe fn adopt(gem: NonNull<sys::drm_gem_object>) -> Result<ObjectRef, Errno> {
+    pub(crate) unsafe fn adopt(gem: NonNull<sys::drm_gem_object>) -> Result<ObjectRef, Errno> {
         // SAFETY: the object is valid. Every object with the functions of the driver is an
         // `Object`. The DRM core refuses a dma-buf of another driver, since the driver imports
         // none, so an object without them is never one of the driver.
@@ -517,6 +517,10 @@ impl ObjectRef {
 
     pub(crate) fn link(&self) -> &Link {
         &self.object().link
+    }
+
+    pub(crate) fn link_arc(&self) -> Arc<Link> {
+        self.object().link.clone()
     }
 
     pub(crate) fn prepare_home(&self) -> Result<Kept, Errno> {

@@ -72,28 +72,62 @@ pub struct Behind {
     pub open: bool,
 }
 
-/// The point that the host waits for in place of the guest, from the fences `behind` the head of
-/// a syncobj of `session`, head first: the latest point of them when every fence that did not
-/// signal yet is the fence of a point of one queue of the session. Any other open fence makes
-/// the guest wait, and ends the walk.
-pub fn host_wait(session: SessionId, behind: impl IntoIterator<Item = Behind>) -> Option<Fence> {
-    let mut found: Option<Fence> = None;
+/// How a wait for the fences behind a syncobj point proceeds across all sessions of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitChoice {
+    /// Every fence on the point has already signalled.
+    AlreadySignaled,
+    /// Every open fence belongs to one queue of one session, with the latest point given.
+    HostFence(SessionId, Fence),
+    /// At least one open fence is foreign, or open fences span multiple queues or sessions.
+    WaitInGuest,
+}
+
+/// Decides how a wait for the fences `behind` a syncobj point proceeds, across any session of the
+/// device.
+///
+/// Returns [`WaitChoice::AlreadySignaled`] when no fence is open, [`WaitChoice::HostFence`] with
+/// the session and highest point when every open fence is a proxy fence of a single queue of a
+/// single session, and [`WaitChoice::WaitInGuest`] if any open fence is foreign or open fences
+/// belong to more than one queue or session.
+#[must_use]
+pub fn host_wait_any(behind: impl IntoIterator<Item = Behind>) -> WaitChoice {
+    let mut found: Option<(SessionId, Fence)> = None;
     for fence in behind.into_iter().filter(|fence| fence.open) {
-        let point = match (fence.point, found) {
-            (Some((owner, point)), None) if owner == session => point,
-            (Some((owner, point)), Some(other))
-                if owner == session && point.queue == other.queue =>
+        let next = match (fence.point, found) {
+            (Some((owner, point)), None) => (owner, point),
+            (Some((owner, point)), Some((kept_owner, other)))
+                if owner == kept_owner && point.queue == other.queue =>
             {
-                Fence {
-                    queue: point.queue,
-                    point: point.point.max(other.point),
-                }
+                (
+                    owner,
+                    Fence {
+                        queue: point.queue,
+                        point: point.point.max(other.point),
+                    },
+                )
             }
-            _ => return None,
+            _ => return WaitChoice::WaitInGuest,
         };
-        found = Some(point);
+        found = Some(next);
     }
-    found
+    match found {
+        Some((owner, fence)) => WaitChoice::HostFence(owner, fence),
+        None => WaitChoice::AlreadySignaled,
+    }
+}
+
+/// The point that the host waits for in place of the guest, from the fences `behind` the head of
+/// a syncobj of `session`, head first.
+///
+/// Delegates to [`host_wait_any`] and returns `Some(fence)` only when every open fence belongs to
+/// a single queue of `session`; returns `None` if all fences have signalled, any open fence is
+/// foreign, or open fences belong to another session or multiple queues.
+pub fn host_wait(session: SessionId, behind: impl IntoIterator<Item = Behind>) -> Option<Fence> {
+    match host_wait_any(behind) {
+        WaitChoice::HostFence(owner, fence) if owner == session => Some(fence),
+        WaitChoice::AlreadySignaled | WaitChoice::HostFence(_, _) | WaitChoice::WaitInGuest => None,
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +183,62 @@ mod tests {
             host_wait(ONE, [closed, open(ONE, 1, 2)]).is_some(),
             "a signalled fence counts not"
         );
+    }
+
+    #[test]
+    fn host_wait_any_distinguishes_signaled_single_queue_and_guest_waits() {
+        let done = Behind {
+            point: None,
+            open: false,
+        };
+        assert_eq!(host_wait_any([]), WaitChoice::AlreadySignaled);
+        assert_eq!(host_wait_any([done]), WaitChoice::AlreadySignaled);
+
+        let mut closed_other = open(SessionId(2), 9, 4);
+        closed_other.open = false;
+        assert_eq!(
+            host_wait_any([
+                closed_other,
+                open(ONE, 1, 2),
+                open(ONE, 1, 5),
+                open(ONE, 1, 3)
+            ]),
+            WaitChoice::HostFence(
+                ONE,
+                Fence {
+                    queue: QueueId::new(1).unwrap(),
+                    point: NonZeroU64::new(5).unwrap(),
+                },
+            )
+        );
+        assert_eq!(
+            host_wait_any([open(SessionId(2), 3, 7)]),
+            WaitChoice::HostFence(
+                SessionId(2),
+                Fence {
+                    queue: QueueId::new(3).unwrap(),
+                    point: NonZeroU64::new(7).unwrap(),
+                },
+            )
+        );
+
+        assert_eq!(
+            host_wait_any([open(ONE, 1, 2), open(ONE, 2, 2)]),
+            WaitChoice::WaitInGuest
+        );
+        assert_eq!(
+            host_wait_any([open(ONE, 1, 2), open(SessionId(2), 1, 2)]),
+            WaitChoice::WaitInGuest
+        );
+        let foreign = Behind {
+            point: None,
+            open: true,
+        };
+        assert_eq!(
+            host_wait_any([open(ONE, 1, 2), foreign]),
+            WaitChoice::WaitInGuest
+        );
+        assert_eq!(host_wait_any([foreign]), WaitChoice::WaitInGuest);
     }
 
     #[test]

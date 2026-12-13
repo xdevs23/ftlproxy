@@ -2,6 +2,7 @@
 
 //! The DRM device of a forwarded GPU.
 
+use core::any::TypeId;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
@@ -191,6 +192,7 @@ type ObjectOpened =
 struct Head {
     raw: sys::drm_driver,
     object_opened: ObjectOpened,
+    type_id: TypeId,
 }
 
 #[repr(C)]
@@ -242,6 +244,7 @@ impl<F: Files> Driver<F> {
                 head: Head {
                     raw,
                     object_opened: object_opened_by::<F>,
+                    type_id: TypeId::of::<F>(),
                 },
                 ioctls,
                 commands,
@@ -420,5 +423,20 @@ unsafe fn object_opened_by<F: Files>(
     match driver.files.object_opened(state, drm_file, object) {
         Ok(()) => 0,
         Err(error) => error.to_errno(),
+    }
+}
+
+/// # Safety
+///
+/// `file` is a valid open DRM file of a device created by this module, whose `file_operations`
+/// match `ftlproxy_gem_fops`. The returned reference is valid only while `file` remains open.
+pub(crate) unsafe fn files_of<'a, F: Files>(file: *mut sys::drm_file) -> Option<&'a F> {
+    // SAFETY: the caller vouches for `file`, whose `minor`, `dev`, and `driver` live while the
+    // DRM file is open; every DRM driver of this module starts with a `Head`.
+    unsafe {
+        let minor = NonNull::new((*file).minor)?;
+        let drm = NonNull::new((*minor.as_ptr()).dev)?;
+        let head = &*(*drm.as_ptr()).driver.cast::<Head>();
+        (head.type_id == TypeId::of::<F>()).then(|| &Driver::<F>::of(drm.as_ptr()).files)
     }
 }

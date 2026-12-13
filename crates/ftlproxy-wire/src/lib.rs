@@ -118,6 +118,8 @@ impl Errno {
     pub const ENOENT: Errno = Errno::known(linux::ENOENT);
     /// Argument list too long: more links of an extension chain than the callee accepts.
     pub const E2BIG: Errno = Errno::known(linux::E2BIG);
+    /// Bad file descriptor.
+    pub const EBADF: Errno = Errno::known(linux::EBADF);
     /// Interrupted system call.
     pub const EINTR: Errno = Errno::known(linux::EINTR);
     /// I/O error.
@@ -130,6 +132,8 @@ impl Errno {
     pub const EBUSY: Errno = Errno::known(linux::EBUSY);
     /// File exists: an id that names something already.
     pub const EEXIST: Errno = Errno::known(linux::EEXIST);
+    /// Invalid cross-device link: a resource belongs to a different device.
+    pub const EXDEV: Errno = Errno::known(linux::EXDEV);
     /// Permission denied.
     pub const EACCES: Errno = Errno::known(linux::EACCES);
     /// Bad address.

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 ftlproxy-core.workspace = true
+ftlproxy-display-uapi.workspace = true
 ftlproxy-vm.workspace = true
 ftlproxy-walk.workspace = true
 ftlproxy-wire.workspace = true

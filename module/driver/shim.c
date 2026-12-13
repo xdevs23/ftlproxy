@@ -7,6 +7,7 @@
 #include <drm/drm_syncobj.h>
 #include <drm/drm_vma_manager.h>
 #include <linux/capability.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/gfp.h>
 #include <linux/mm.h>
@@ -23,6 +24,7 @@
 #include "shim.h"
 
 DEFINE_DRM_GEM_FOPS(ftlproxy_fops);
+MODULE_IMPORT_NS("DMA_BUF");
 
 const struct file_operations *ftlproxy_gem_fops(void)
 {
@@ -231,4 +233,28 @@ bool ftlproxy_virtio_get_shm_region(struct virtio_device *vdev, struct virtio_sh
 				  u8 id)
 {
 	return virtio_get_shm_region(vdev, region, id);
+}
+
+struct drm_gem_object *ftlproxy_dma_buf_object(struct dma_buf *dmabuf)
+{
+	struct drm_gem_object *obj;
+
+	if (!dmabuf || dmabuf->owner != THIS_MODULE || !dmabuf->priv)
+		return NULL;
+	obj = dmabuf->priv;
+	if (!ftlproxy_gem_get_unless_zero(obj))
+		return NULL;
+	return obj;
+}
+
+struct drm_file *ftlproxy_drm_file_of(struct file *file)
+{
+	if (!file || file->f_op != &ftlproxy_fops)
+		return NULL;
+	return file->private_data;
+}
+
+struct dma_fence *ftlproxy_syncobj_fence_get(struct drm_syncobj *syncobj)
+{
+	return drm_syncobj_fence_get(syncobj);
 }

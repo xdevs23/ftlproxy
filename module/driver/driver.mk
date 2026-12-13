@@ -37,7 +37,7 @@ quiet_cmd_ftlproxy_bindgen = BINDGEN $@
 	--allowlist-function '__drmm_add_action|ftlproxy_.*' \
 	--allowlist-function 'drm_syncobj_(find|find_fence|replace_fence|add_point)' \
 	--allowlist-function 'dma_fence_(get_stub|wait_timeout)|vmf_insert_(mixed|pfn)|__free_pages' \
-	--allowlist-function 'dma_fence_(init64|context_alloc|chain_walk)|rcu_barrier' \
+	--allowlist-function 'dma_fence_(init64|context_alloc|chain_walk|chain_find_seqno)|rcu_barrier' \
 	--allowlist-function 'nsecs_to_jiffies|drm_timeout_abs_to_jiffies' \
 	--allowlist-function 'arch_io_(reserve|free)_memtype_wc' \
 	--allowlist-function 'wait_for_completion_(interruptible|killable|killable_timeout)|complete_all' \

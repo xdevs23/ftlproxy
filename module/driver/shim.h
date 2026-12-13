@@ -3,10 +3,13 @@
 #ifndef FTLPROXY_SHIM_H
 #define FTLPROXY_SHIM_H
 
+struct dma_buf;
 struct dma_fence;
 struct dma_fence_chain;
+struct drm_file;
 struct drm_gem_object;
 struct drm_syncobj;
+struct file;
 struct file_operations;
 struct mm_struct;
 struct page;
@@ -58,5 +61,8 @@ int ftlproxy_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs, stru
 void ftlproxy_virtio_device_ready(struct virtio_device *vdev);
 bool ftlproxy_virtio_get_shm_region(struct virtio_device *vdev, struct virtio_shm_region *region,
 				  u8 id);
+struct drm_gem_object *ftlproxy_dma_buf_object(struct dma_buf *dmabuf);
+struct drm_file *ftlproxy_drm_file_of(struct file *file);
+struct dma_fence *ftlproxy_syncobj_fence_get(struct drm_syncobj *syncobj);
 
 #endif
