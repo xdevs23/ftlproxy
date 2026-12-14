@@ -326,6 +326,28 @@ fn gem_create_host_residence_and_refusals() {
         ));
     }
 
+    let mut subpage_vram = make_gem_create(864, u64::from(AMDGPU_GEM_DOMAIN_VRAM), 0);
+    let trace = walk_ioctl(nr::GEM_CREATE, subpage_vram.as_mut_bytes()).unwrap();
+    assert_eq!(
+        trace.names[0].1,
+        Name::NewObject {
+            size: 4096,
+            residence: Residence::Host,
+            vm: None,
+            unknown: Errno::ENOENT,
+            export_refused: None,
+        }
+    );
+
+    assert_eq!(
+        walk_ioctl(
+            nr::GEM_CREATE,
+            make_gem_create(u64::MAX, u64::from(AMDGPU_GEM_DOMAIN_VRAM), 0).as_mut_bytes()
+        )
+        .err(),
+        Some(Stop::Denied(Errno::EINVAL))
+    );
+
     assert_eq!(
         walk_ioctl(
             nr::GEM_CREATE,

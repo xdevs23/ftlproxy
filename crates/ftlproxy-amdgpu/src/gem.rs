@@ -42,6 +42,8 @@ const KNOWN_CREATE_FLAGS: u64 = (AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED
 const MAX_METADATA_BYTES: u32 = 256;
 const _: () = assert!(MAX_METADATA_BYTES as usize == 64 * size_of::<u32>());
 
+const GPU_PAGE_SIZE: u64 = 4096;
+
 const GEM_CREATE_IN_SIZE: u32 = 32;
 const _: () = assert!(GEM_CREATE_IN_SIZE as usize == size_of::<DrmAmdgpuGemCreateIn>());
 
@@ -74,6 +76,9 @@ impl Walk for GemCreate {
         if input.bo_size == 0 {
             return v.deny(&Refusal::ObjectSize);
         }
+        let Some(aligned_size) = input.bo_size.checked_next_multiple_of(GPU_PAGE_SIZE) else {
+            return v.deny(&Refusal::ObjectSize);
+        };
         if input.domains == 0 {
             return v.deny(&Refusal::NoDomain);
         }
@@ -84,7 +89,7 @@ impl Walk for GemCreate {
             input.domain_flags & u64::from(AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0;
         let vm = vm_always_valid.then_some(VmRef::OfFile);
         let new = Name::NewObject {
-            size: input.bo_size,
+            size: aligned_size,
             residence: residence(&input),
             vm,
             unknown: Errno::ENOENT,
