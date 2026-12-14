@@ -40,6 +40,10 @@ impl<F: File, M: UserMemory> GuestServices for LocalCall<'_, F, M> {
         self.file.queue(queue).map(|_| ())
     }
 
+    fn queue_banned(&mut self, queue: QueueId) -> Result<bool, Errno> {
+        self.file.queue_banned(queue)
+    }
+
     fn clock(&mut self, clock: ClockId) -> Result<u64, Errno> {
         self.facts.clock(clock)
     }

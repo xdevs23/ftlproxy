@@ -105,6 +105,7 @@ impl Backend for StandInHost {
                 args: &args[..],
             },
             fence,
+            banned_queue: None,
         };
         self.reply.clear();
         Reply::Called(executed).encode(id, &mut self.reply).unwrap();

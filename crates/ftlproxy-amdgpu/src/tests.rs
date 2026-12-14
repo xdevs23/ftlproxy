@@ -1284,6 +1284,9 @@ impl GuestServices for FakeGuest {
     fn check_queue(&mut self, _: QueueId) -> Result<(), Errno> {
         unreachable!()
     }
+    fn queue_banned(&mut self, _: QueueId) -> Result<bool, Errno> {
+        unreachable!()
+    }
     fn clock(&mut self, _: ClockId) -> Result<u64, Errno> {
         unreachable!()
     }

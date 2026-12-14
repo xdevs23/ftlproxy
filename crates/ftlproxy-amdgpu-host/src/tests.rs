@@ -119,6 +119,13 @@ struct Foreign;
 impl Feature for Foreign {}
 
 #[test]
+fn queue_banned_is_unsupported_and_issues_no_ioctl() {
+    let node = FakeNode::new(|_, _| unreachable!("queue_banned must not issue an ioctl"));
+    assert_eq!(AmdgpuHost.queue_banned(&*node, 7), Err(Errno::EOPNOTSUPP));
+    assert_eq!(node.issued(), []);
+}
+
+#[test]
 fn policy_allows_safe_uses_denies_unsafe_and_rewrites_dev_info() {
     for ok in [
         Use::GemDomain(u64::from(AMDGPU_GEM_DOMAIN_GTT)),

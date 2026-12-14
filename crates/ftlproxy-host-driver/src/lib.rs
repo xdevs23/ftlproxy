@@ -212,6 +212,14 @@ pub trait HostDriver {
         &self,
         call: &mut SessionCall<'_>,
     ) -> Result<Option<NonZeroU64>, RegionSizeError>;
+
+    /// Queries whether the host exec queue `handle` has been permanently banned.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `EOPNOTSUPP` for a driver without per-queue sticky ban reporting, or with the
+    /// error number of the driver ioctl.
+    fn queue_banned(&self, node: &dyn Node, handle: u32) -> Result<bool, Errno>;
 }
 
 pub type SessionCall<'a> = dyn FnMut(u32, &[u8], &[u8]) -> Option<Called<Vec<u8>>> + 'a;

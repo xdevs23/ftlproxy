@@ -141,7 +141,11 @@ impl StandInSession {
             result: Ok(Vec::new()),
             args,
         };
-        Executed { called, fence }
+        Executed {
+            called,
+            fence,
+            banned_queue: None,
+        }
     }
 }
 

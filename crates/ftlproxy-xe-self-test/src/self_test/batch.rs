@@ -164,7 +164,7 @@ impl SelfTest<'_> {
                 SessionEvent::Lost(errno) => {
                     return Err(StepFailure::SessionLost(io_error(errno)));
                 }
-                SessionEvent::TimelineSignalled { .. } => {}
+                SessionEvent::TimelineSignalled { .. } | SessionEvent::QueueBanned(_) => {}
             }
         }
         Ok(())

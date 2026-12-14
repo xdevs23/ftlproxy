@@ -169,6 +169,12 @@ impl GuestFile for StubFile {
     fn queue(&mut self, _: QueueId) -> Result<Queue, Errno> {
         unreachable!()
     }
+    fn queue_banned(&mut self, _: QueueId) -> Result<bool, Errno> {
+        unreachable!()
+    }
+    fn ban_queue(&mut self, _: QueueId) {
+        unreachable!()
+    }
     fn reserve_queue(&mut self) -> Result<(), Errno> {
         unreachable!()
     }

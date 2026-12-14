@@ -101,6 +101,10 @@ impl HostDriver for AmdgpuHost {
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
         region::shared_region_size(call)
     }
+
+    fn queue_banned(&self, _node: &dyn Node, _handle: u32) -> Result<bool, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 impl GuestBindRewrite for AmdgpuHost {

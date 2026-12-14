@@ -104,6 +104,11 @@ fn a_watch_of_a_queue_fails_once_the_queue_is_reset_or_destroyed() {
         result: Err(Errno::EIO),
     };
     node.reset(handles[0]);
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::QueueBanned(QueueId::new(first).unwrap())),
+        "QueueBanned must arrive before WatchFired on a banned queue"
+    );
     assert_eq!(events.recv(), Ok(failed(1)));
     destroy_queue(&mut session, second).unwrap();
     assert_eq!(events.recv(), Ok(failed(2)), "xe kills what it destroys");
@@ -186,5 +191,68 @@ fn the_end_of_a_session_ends_its_watches_and_timelines() {
     assert!(
         events.recv().is_err(),
         "every thread is gone, with its events"
+    );
+}
+
+#[test]
+fn user_fence_watch_on_banned_queue_emits_queue_banned_before_watch_fired() {
+    let (node, mut session, events) = session_with_events();
+    let object = create(&mut session);
+    let vm = create_vm(&mut session, 0);
+    let queue = create_queue(&mut session, vm);
+    let host_handle = *node.state().queues.last().unwrap();
+    let queue_id = QueueId::new(queue).unwrap();
+
+    run_expecting_done(
+        &mut session,
+        SessionRequest::Watch(Watch {
+            watch: WatchId(9),
+            object: ObjectId::new(object).unwrap(),
+            offset: 8,
+            value: 1,
+            mask: u64::MAX,
+            compare: Compare::Equal,
+            queue: Some(queue_id),
+        }),
+    );
+
+    node.reset(host_handle);
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::QueueBanned(queue_id)),
+        "QueueBanned must precede WatchFired on a banned queue"
+    );
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::WatchFired {
+            watch: WatchId(9),
+            result: Err(Errno::EIO),
+        })
+    );
+}
+
+#[test]
+fn watch_queue_start_on_already_banned_queue_emits_queue_banned_once() {
+    let (node, mut session, events) = session_with_events();
+    let vm = create_vm(&mut session, 0);
+    let queue = create_queue(&mut session, vm);
+    let host_handle = *node.state().queues.last().unwrap();
+    let queue_id = QueueId::new(queue).unwrap();
+
+    node.reset(host_handle);
+    assert!(matches!(
+        session.run(queue_watch(1, queue)),
+        Err(CallError::Refused(Errno::EIO))
+    ));
+    assert_eq!(events.recv(), Ok(SessionEvent::QueueBanned(queue_id)));
+
+    assert!(matches!(
+        session.run(queue_watch(2, queue)),
+        Err(CallError::Refused(Errno::EIO))
+    ));
+    drop(session);
+    assert!(
+        events.recv().is_err(),
+        "repeated start_queue on an already banned queue must not emit a duplicate QueueBanned"
     );
 }

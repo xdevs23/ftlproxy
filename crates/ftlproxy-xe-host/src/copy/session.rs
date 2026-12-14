@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ftlproxy_core::walk::{Signal, Syncs};
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure, ObjectHandle, Part};
-use ftlproxy_host_driver::{Node, call, page_size};
+use ftlproxy_host_driver::{HostDriver, Node, call, page_size};
 use ftlproxy_uapi::drm::{
     DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DrmSyncobjTimelineWait, SYNCOBJ_WAIT_NO_DEADLINE,
 };
@@ -20,9 +20,9 @@ use super::device::{CopyVm, ExecQueue, Timeline, copy_engine};
 use super::places::Places;
 use super::staging::Staging;
 use super::{BATCH_ALIGN, CopyError, PIECE, STAGING_LEN, STAGING_VA};
+use crate::XeHost;
 use crate::bind::{BindReturn, ObjectOp, bind, bind_objects};
 use crate::commands::MEM_COPY_PAGE;
-use crate::queue;
 use crate::quirk::MemCopyFacts;
 
 pub(super) struct CopySession {
@@ -229,14 +229,9 @@ impl CopySession {
             }
         }
         .map_err(CopyError::Wait)?;
-        let banned = queue::banned(self.queue.id, |cmd, ban| {
-            // SAFETY: the ioctl is the only way to the ban property of a queue, and the struct is
-            // the one of the command. xe reads no extension (`xe_exec_queue_get_property_ioctl`
-            // in `xe_exec_queue.c` of Linux 7.2.9), and the rest are an id, a property and the
-            // value that it returns, so the kernel follows no pointer.
-            unsafe { call(self.node(), cmd, ban) }
-        })
-        .map_err(CopyError::ReadBan)?;
+        let banned = XeHost
+            .queue_banned(self.node(), self.queue.id)
+            .map_err(CopyError::ReadBan)?;
         if banned {
             return Err(CopyError::Banned);
         }

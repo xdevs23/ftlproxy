@@ -734,6 +734,9 @@ impl FakeNode {
             DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY => {
                 self.update(args, |state, get: &mut DrmXeExecQueueGetProperty| {
                     assert_eq!(get.property, DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN);
+                    if !state.queues.contains(&get.exec_queue_id) {
+                        return Err(Errno::ENOENT);
+                    }
                     get.value = u64::from(state.reset.contains(&get.exec_queue_id));
                     Ok(())
                 })

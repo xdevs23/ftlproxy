@@ -597,6 +597,12 @@ fn session_events(
                 rings.shared.post(Some(&event), generation, &rings.events);
             }
         }
+        SessionEvent::QueueBanned(queue) => {
+            if session_open.load(Ordering::Acquire) && thread.upgrade().is_some() {
+                let event = Event::QueueBanned { session: id, queue };
+                rings.shared.post(Some(&event), generation, &rings.events);
+            }
+        }
         SessionEvent::TimelineSignalled { timeline, point } => {
             if session_open.load(Ordering::Acquire)
                 && thread.upgrade().is_some()

@@ -158,6 +158,7 @@ impl Backend for Host {
         let executed = Executed {
             called,
             fence: None,
+            banned_queue: None,
         };
         Reply::Called(executed).encode(id, &mut self.reply).unwrap();
         assert!(
@@ -317,6 +318,14 @@ impl File for Empty {
 
     fn queue(&mut self, _: QueueId) -> Result<Queue, Errno> {
         Err(Errno::ENOENT)
+    }
+
+    fn queue_banned(&mut self, _: QueueId) -> Result<bool, Errno> {
+        Err(Errno::ENOENT)
+    }
+
+    fn ban_queue(&mut self, _: QueueId) {
+        unreachable!("a query bans no queue")
     }
 
     fn reserve_queue(&mut self) -> Result<(), Errno> {

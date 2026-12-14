@@ -9,7 +9,7 @@ use super::{
     userspace_errno,
 };
 use crate::frame::{encode, split};
-use crate::session::{Fence, WatchId};
+use crate::session::{Fence, QueueId, WatchId};
 use crate::{Buffer, DisplayToken, Errno, OutOfMemory, RequestId, SessionId, WireError};
 
 /// A message from the backend that is not the reply to a request.
@@ -57,6 +57,13 @@ pub enum Event {
         /// The timeline point that signalled.
         point: u64,
     },
+    /// A queue of a session has been banned by the host driver and will not run further work.
+    QueueBanned {
+        /// The session.
+        session: SessionId,
+        /// The banned queue.
+        queue: QueueId,
+    },
 }
 
 /// What the host lost.
@@ -82,6 +89,7 @@ pub const EVENT_LEN: usize = longest(&[
     size_of::<SessionWatchFiredBody>(),
     size_of::<SessionBody>(),
     size_of::<DisplayTimelinePointBody>(),
+    size_of::<SessionQueueBody>(),
 ]);
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -105,6 +113,13 @@ struct SessionWatchFiredBody {
     session: u32,
     watch: u32,
     errno: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct SessionQueueBody {
+    session: u32,
+    queue: u32,
 }
 
 impl Event {
@@ -162,6 +177,13 @@ impl Event {
                 request,
                 out,
             ),
+            Event::QueueBanned { session, queue } => {
+                let body = SessionQueueBody {
+                    session: session.0,
+                    queue: queue.get(),
+                };
+                encode(out, Kind::SessionQueueBanned, request, &[body.as_bytes()])
+            }
         }
     }
 
@@ -206,6 +228,13 @@ impl Event {
                     session,
                     token,
                     point,
+                }
+            }
+            Kind::SessionQueueBanned => {
+                let body: SessionQueueBody = payload.head()?;
+                Event::QueueBanned {
+                    session: SessionId(body.session),
+                    queue: QueueId::read(body.queue)?,
                 }
             }
             other => return Err(WireError::UnexpectedKind(other as u16)),

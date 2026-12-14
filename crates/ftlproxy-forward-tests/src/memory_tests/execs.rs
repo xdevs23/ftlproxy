@@ -7,7 +7,7 @@ use ftlproxy_guest::{Submitted, Wait};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::session::Fence;
 use ftlproxy_wire::{Errno, SessionId};
-use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY};
+use ftlproxy_xe::nr::{EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, EXEC_QUEUE_GET_PROPERTY};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{POINT, QUEUE, Setup, queue_id, sync};
@@ -165,4 +165,108 @@ fn an_exec_that_signals_without_a_point_fails() {
     assert_eq!(setup.exec(queue, 1, &[signal]), Err(Errno::EIO));
     assert_eq!(setup.file.signalled, []);
     setup.exec(queue, 1, &[]).unwrap();
+}
+
+#[test]
+fn exec_queue_get_property_ban_is_served_locally_without_backend_rpc() {
+    let mut setup = Setup::new();
+    let vm = setup.vm(0);
+    let queue = setup.queue(vm, 1);
+    let calls = setup.host.sent.len();
+
+    let mut args = DrmXeExecQueueGetProperty {
+        exec_queue_id: queue,
+        property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+        value: 7,
+        ..Default::default()
+    };
+    setup.forward(EXEC_QUEUE_GET_PROPERTY, &mut args).unwrap();
+    assert_eq!(args.value, 0);
+
+    assert!(setup.file.banned_queues.insert(queue_id(queue)));
+    setup.forward(EXEC_QUEUE_GET_PROPERTY, &mut args).unwrap();
+    assert_eq!(args.value, 1);
+
+    for unknown in [0, queue + 1] {
+        for property in [
+            DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN + 1,
+        ] {
+            let mut missing = DrmXeExecQueueGetProperty {
+                exec_queue_id: unknown,
+                property,
+                ..Default::default()
+            };
+            assert_eq!(
+                setup.forward(EXEC_QUEUE_GET_PROPERTY, &mut missing),
+                Err(Errno::ENOENT)
+            );
+        }
+    }
+
+    for mut invalid in [
+        DrmXeExecQueueGetProperty {
+            exec_queue_id: queue,
+            property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN + 1,
+            ..Default::default()
+        },
+        DrmXeExecQueueGetProperty {
+            extensions: 1,
+            exec_queue_id: queue,
+            property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            ..Default::default()
+        },
+        DrmXeExecQueueGetProperty {
+            exec_queue_id: queue,
+            property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            reserved: [1, 0],
+            ..Default::default()
+        },
+        DrmXeExecQueueGetProperty {
+            exec_queue_id: queue,
+            property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            reserved: [0, 1],
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            setup.forward(EXEC_QUEUE_GET_PROPERTY, &mut invalid),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    assert_eq!(
+        setup.host.sent.len(),
+        calls,
+        "EXEC_QUEUE_GET_PROPERTY must never send a backend RPC"
+    );
+}
+
+#[test]
+fn failed_exec_with_banned_queue_marks_queue_banned_synchronously() {
+    let mut setup = Setup::new();
+    let vm = setup.vm(0);
+    let queue = setup.queue(vm, 1);
+
+    let mut args = DrmXeExecQueueGetProperty {
+        exec_queue_id: queue,
+        property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+        ..Default::default()
+    };
+    setup.forward(EXEC_QUEUE_GET_PROPERTY, &mut args).unwrap();
+    assert_eq!(args.value, 0);
+
+    setup.host.failure = Some(Errno::ECANCELED);
+    setup.host.failing = Some(EXEC);
+    setup.host.banned_queue = Some(queue_id(queue));
+    assert_eq!(setup.exec(queue, 1, &[]), Err(Errno::ECANCELED));
+
+    let calls = setup.host.sent.len();
+    setup.forward(EXEC_QUEUE_GET_PROPERTY, &mut args).unwrap();
+    assert_eq!(args.value, 1);
+    assert_eq!(
+        setup.host.sent.len(),
+        calls,
+        "EXEC_QUEUE_GET_PROPERTY must observe synchronous ban with zero extra RPCs"
+    );
 }

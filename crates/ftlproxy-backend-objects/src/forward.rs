@@ -153,6 +153,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                 args,
             },
             fence: None,
+            banned_queue: None,
         })
     }
 
@@ -236,6 +237,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                 args: args.to_vec(),
             },
             fence: None,
+            banned_queue: None,
         })
     }
 

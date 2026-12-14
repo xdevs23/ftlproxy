@@ -136,6 +136,10 @@ impl QueueId {
     pub(super) fn raw(queue: Option<QueueId>) -> u32 {
         queue.map_or(0, QueueId::get)
     }
+
+    pub(crate) fn read(raw: u32) -> Result<QueueId, WireError> {
+        QueueId::new(raw).ok_or(WireError::Malformed)
+    }
 }
 
 impl TimelineId {

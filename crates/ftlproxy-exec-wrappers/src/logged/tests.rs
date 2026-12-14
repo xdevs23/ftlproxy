@@ -89,6 +89,7 @@ impl Session for DeferredStubSession {
                     args: args.to_vec(),
                 },
                 fence: None,
+                banned_queue: None,
             },
             deferred_bind: Some(DeferredBind::new(move || result)),
         })

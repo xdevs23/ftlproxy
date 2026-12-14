@@ -101,6 +101,7 @@ impl Session for RecordingSession {
                         args,
                     },
                     fence,
+                    banned_queue: None,
                 }))
             }
             SessionRequest::Watch(_) => {

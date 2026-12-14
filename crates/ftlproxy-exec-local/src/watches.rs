@@ -8,11 +8,13 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use ftlproxy_core::driver::Condition;
-use ftlproxy_executor::Events;
+use ftlproxy_executor::{CallError, Events};
 use ftlproxy_host_driver::{HostVendorDriver, Mapped, Node, UserFenceWait, WaitEnd};
 use ftlproxy_thread_join::join;
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::{Compare, SessionEvent, Watch, WatchId};
+use ftlproxy_wire::session::{Compare, QueueId, SessionEvent, Watch, WatchId};
+
+use crate::{BannedQueues, query_queue_banned};
 
 static QUEUE_WATCH_WORD: AtomicU64 = AtomicU64::new(0);
 
@@ -26,6 +28,7 @@ pub(crate) struct Watches<V> {
     vendor: V,
     node: Arc<dyn Node>,
     events: Events,
+    banned: BannedQueues,
     running: HashMap<WatchId, Running>,
     fired: Sender<WatchId>,
     ended: Receiver<WatchId>,
@@ -38,12 +41,18 @@ struct Running {
 }
 
 impl<V: HostVendorDriver> Watches<V> {
-    pub(crate) fn new(vendor: V, node: Arc<dyn Node>, events: Events) -> Watches<V> {
+    pub(crate) fn new(
+        vendor: V,
+        node: Arc<dyn Node>,
+        events: Events,
+        banned: BannedQueues,
+    ) -> Watches<V> {
         let (fired, ended) = mpsc::channel();
         Watches {
             vendor,
             node,
             events,
+            banned,
             running: HashMap::new(),
             fired,
             ended,
@@ -53,7 +62,7 @@ impl<V: HostVendorDriver> Watches<V> {
     pub(crate) fn start(
         &mut self,
         watch: Watch,
-        queue: Option<u32>,
+        queue: Option<(QueueId, u32)>,
         mapping: Arc<dyn Mapped>,
         size: u64,
     ) -> Result<(), Errno> {
@@ -67,22 +76,45 @@ impl<V: HostVendorDriver> Watches<V> {
             compare: watch.compare,
         };
         let addr = mapping.address(offset);
-        let waiting = self.vendor.user_fence_wait(addr, condition, queue)?;
-        self.spawn(watch.watch, waiting, Some(mapping))
+        let host_handle = queue.map(|(_, handle)| handle);
+        let waiting = self.vendor.user_fence_wait(addr, condition, host_handle)?;
+        self.spawn(watch.watch, waiting, Some(mapping), queue)
     }
 
-    pub(crate) fn start_queue(&mut self, watch: WatchId, queue: u32) -> Result<(), Errno> {
+    pub(crate) fn start_queue(
+        &mut self,
+        watch: WatchId,
+        queue: QueueId,
+        host_handle: u32,
+    ) -> Result<(), CallError> {
         let addr = QUEUE_WATCH_WORD.as_ptr().addr() as u64;
-        let waiting = self.vendor.user_fence_wait(addr, NEVER, Some(queue))?;
+        let waiting = self
+            .vendor
+            .user_fence_wait(addr, NEVER, Some(host_handle))?;
         loop {
             // SAFETY: the wait is on the static `u64`. It is disarmed, so it looks once.
             match unsafe { waiting.wait(&*self.node) } {
                 WaitEnd::Woken => {}
                 WaitEnd::Disarmed | WaitEnd::Met => break,
-                WaitEnd::QueueEnded(errno) | WaitEnd::Failed(errno) => return Err(errno),
+                WaitEnd::QueueEnded(errno) => {
+                    if !self.banned.is_banned(queue) {
+                        let banned = query_queue_banned(
+                            |node, handle| self.vendor.queue_banned(node, handle),
+                            &*self.node,
+                            host_handle,
+                        )
+                        .map_err(|_| CallError::Lost)?;
+                        if banned {
+                            self.banned.emit_if_open(queue, &self.events);
+                        }
+                    }
+                    return Err(CallError::Refused(errno));
+                }
+                WaitEnd::Failed(errno) => return Err(CallError::Refused(errno)),
             }
         }
-        self.spawn(watch, waiting, None)
+        self.spawn(watch, waiting, None, Some((queue, host_handle)))
+            .map_err(CallError::Refused)
     }
 
     fn spawn(
@@ -90,6 +122,7 @@ impl<V: HostVendorDriver> Watches<V> {
         id: WatchId,
         waiting: Arc<dyn UserFenceWait>,
         mapping: Option<Arc<dyn Mapped>>,
+        queue: Option<(QueueId, u32)>,
     ) -> Result<(), Errno> {
         while let Ok(ended) = self.ended.try_recv() {
             if let Some(running) = self.running.remove(&ended) {
@@ -101,12 +134,37 @@ impl<V: HostVendorDriver> Watches<V> {
         }
         let (stop, stopped) = mpsc::channel();
         let (node, events, fired) = (self.node.clone(), self.events.clone(), self.fired.clone());
+        let (vendor, banned) = (self.vendor, self.banned.clone());
         let shared = waiting.clone();
         let thread = thread::Builder::new()
             .name(format!("watch {}", id.0))
             .spawn(move || {
                 let _mapping = mapping;
-                if let Some(result) = wait(&*node, &*shared, &stopped) {
+                if let Some(outcome) = wait(&*node, &*shared, &stopped) {
+                    let result = match outcome {
+                        WatchResult::Met => Ok(()),
+                        WatchResult::QueueEnded(errno) => {
+                            if let Some((queue, host_handle)) = queue
+                                && !banned.is_banned(queue)
+                            {
+                                match query_queue_banned(
+                                    |node, handle| vendor.queue_banned(node, handle),
+                                    &*node,
+                                    host_handle,
+                                ) {
+                                    Ok(true) => banned.emit_if_open(queue, &events),
+                                    Ok(false) => {}
+                                    Err(probe_err) => {
+                                        let _session_ended = fired.send(id);
+                                        events(SessionEvent::Lost(probe_err));
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(errno)
+                        }
+                        WatchResult::Failed(errno) => Err(errno),
+                    };
                     let _session_ended = fired.send(id);
                     events(SessionEvent::WatchFired { watch: id, result });
                 }
@@ -149,11 +207,17 @@ impl Running {
     }
 }
 
+enum WatchResult {
+    Met,
+    QueueEnded(Errno),
+    Failed(Errno),
+}
+
 fn wait(
     node: &dyn Node,
     waiting: &dyn UserFenceWait,
     stopped: &Receiver<()>,
-) -> Option<Result<(), Errno>> {
+) -> Option<WatchResult> {
     loop {
         waiting.arm();
         atomic::fence(Ordering::SeqCst);
@@ -164,8 +228,9 @@ fn wait(
         // one.
         match unsafe { waiting.wait(node) } {
             WaitEnd::Woken | WaitEnd::Disarmed => {}
-            WaitEnd::Met => return Some(Ok(())),
-            WaitEnd::QueueEnded(errno) | WaitEnd::Failed(errno) => return Some(Err(errno)),
+            WaitEnd::Met => return Some(WatchResult::Met),
+            WaitEnd::QueueEnded(errno) => return Some(WatchResult::QueueEnded(errno)),
+            WaitEnd::Failed(errno) => return Some(WatchResult::Failed(errno)),
         }
     }
 }

@@ -9,7 +9,7 @@ use ftlproxy_guest::{Backend, Wait, Waits};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::pages::{Entries, PageRun};
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{Executed, Fence, ObjectId, WatchId};
+use ftlproxy_wire::session::{Executed, Fence, ObjectId, QueueId, WatchId};
 use ftlproxy_wire::{Called, Errno, Reply, Request, RequestId, SessionId, SessionObject, ShareId};
 use ftlproxy_xe::nr::GEM_MMAP_OFFSET;
 use ftlproxy_xe::nr::{
@@ -62,6 +62,7 @@ pub(super) struct Host {
     pub(super) failing: Option<u32>,
     pub(super) refuses_hint: Option<Errno>,
     pub(super) pointless: bool,
+    pub(super) banned_queue: Option<QueueId>,
     pub(super) woken: usize,
     request: Vec<u8>,
     reply: Vec<u8>,
@@ -154,6 +155,7 @@ impl Backend for Host {
         let executed = Executed {
             called,
             fence: point,
+            banned_queue: self.banned_queue.filter(|_| result.is_err()),
         };
         Reply::Called(executed).encode(id, &mut self.reply).unwrap();
         Ok(Reply::decode(&mut self.reply).unwrap().1)

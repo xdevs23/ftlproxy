@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
 //! The implementation of [`Driver`] for [`Xe`]: the ioctls that the guest forwards, the guest
-//! rewrites of xe query data, `GEM_MMAP_OFFSET` and `WAIT_USER_FENCE`, which the guest handles
-//! itself, and the objects for the memory of userptr binds.
+//! rewrites of xe query data, `GEM_MMAP_OFFSET`, `WAIT_USER_FENCE` and `EXEC_QUEUE_GET_PROPERTY`,
+//! which the guest handles itself, and the objects for the memory of userptr binds.
 
 use ftlproxy_core::driver::{Create, Driver, DriverState, FOREVER, GuestServices, Rewrite};
 use ftlproxy_core::rewrite::ClockId;
 use ftlproxy_core::walk::Operation;
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::{
-    DRM_XE_DEVICE_QUERY_ENGINE_CYCLES, DRM_XE_DEVICE_QUERY_MEM_REGIONS, DRM_XE_GEM_CPU_CACHING_WB,
-    DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION, DRM_XE_UFENCE_WAIT_FLAG_ABSTIME, DrmXeGemCreate,
-    DrmXeGemMmapOffset, DrmXeWaitUserFence, XE_IOCTLS,
+    DRM_XE_DEVICE_QUERY_ENGINE_CYCLES, DRM_XE_DEVICE_QUERY_MEM_REGIONS,
+    DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN, DRM_XE_GEM_CPU_CACHING_WB,
+    DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION, DRM_XE_UFENCE_WAIT_FLAG_ABSTIME,
+    DrmXeExecQueueGetProperty, DrmXeGemCreate, DrmXeGemMmapOffset, DrmXeWaitUserFence, XE_IOCTLS,
 };
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{ObjectId, QueueId};
@@ -44,7 +45,6 @@ pub(crate) const FORWARDED: &[u32] = &[
     VM_BIND,
     EXEC_QUEUE_CREATE,
     EXEC_QUEUE_DESTROY,
-    EXEC_QUEUE_GET_PROPERTY,
     EXEC,
 ];
 
@@ -63,6 +63,22 @@ fn mmap_offset(args: &mut DrmXeGemMmapOffset, guest: &mut dyn GuestServices) -> 
         return Err(Errno::EINVAL);
     }
     args.offset = guest.mmap_offset(args.handle)?;
+    Ok(())
+}
+
+fn exec_queue_get_property(
+    args: &mut DrmXeExecQueueGetProperty,
+    guest: &mut dyn GuestServices,
+) -> Result<(), Errno> {
+    if args.extensions != 0 || args.reserved != [0; 2] {
+        return Err(Errno::EINVAL);
+    }
+    let queue = QueueId::new(args.exec_queue_id).ok_or(Errno::ENOENT)?;
+    let banned = guest.queue_banned(queue)?;
+    if args.property != DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN {
+        return Err(Errno::EINVAL);
+    }
+    args.value = u64::from(banned);
     Ok(())
 }
 
@@ -189,6 +205,9 @@ impl Driver for Xe {
         match nr {
             GEM_MMAP_OFFSET => Some(run_on_copy(args, |args| mmap_offset(args, guest))),
             WAIT_USER_FENCE => Some(run_on_copy(args, |args| wait_user_fence(args, guest))),
+            EXEC_QUEUE_GET_PROPERTY => Some(run_on_copy(args, |args| {
+                exec_queue_get_property(args, guest)
+            })),
             _ => None,
         }
     }

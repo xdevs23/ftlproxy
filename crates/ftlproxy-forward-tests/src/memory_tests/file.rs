@@ -2,7 +2,7 @@
 
 use core::ops::Deref;
 use std::cell::{RefCell, RefMut};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 
 use ftlproxy_core::driver::DriverState;
@@ -108,6 +108,7 @@ pub(super) struct GuestFile {
     pub(super) waited: Vec<(u32, Option<u64>)>,
     pub(super) pending: BTreeMap<u32, Fence>,
     pub(super) queues: BTreeMap<QueueId, Queue>,
+    pub(super) banned_queues: BTreeSet<QueueId>,
     room: bool,
     pub(super) idled: Vec<QueueId>,
     pub(super) removed: Vec<QueueId>,
@@ -277,6 +278,19 @@ impl File for GuestFile {
         self.queues.get(&queue).copied().ok_or(Errno::ENOENT)
     }
 
+    fn queue_banned(&mut self, queue: QueueId) -> Result<bool, Errno> {
+        if !self.queues.contains_key(&queue) {
+            return Err(Errno::ENOENT);
+        }
+        Ok(self.banned_queues.contains(&queue))
+    }
+
+    fn ban_queue(&mut self, queue: QueueId) {
+        if self.queues.contains_key(&queue) {
+            let _already_banned = self.banned_queues.insert(queue);
+        }
+    }
+
     fn reserve_queue(&mut self) -> Result<(), Errno> {
         self.room = true;
         Ok(())
@@ -298,6 +312,7 @@ impl File for GuestFile {
 
     fn remove_queue(&mut self, queue: QueueId) {
         let _absent_queue_is_a_no_op_as_in_the_guest_module = self.queues.remove(&queue);
+        let _removed_ban = self.banned_queues.remove(&queue);
         self.removed.push(queue);
     }
 

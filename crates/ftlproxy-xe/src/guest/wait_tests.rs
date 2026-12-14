@@ -14,6 +14,7 @@ use super::*;
 #[derive(Debug, PartialEq, Eq)]
 enum Asked {
     CheckQueue(QueueId),
+    QueueBanned(QueueId),
     Clock(ClockId),
     Ticks {
         timeout: i64,
@@ -29,6 +30,7 @@ enum Asked {
 
 struct Recording {
     queues: Vec<QueueId>,
+    banned: Vec<QueueId>,
     waited: Result<(), Errno>,
     now: u64,
     asked: Vec<Asked>,
@@ -42,6 +44,7 @@ impl Recording {
     fn new(queues: &[QueueId]) -> Recording {
         Recording {
             queues: queues.to_vec(),
+            banned: Vec::new(),
             waited: Ok(()),
             now: 0,
             asked: Vec::new(),
@@ -60,6 +63,14 @@ impl GuestServices for Recording {
             .contains(&queue)
             .then_some(())
             .ok_or(Errno::ENOENT)
+    }
+
+    fn queue_banned(&mut self, queue: QueueId) -> Result<bool, Errno> {
+        self.asked.push(Asked::QueueBanned(queue));
+        if !self.queues.contains(&queue) {
+            return Err(Errno::ENOENT);
+        }
+        Ok(self.banned.contains(&queue))
     }
 
     fn clock(&mut self, clock: ClockId) -> Result<u64, Errno> {
@@ -246,4 +257,105 @@ fn arguments_that_xe_refuses_fail_before_the_lookup_of_the_queue() {
         assert_eq!(wait_user_fence(&mut args, &mut guest), Err(Errno::EINVAL));
         assert_eq!(guest.asked, []);
     }
+}
+
+#[test]
+fn exec_queue_get_property_ban_reads_guest_state_and_validates_fields() {
+    assert!(!Xe.forwards(EXEC_QUEUE_GET_PROPERTY));
+    let mut guest = Recording::new(&[queue(3), queue(4)]);
+    guest.banned.push(queue(4));
+
+    let mut healthy = DrmXeExecQueueGetProperty {
+        exec_queue_id: 3,
+        property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+        value: 99,
+        ..Default::default()
+    };
+    assert_eq!(
+        Xe.local(EXEC_QUEUE_GET_PROPERTY, healthy.as_mut_bytes(), &mut guest),
+        Some(Ok(()))
+    );
+    assert_eq!(healthy.value, 0);
+
+    let mut banned = DrmXeExecQueueGetProperty {
+        exec_queue_id: 4,
+        property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+        ..Default::default()
+    };
+    assert_eq!(
+        Xe.local(EXEC_QUEUE_GET_PROPERTY, banned.as_mut_bytes(), &mut guest),
+        Some(Ok(()))
+    );
+    assert_eq!(banned.value, 1);
+
+    for unknown in [0, 5] {
+        for property in [
+            DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN + 1,
+        ] {
+            let mut args = DrmXeExecQueueGetProperty {
+                exec_queue_id: unknown,
+                property,
+                ..Default::default()
+            };
+            assert_eq!(
+                Xe.local(EXEC_QUEUE_GET_PROPERTY, args.as_mut_bytes(), &mut guest),
+                Some(Err(Errno::ENOENT))
+            );
+        }
+    }
+
+    assert_eq!(
+        guest.asked,
+        [
+            Asked::QueueBanned(queue(3)),
+            Asked::QueueBanned(queue(4)),
+            Asked::QueueBanned(queue(5)),
+            Asked::QueueBanned(queue(5)),
+        ]
+    );
+    guest.asked.clear();
+
+    let mut bad_property = DrmXeExecQueueGetProperty {
+        exec_queue_id: 3,
+        property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN + 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        Xe.local(
+            EXEC_QUEUE_GET_PROPERTY,
+            bad_property.as_mut_bytes(),
+            &mut guest
+        ),
+        Some(Err(Errno::EINVAL))
+    );
+    assert_eq!(guest.asked, [Asked::QueueBanned(queue(3))]);
+    guest.asked.clear();
+
+    for mut invalid in [
+        DrmXeExecQueueGetProperty {
+            extensions: 1,
+            exec_queue_id: 5,
+            property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            ..Default::default()
+        },
+        DrmXeExecQueueGetProperty {
+            exec_queue_id: 5,
+            property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            reserved: [1, 0],
+            ..Default::default()
+        },
+        DrmXeExecQueueGetProperty {
+            exec_queue_id: 5,
+            property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+            reserved: [0, 1],
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            Xe.local(EXEC_QUEUE_GET_PROPERTY, invalid.as_mut_bytes(), &mut guest),
+            Some(Err(Errno::EINVAL))
+        );
+    }
+    assert_eq!(guest.asked, []);
 }

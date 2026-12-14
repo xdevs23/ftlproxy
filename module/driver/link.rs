@@ -92,6 +92,7 @@ struct State {
 pub(crate) struct SessionQueue {
     queue: WalkQueue,
     track: Track,
+    banned: bool,
 }
 
 pub(crate) type QueueRoom = RBTreeNodeReservation<(SessionId, QueueId), SessionQueue>;
@@ -477,6 +478,17 @@ impl Link {
         found.map(|found| found.queue)
     }
 
+    pub(crate) fn queue_banned(&self, session: SessionId, queue: QueueId) -> Result<bool, Errno> {
+        let state = self.state.lock();
+        state.sessions.check(session)?;
+        let found = state.session_queues.get(&(session, queue));
+        found.map(|found| found.banned).ok_or(Errno::ENOENT)
+    }
+
+    pub(crate) fn ban_queue(&self, session: SessionId, queue: QueueId) {
+        self.state.lock().ban_queue(session, queue);
+    }
+
     pub(crate) fn add_queue(
         &self,
         session: SessionId,
@@ -489,7 +501,11 @@ impl Link {
         if state.sessions.check(session).is_err() {
             track.end(Errno::ECANCELED);
         }
-        let added = SessionQueue { queue, track };
+        let added = SessionQueue {
+            queue,
+            track,
+            banned: false,
+        };
         state
             .session_queues
             .insert(room.into_node((session, id), added));
@@ -998,6 +1014,7 @@ impl Link {
                         token,
                         point,
                     }) => state.display_watches.signal(session, token, point),
+                    Ok(Event::QueueBanned { session, queue }) => state.ban_queue(session, queue),
                     Err(broken) => self.warn(format_args!("an event does not decode: {broken:?}")),
                 },
                 None => self.warn(format_args!("an event of {written} bytes does not fit")),
@@ -1065,6 +1082,12 @@ impl State {
         let surplus = registered.acks.len().saturating_sub(needed);
         registered.acks.truncate(needed.min(registered.acks.len()));
         self.prepared = self.prepared.saturating_sub(surplus);
+    }
+
+    fn ban_queue(&mut self, session: SessionId, queue: QueueId) {
+        if let Some(found) = self.session_queues.get_mut(&(session, queue)) {
+            found.banned = true;
+        }
     }
 
     fn end(&mut self, ends: impl Fn(SessionId) -> bool) {

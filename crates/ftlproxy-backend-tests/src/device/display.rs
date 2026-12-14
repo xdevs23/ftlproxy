@@ -287,6 +287,7 @@ impl Session for DisplayFakeSession {
                         args,
                     },
                     fence: None,
+                    banned_queue: None,
                 }))
             }
             SessionRequest::Write(changes) => {

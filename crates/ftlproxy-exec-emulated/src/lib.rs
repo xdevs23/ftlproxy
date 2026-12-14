@@ -155,6 +155,7 @@ impl<R: Registry + Send> Session for EmulatedSession<R> {
                     Some(called) => Ok(SessionReply::Executed(Executed {
                         called,
                         fence: None,
+                        banned_queue: None,
                     })),
                     None => self.replay.run(request),
                 }
@@ -209,6 +210,7 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
         Ok(Executed {
             called,
             fence: None,
+            banned_queue: None,
         })
     }
 

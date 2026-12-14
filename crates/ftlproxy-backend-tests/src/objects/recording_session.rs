@@ -96,7 +96,11 @@ impl Session for RecordingSession {
                     result: Ok(Vec::new()),
                     args,
                 };
-                Ok(SessionReply::Executed(Executed { called, fence }))
+                Ok(SessionReply::Executed(Executed {
+                    called,
+                    fence,
+                    banned_queue: None,
+                }))
             }
             SessionRequest::Write(changes) => {
                 let changes = changes.iter().map(|change| {

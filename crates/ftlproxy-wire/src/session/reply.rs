@@ -37,6 +37,8 @@ pub struct Executed<B> {
     /// The point that the work the call submitted signals when it completes, if it submitted
     /// work to a queue with a timeline.
     pub fence: Option<Fence>,
+    /// The queue that was found banned when the call failed, if any.
+    pub banned_queue: Option<QueueId>,
 }
 
 /// A point on the timeline of a queue. Points start at 1.
@@ -71,6 +73,8 @@ pub enum SessionEvent {
         /// The point that signalled.
         point: u64,
     },
+    /// The queue has been banned by the host driver and will not run further work.
+    QueueBanned(QueueId),
 }
 
 /// A frame from the host service on a session stream.
@@ -88,7 +92,7 @@ struct ExecutedBody {
     errno: u32,
     args_len: u32,
     queue: u32,
-    reserved: u32,
+    banned_queue: u32,
     point: u64,
 }
 
@@ -111,6 +115,12 @@ struct WatchFiredBody {
 #[repr(C)]
 struct TimelineIdBody {
     timeline: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct QueueIdBody {
+    queue: u32,
 }
 
 impl Fence {
@@ -139,7 +149,7 @@ impl<B: AsRef<[u8]>> Executed<B> {
             errno,
             args_len: len32(args.len())?,
             queue: QueueId::raw(self.fence.map(|fence| fence.queue)),
-            reserved: 0,
+            banned_queue: QueueId::raw(self.banned_queue),
             point: self.fence.map_or(0, |fence| fence.point.get()),
         };
         encode(out, kind, request, &[body.as_bytes(), args, segments])
@@ -149,13 +159,11 @@ impl<B: AsRef<[u8]>> Executed<B> {
 impl<'a> Executed<&'a mut [u8]> {
     pub(crate) fn read(payload: &mut Payload<'a>) -> Result<Self, WireError> {
         let body: ExecutedBody = payload.head()?;
-        if body.reserved != 0 {
-            return Err(WireError::Malformed);
-        }
         let fence = match (body.queue, body.point) {
             (0, 0) => None,
             (queue, point) => Some(Fence::read(queue, point)?),
         };
+        let banned_queue = QueueId::new(body.banned_queue);
         let args = payload.bytes(body.args_len as usize)?;
         let result = match body.errno {
             0 => Ok(payload.rest()),
@@ -164,6 +172,7 @@ impl<'a> Executed<&'a mut [u8]> {
         Ok(Executed {
             called: Called { result, args },
             fence,
+            banned_queue,
         })
     }
 
@@ -173,6 +182,7 @@ impl<'a> Executed<&'a mut [u8]> {
         Executed {
             called: self.called.into_owned(),
             fence: self.fence,
+            banned_queue: self.banned_queue,
         }
     }
 }
@@ -209,6 +219,10 @@ impl<B: AsRef<[u8]>> FromHost<B> {
             }
             FromHost::Event(SessionEvent::TimelineSignalled { timeline, point }) => {
                 TimelinePointBody::encode(*timeline, *point, Kind::TimelineSignalled, event, out)
+            }
+            FromHost::Event(SessionEvent::QueueBanned(queue)) => {
+                let body = QueueIdBody { queue: queue.get() };
+                encode(out, Kind::QueueBanned, event, &[body.as_bytes()])
             }
         }
     }
@@ -285,6 +299,10 @@ impl<'a> FromHost<&'a mut [u8]> {
             Kind::TimelineSignalled => {
                 let (timeline, point) = TimelinePointBody::read(&mut payload)?;
                 FromHost::Event(SessionEvent::TimelineSignalled { timeline, point })
+            }
+            Kind::QueueBanned => {
+                let queue = QueueId::read(payload.head::<QueueIdBody>()?.queue)?;
+                FromHost::Event(SessionEvent::QueueBanned(queue))
             }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };

@@ -124,6 +124,7 @@ fn bind_worker_drain_blocks_until_in_flight_bind_completes() {
                 args: Vec::new(),
             },
             fence: None,
+            banned_queue: None,
         },
         bind,
     });

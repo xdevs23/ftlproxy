@@ -479,7 +479,8 @@ fn record_list_exec_translates_waits_injects_timeline_signal_and_returns_union_s
         SessionEvent::FenceSignalled(f) => (f.queue.get(), f.point.get()),
         SessionEvent::Lost(_)
         | SessionEvent::WatchFired { .. }
-        | SessionEvent::TimelineSignalled { .. } => (0, 0),
+        | SessionEvent::TimelineSignalled { .. }
+        | SessionEvent::QueueBanned(_) => (0, 0),
     });
     assert_eq!(
         got,

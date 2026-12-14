@@ -500,6 +500,7 @@ fn guest_event(id: SessionId, event: SessionEvent, display: &DisplayExports) -> 
                 point,
             })
         }
+        SessionEvent::QueueBanned(queue) => Some(Event::QueueBanned { session: id, queue }),
     }
 }
 

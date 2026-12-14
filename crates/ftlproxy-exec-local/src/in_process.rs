@@ -64,7 +64,10 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
             return Err(CallError::Lost);
         }
         let state = &self.state;
-        let queue = (watch.queue.map(|queue| state.queue_handle(queue))).transpose()?;
+        let queue = watch
+            .queue
+            .map(|id| state.queue_handle(id).map(|handle| (id, handle)))
+            .transpose()?;
         let mapping = Arc::new(ProcessMapping {
             memory: memory.memory,
             offset: memory.offset,

@@ -93,6 +93,8 @@ pub(crate) enum Kind {
     SignalTimeline = 67,
     WatchTimeline = 68,
     TimelineSignalled = 69,
+    QueueBanned = 70,
+    SessionQueueBanned = 71,
 }
 
 impl Kind {

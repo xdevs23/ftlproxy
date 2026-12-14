@@ -6,8 +6,8 @@ use std::io::{self, Read};
 use std::num::NonZeroU64;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ftlproxy_core::walk::{Completion, VmRef};
 use ftlproxy_exec_objects::{Copier, Objects, SessionLog, Table};
@@ -18,9 +18,11 @@ use ftlproxy_executor::{
 use ftlproxy_host_driver::device_file::drm_version;
 use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor, syncobj};
 use ftlproxy_log::{Event, Log};
+use ftlproxy_mutex_lock::lock;
 use ftlproxy_uapi::drm::DrmGemClose;
 use ftlproxy_wire::session::{
-    ExportId, Fence, ObjectId, QueueId, SessionReply, SessionRequest, SessionVm, TimelineId, VmId,
+    ExportId, Fence, ObjectId, QueueId, SessionEvent, SessionReply, SessionRequest, SessionVm,
+    TimelineId, VmId,
 };
 use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
 use rustix::fs::{Mode, OFlags};
@@ -222,8 +224,49 @@ pub struct LocalSession<V: HostVendorDriver> {
     log: Option<Arc<Log>>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct BannedQueues(Arc<Mutex<HashMap<QueueId, bool>>>);
+
+impl BannedQueues {
+    pub(crate) fn register(&self, queue: QueueId) {
+        let _fresh_queue = lock(&self.0).insert(queue, false);
+    }
+
+    pub(crate) fn remove(&self, queue: QueueId) {
+        let _removed_ban = lock(&self.0).remove(&queue);
+    }
+
+    pub(crate) fn is_banned(&self, queue: QueueId) -> bool {
+        lock(&self.0).get(&queue).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn emit_if_open(&self, queue: QueueId, events: &Events) {
+        let mut queues = lock(&self.0);
+        if let Some(banned) = queues.get_mut(&queue)
+            && !*banned
+        {
+            *banned = true;
+            events(SessionEvent::QueueBanned(queue));
+        }
+    }
+}
+
+pub(crate) fn query_queue_banned(
+    check: impl FnOnce(&dyn Node, u32) -> Result<bool, Errno>,
+    node: &dyn Node,
+    handle: u32,
+) -> Result<bool, Errno> {
+    match check(node, handle) {
+        Ok(banned) => Ok(banned),
+        Err(Errno::EOPNOTSUPP | Errno::ENOENT) => Ok(false),
+        Err(errno) => Err(errno),
+    }
+}
+
 struct SessionState {
     node: Arc<dyn Node>,
+    events: Events,
+    banned: BannedQueues,
     objects: Objects,
     vms: HashMap<SessionVm, Completion>,
     queues: Table<Queue>,
@@ -243,6 +286,7 @@ impl SessionState {
         vendor: V,
         node: Arc<dyn Node>,
         events: Events,
+        banned: BannedQueues,
         log: Option<SessionLog>,
         page: NonZeroU64,
         timelines: Arc<Timelines>,
@@ -250,8 +294,18 @@ impl SessionState {
         let engine_node = node.clone();
         let copier = Copier::new(move || vendor.copy_engine(&engine_node), log);
         let file_vm = vendor.file_vm();
+        let queue_banned =
+            Arc::new(move |node: &dyn Node, handle: u32| vendor.queue_banned(node, handle));
         SessionState {
-            fences: Fences::new(node.clone(), events, timelines),
+            fences: Fences::new(
+                node.clone(),
+                events.clone(),
+                timelines,
+                banned.clone(),
+                queue_banned,
+            ),
+            events,
+            banned,
             objects: Objects::new(copier),
             memory: BoundMemory::new(vendor, node.clone()),
             node,
@@ -294,12 +348,14 @@ impl SessionState {
     fn add_queue(&mut self, handle: u32, vm: VmRef) -> Result<QueueId, Errno> {
         let vm = vm.session_vm().ok_or(Errno::EIO)?;
         let completion = *self.vms.get(&vm).ok_or(Errno::EIO)?;
-        let id = self.queues.insert(Queue { handle, completion })?;
-        Ok(QueueId(id))
+        let id = QueueId(self.queues.insert(Queue { handle, completion })?);
+        self.banned.register(id);
+        Ok(id)
     }
 
     fn close_queue(&mut self, queue: QueueId) -> Result<(), Errno> {
         let _closed_queue = self.queues.remove(queue.get());
+        self.banned.remove(queue);
         self.fences.remove(queue)
     }
 
@@ -393,11 +449,20 @@ impl<V: HostVendorDriver> LocalSession<V> {
         SessionTables { exports, timelines }: SessionTables,
     ) -> LocalSession<V> {
         let copier_log = (log.clone()).map(|log| SessionLog { log, session: id });
+        let banned = BannedQueues::default();
         LocalSession {
             id,
             vendor,
-            watches: Watches::new(vendor, node.clone(), events.clone()),
-            state: SessionState::new(vendor, node, events, copier_log, page, timelines.clone()),
+            watches: Watches::new(vendor, node.clone(), events.clone(), banned.clone()),
+            state: SessionState::new(
+                vendor,
+                node,
+                events,
+                banned,
+                copier_log,
+                page,
+                timelines.clone(),
+            ),
             file,
             exports,
             timelines,
@@ -484,14 +549,18 @@ impl<V: HostVendorDriver> LocalSession<V> {
                 SessionReply::Changes(state.objects.read_changed(node, ranges)?)
             }
             SessionRequest::Watch(watch) => {
-                let queue = (watch.queue.map(|queue| state.queue_handle(queue))).transpose()?;
+                let queue = watch
+                    .queue
+                    .map(|id| state.queue_handle(id).map(|handle| (id, handle)))
+                    .transpose()?;
                 let (mapping, size) = state.objects.mapping(node, watch.object)?;
                 self.watches.start(watch, queue, mapping, size)?;
                 SessionReply::Done
             }
             SessionRequest::WatchQueue(watch) => {
-                let queue = state.queue_handle(watch.queue)?;
-                self.watches.start_queue(watch.watch, queue)?;
+                let host_handle = state.queue_handle(watch.queue)?;
+                self.watches
+                    .start_queue(watch.watch, watch.queue, host_handle)?;
                 SessionReply::Done
             }
             SessionRequest::CancelWatch { watch } => {

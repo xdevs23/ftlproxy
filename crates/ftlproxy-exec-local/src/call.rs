@@ -16,12 +16,12 @@ use ftlproxy_host_driver::bind::BindCompletion;
 use ftlproxy_host_driver::{HostDriver, HostVendorDriver, Node};
 use ftlproxy_walk::{Counterpart, Reported, walk_each, walk_each_record};
 use ftlproxy_wire::segment::{self, Segments};
-use ftlproxy_wire::session::{Executed, Fence, ObjectId, SessionVm, VmId};
+use ftlproxy_wire::session::{Executed, Fence, ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_wire::{Called, Errno};
 use vm_memory::MmapRegion;
 use zerocopy::{FromBytes, IntoBytes};
 
-use super::{SessionState, host_buffer, queue_id};
+use super::{SessionState, host_buffer, query_queue_banned, queue_id};
 
 pub(crate) struct MemoryRequest {
     pub(crate) vm: SessionVm,
@@ -90,6 +90,7 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
                     args: request,
                 },
                 fence: None,
+                banned_queue: None,
             },
             deferred_bind: None,
         });
@@ -104,54 +105,36 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
         kept_alive: _kept_alive,
         returning,
         pending,
+        exec_queue,
     } = rebuild(registry, nr, &request, segments, state, runs)?;
     let issued = issue(&*state.node, cmd, &mut returned_args);
-    let (result, fence, deferred_bind) = match (issued, pending, bind_wait) {
-        (Ok(()), Some(Pending::Exec(fence)), _) => {
-            state.fences.submitted(fence).map_err(|_| Stop::Lost)?;
-            (Ok(()), Some(fence), None)
-        }
-        (Ok(()), Some(Pending::Bind(completion)), BindWait::Deferred) => {
-            let node = state.node.clone();
-            let (added, removed) = match memory {
-                Some(memory) => {
-                    let added = memory.runs.into_iter().map(|run| run.memory).collect();
-                    let removed = state.memory.apply(memory.vm, memory.changes);
-                    (added, removed)
-                }
-                None => (Vec::new(), Vec::new()),
-            };
-            let guard = PendingBindGuard::new(state.lost.clone(), added, removed);
-            let deferred = DeferredBind::new(move || {
-                let guard = guard;
-                completion.wait(&*node)?;
-                guard.complete();
-                Ok(())
-            });
-            (Ok(()), None, Some(deferred))
-        }
-        (Ok(()), Some(Pending::Bind(completion)), BindWait::Synchronous) => {
-            let result = completion.wait(&*state.node);
-            if let Some(memory) = memory {
-                if result.is_ok() {
-                    drop(state.memory.apply(memory.vm, memory.changes));
-                } else {
-                    state.memory.retain_unknown(memory.vm, memory.runs);
-                    state.mark_lost();
-                    return Err(Stop::Lost);
-                }
+    let mut banned_queue = None;
+    if issued.is_err()
+        && let Some((queue, host_handle)) = exec_queue
+    {
+        let banned = if state.banned.is_banned(queue) {
+            true
+        } else {
+            let banned = query_queue_banned(
+                |node, handle| registry.queue_banned(node, handle),
+                &*state.node,
+                host_handle,
+            )
+            .map_err(|_| Stop::Lost)?;
+            if banned {
+                state.banned.emit_if_open(queue, &state.events);
             }
-            (result, None, None)
+            banned
+        };
+        if banned {
+            banned_queue = Some(queue);
         }
-        (issued, _, _) => {
-            if let Some(memory) = memory
-                && issued.is_ok()
-            {
-                drop(state.memory.apply(memory.vm, memory.changes));
-            }
-            (issued, None, None)
-        }
-    };
+    }
+    let Settled {
+        result,
+        fence,
+        deferred_bind,
+    } = settle_issued(issued, pending, bind_wait, memory, state)?;
 
     let mut returned = Vec::new();
     let mut collect = Collect {
@@ -172,9 +155,87 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
                 args: returned_args,
             },
             fence,
+            banned_queue,
         },
         deferred_bind,
     })
+}
+
+struct Settled {
+    result: Result<(), Errno>,
+    fence: Option<Fence>,
+    deferred_bind: Option<DeferredBind>,
+}
+
+fn settle_issued(
+    issued: Result<(), Errno>,
+    pending: Option<Pending>,
+    bind_wait: BindWait,
+    memory: Option<MemoryRequest>,
+    state: &mut SessionState,
+) -> Result<Settled, Stop> {
+    match (issued, pending, bind_wait) {
+        (Ok(()), Some(Pending::Exec(fence)), _) => {
+            state.fences.submitted(fence).map_err(|_| Stop::Lost)?;
+            Ok(Settled {
+                result: Ok(()),
+                fence: Some(fence),
+                deferred_bind: None,
+            })
+        }
+        (Ok(()), Some(Pending::Bind(completion)), BindWait::Deferred) => {
+            let node = state.node.clone();
+            let (added, removed) = match memory {
+                Some(memory) => {
+                    let added = memory.runs.into_iter().map(|run| run.memory).collect();
+                    let removed = state.memory.apply(memory.vm, memory.changes);
+                    (added, removed)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            let guard = PendingBindGuard::new(state.lost.clone(), added, removed);
+            let deferred = DeferredBind::new(move || {
+                let guard = guard;
+                completion.wait(&*node)?;
+                guard.complete();
+                Ok(())
+            });
+            Ok(Settled {
+                result: Ok(()),
+                fence: None,
+                deferred_bind: Some(deferred),
+            })
+        }
+        (Ok(()), Some(Pending::Bind(completion)), BindWait::Synchronous) => {
+            let result = completion.wait(&*state.node);
+            if let Some(memory) = memory {
+                if result.is_ok() {
+                    drop(state.memory.apply(memory.vm, memory.changes));
+                } else {
+                    state.memory.retain_unknown(memory.vm, memory.runs);
+                    state.mark_lost();
+                    return Err(Stop::Lost);
+                }
+            }
+            Ok(Settled {
+                result,
+                fence: None,
+                deferred_bind: None,
+            })
+        }
+        (issued, _, _) => {
+            if let Some(memory) = memory
+                && issued.is_ok()
+            {
+                drop(state.memory.apply(memory.vm, memory.changes));
+            }
+            Ok(Settled {
+                result: issued,
+                fence: None,
+                deferred_bind: None,
+            })
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -286,6 +347,7 @@ struct Rebuilt {
     kept_alive: Vec<Vec<u8>>,
     returning: Vec<Vec<u8>>,
     pending: Option<Pending>,
+    exec_queue: Option<(QueueId, u32)>,
 }
 
 fn rebuild<R: HostVendorDriver>(
@@ -307,6 +369,7 @@ fn rebuild<R: HostVendorDriver>(
         kept_alive: Vec::new(),
         returning: Vec::new(),
         pending: None,
+        exec_queue: None,
     };
     let walk = registry
         .ioctl::<Rebuild<'_>>(nr)
@@ -326,6 +389,7 @@ fn rebuild<R: HostVendorDriver>(
         kept_alive: rebuild.kept_alive,
         returning: rebuild.returning,
         pending: rebuild.pending,
+        exec_queue: rebuild.exec_queue,
     })
 }
 
@@ -345,6 +409,7 @@ struct Rebuild<'a> {
     kept_alive: Vec<Vec<u8>>,
     returning: Vec<Vec<u8>>,
     pending: Option<Pending>,
+    exec_queue: Option<(QueueId, u32)>,
 }
 
 impl<'a> Rebuild<'a> {
@@ -371,10 +436,12 @@ impl<'a> Rebuild<'a> {
         let (signal, pending) = match work {
             SubmittedWork::Exec { queue, .. } => {
                 let queue = queue_id(queue)?;
+                let host_handle = self.state.queue_handle(queue)?;
+                self.exec_queue = Some((queue, host_handle));
                 if !self.state.signals_timeline(queue)? {
                     return Ok(None);
                 }
-                let (handle, fence) = self.state.fences.next(queue)?;
+                let (handle, fence) = self.state.fences.next(queue, host_handle)?;
                 let signal = Signal::Timeline {
                     handle,
                     point: fence.point.get(),

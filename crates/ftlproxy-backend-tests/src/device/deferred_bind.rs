@@ -317,6 +317,7 @@ impl DeferredSession {
             executed: Executed {
                 called: Called { result, args: out },
                 fence,
+                banned_queue: None,
             },
             deferred_bind,
         }
@@ -410,6 +411,7 @@ impl InProcess for DeferredSession {
                     args: call.args.to_vec(),
                 },
                 fence: None,
+                banned_queue: None,
             },
             deferred_bind,
         })
@@ -892,6 +894,7 @@ fn synchronous_vm_bind_refusal_returns_ioctl_error_without_losing_session_or_rec
                 ..
             },
             fence: None,
+            banned_queue: None,
         })
     ));
 
@@ -1397,5 +1400,170 @@ fn mirrored_synced_fence_signalled_routes_through_run_session_for_readback() {
     assert_eq!(
         read_back, expected,
         "readback must land in guest RAM before FenceSignalled is delivered"
+    );
+}
+
+#[test]
+fn direct_queue_banned_bypasses_blocked_run_session_in_order_with_fence_signalled() {
+    let executor = DeferredExecutor::default();
+    let query_gate = executor.push_query_gate();
+    let (mut driver, _served) = serve_direct(executor.clone(), None);
+
+    for _ in 0..2 {
+        let event_buf = driver.buffer(64);
+        driver.post(1, &[(event_buf, 64, true)]);
+    }
+
+    let session = driver.open(1);
+    send_query(&mut driver, 2, session);
+    query_gate.entered.recv().unwrap();
+
+    let queue = QueueId(NonZeroU32::MIN);
+    let fence = Fence {
+        queue,
+        point: NonZeroU64::new(7).unwrap(),
+    };
+    executor.fire_event(0, SessionEvent::QueueBanned(queue));
+    executor.fire_event(0, SessionEvent::FenceSignalled(fence));
+
+    let mut banned_frame = driver.used(1);
+    assert_eq!(
+        Event::decode(&mut banned_frame),
+        Ok(Event::QueueBanned { session, queue }),
+        "Direct session must deliver QueueBanned directly before FenceSignalled"
+    );
+    let mut fence_frame = driver.used(1);
+    assert_eq!(
+        Event::decode(&mut fence_frame),
+        Ok(Event::FenceSignalled { session, fence }),
+        "Direct session must deliver FenceSignalled after QueueBanned"
+    );
+
+    query_gate.release.send(()).unwrap();
+    let mut query_frame = driver.used(0);
+    assert!(matches!(reply(&mut query_frame, 2), Reply::Called(_)));
+}
+
+#[test]
+fn mirrored_queue_banned_arrives_directly_before_fence_signalled() {
+    let executor = DeferredExecutor::default();
+    let bind_gate = executor.push_bind_gate(1);
+    let query_gate = executor.push_query_gate();
+    let (mut driver, _served) = serve_mirrored(executor.clone());
+
+    for _ in 0..5 {
+        let event_buf = driver.buffer(64);
+        driver.post(1, &[(event_buf, 64, true)]);
+    }
+
+    let session = driver.open(1);
+    let guest_page = aligned_page(&mut driver);
+    let synced_bo = create_guest_object(&mut driver, 2, session, guest_page);
+    let vm = create_vm(&mut driver, 3, session);
+    send_vm_bind(&mut driver, 4, session, vm, synced_bo, 0x20_0000);
+    bind_gate.entered.recv().unwrap();
+    bind_gate
+        .release
+        .send(BindAction::Complete(Ok(())))
+        .unwrap();
+    let mut bind_frame = driver.used(0);
+    assert!(matches!(reply(&mut bind_frame, 4), Reply::Called(_)));
+
+    let queue = create_queue(&mut driver, 5, session, vm);
+    send_exec(&mut driver, 6, session, queue);
+    let mut exec_frame = driver.used(0);
+    let Reply::Called(Executed {
+        fence: Some(fence), ..
+    }) = reply(&mut exec_frame, 6)
+    else {
+        panic!("XE_EXEC on mirrored syncobj VM must return a fence");
+    };
+
+    executor.set_dirty_read(synced_bo, 0, [0xCD; 8].to_vec());
+
+    send_query(&mut driver, 7, session);
+    query_gate.entered.recv().unwrap();
+
+    executor.fire_event(0, SessionEvent::QueueBanned(fence.queue));
+    executor.fire_event(0, SessionEvent::FenceSignalled(fence));
+
+    let mut banned_frame = driver.used(1);
+    assert_eq!(
+        Event::decode(&mut banned_frame),
+        Ok(Event::QueueBanned {
+            session,
+            queue: fence.queue,
+        }),
+        "Mirrored session must deliver QueueBanned directly before FenceSignalled"
+    );
+    assert_eq!(
+        driver.used_count(1),
+        1,
+        "FenceSignalled must still wait for run_session readback"
+    );
+
+    query_gate.release.send(()).unwrap();
+    let mut query_frame = driver.used(0);
+    assert!(matches!(reply(&mut query_frame, 7), Reply::Called(_)));
+
+    let mut hold_frame = driver.used(1);
+    assert_eq!(Event::decode(&mut hold_frame), Ok(Event::Hold(session)));
+    let mut ack_frame = driver.request(8, &Request::HoldAck(session));
+    assert!(matches!(reply(&mut ack_frame, 8), Reply::Held));
+
+    let mut resume_frame = driver.used(1);
+    assert_eq!(Event::decode(&mut resume_frame), Ok(Event::Resume(session)));
+
+    let mut fence_frame = driver.used(1);
+    assert_eq!(
+        Event::decode(&mut fence_frame),
+        Ok(Event::FenceSignalled { session, fence })
+    );
+}
+
+#[test]
+fn queue_banned_precedes_fence_signalled_across_needs_session_events_transition() {
+    let executor = DeferredExecutor::default();
+    let query_gate = executor.push_query_gate();
+    let (mut driver, _served) = serve_mirrored(executor.clone());
+
+    for _ in 0..2 {
+        let event_buf = driver.buffer(64);
+        driver.post(1, &[(event_buf, 64, true)]);
+    }
+
+    let session = driver.open(1);
+    let guest_page = aligned_page(&mut driver);
+    let synced_bo = create_guest_object(&mut driver, 2, session, guest_page);
+
+    send_query(&mut driver, 3, session);
+    query_gate.entered.recv().unwrap();
+    send_gem_close(&mut driver, 4, session, synced_bo);
+
+    let queue = QueueId(NonZeroU32::MIN);
+    let fence = Fence {
+        queue,
+        point: NonZeroU64::new(1).unwrap(),
+    };
+    executor.fire_event(0, SessionEvent::QueueBanned(queue));
+
+    query_gate.release.send(()).unwrap();
+    let mut query_frame = driver.used(0);
+    assert!(matches!(reply(&mut query_frame, 3), Reply::Called(_)));
+    let mut close_frame = driver.used(0);
+    assert!(matches!(reply(&mut close_frame, 4), Reply::Called(_)));
+
+    executor.fire_event(0, SessionEvent::FenceSignalled(fence));
+
+    let mut banned_frame = driver.used(1);
+    assert_eq!(
+        Event::decode(&mut banned_frame),
+        Ok(Event::QueueBanned { session, queue }),
+        "QueueBanned must remain strictly ahead of FenceSignalled across true -> false transition"
+    );
+    let mut fence_frame = driver.used(1);
+    assert_eq!(
+        Event::decode(&mut fence_frame),
+        Ok(Event::FenceSignalled { session, fence })
     );
 }

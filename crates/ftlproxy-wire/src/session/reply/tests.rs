@@ -9,7 +9,7 @@ use crate::{Called, Errno, HEADER_LEN, RequestId, WireError};
 #[test]
 fn session_replies_and_events_survive_encoding() {
     let fence = fence(3, 9);
-    let messages: [session::FromHost<&[u8]>; 13] = [
+    let messages: [session::FromHost<&[u8]>; 15] = [
         session::FromHost::Reply(
             RequestId(7),
             Ok(session::SessionReply::Executed(session::Executed {
@@ -18,6 +18,7 @@ fn session_replies_and_events_survive_encoding() {
                     args: &[5; 16],
                 },
                 fence: Some(fence),
+                banned_queue: None,
             })),
         ),
         session::FromHost::Reply(
@@ -28,6 +29,18 @@ fn session_replies_and_events_survive_encoding() {
                     args: &[5; 16],
                 },
                 fence: None,
+                banned_queue: None,
+            })),
+        ),
+        session::FromHost::Reply(
+            RequestId(7),
+            Ok(session::SessionReply::Executed(session::Executed {
+                called: Called {
+                    result: Err(Errno::ECANCELED),
+                    args: &[5; 16],
+                },
+                fence: None,
+                banned_queue: Some(fence.queue),
             })),
         ),
         session::FromHost::Reply(RequestId(7), Ok(session::SessionReply::Bytes(&[3; 5]))),
@@ -56,6 +69,7 @@ fn session_replies_and_events_survive_encoding() {
             timeline: timeline(5),
             point: 77,
         }),
+        session::FromHost::Event(session::SessionEvent::QueueBanned(fence.queue)),
     ];
     for message in messages {
         let mut frame = Vec::new();
@@ -75,6 +89,7 @@ fn a_reply_without_a_point_names_no_queue() {
                 args: &[0; 8],
             },
             fence: Some(fence(3, 1)),
+            banned_queue: None,
         })),
     )
     .encode(&mut frame)
@@ -94,6 +109,19 @@ fn a_session_event_has_no_request() {
         .encode(&mut frame)
         .unwrap();
     frame[8] = 1;
+    assert_eq!(
+        session::FromHost::decode(&mut frame),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn a_session_queue_banned_event_names_a_queue() {
+    let mut frame = Vec::new();
+    session::FromHost::<&[u8]>::Event(session::SessionEvent::QueueBanned(fence(3, 1).queue))
+        .encode(&mut frame)
+        .unwrap();
+    frame[HEADER_LEN..HEADER_LEN + 4].fill(0);
     assert_eq!(
         session::FromHost::decode(&mut frame),
         Err(WireError::Malformed)

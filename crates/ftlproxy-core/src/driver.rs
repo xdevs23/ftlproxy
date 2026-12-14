@@ -128,6 +128,13 @@ pub trait GuestServices {
     /// Fails with `ENOENT` for a queue that the file does not have.
     fn check_queue(&mut self, queue: QueueId) -> Result<(), Errno>;
 
+    /// Reports whether the queue has been banned by the host driver.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` for a queue that the file does not have.
+    fn queue_banned(&mut self, queue: QueueId) -> Result<bool, Errno>;
+
     /// # Errors
     ///
     /// Fails with the error number of a clock that cannot be read.

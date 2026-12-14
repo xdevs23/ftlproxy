@@ -148,6 +148,16 @@ macro_rules! vendors {
                         )*
                     }
                 }
+
+                fn queue_banned(&self, node: &dyn Node, handle: u32) -> Result<bool, Errno> {
+                    match (self.0, node, handle) {
+                        $(
+                            (Registered::$name(_), node, handle) => {
+                                <$host>::default().queue_banned(node, handle)
+                            }
+                        )*
+                    }
+                }
             }
 
             impl GuestBindRewrite for Vendor {

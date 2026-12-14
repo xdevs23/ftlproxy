@@ -12,8 +12,9 @@ use ftlproxy_uapi_amdgpu::{
     DrmAmdgpuGemMmapIn, DrmAmdgpuGemVa,
 };
 use ftlproxy_uapi_xe::{
-    DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_GEM_MMAP_OFFSET, DRM_IOCTL_XE_VM_BIND,
-    DRM_XE_DEVICE_QUERY_GT_LIST, DrmXeDeviceQuery, DrmXeGemMmapOffset, DrmXeVmBind,
+    DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_GEM_MMAP_OFFSET,
+    DRM_IOCTL_XE_VM_BIND, DRM_XE_DEVICE_QUERY_GT_LIST, DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+    DrmXeDeviceQuery, DrmXeExecQueueGetProperty, DrmXeGemMmapOffset, DrmXeVmBind,
 };
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::Errno;
@@ -150,4 +151,28 @@ fn the_host_driver_routes_amdgpu_mmap_offset_and_memory_binder() {
         (va.operation, va.va_address, va.map_size),
         (AMDGPU_VA_OP_CLEAR, 0x1000, 0x2000)
     );
+}
+
+#[test]
+fn the_host_driver_passes_queue_banned_to_its_vendor() {
+    let node = FailingNode::new(FAILURE);
+    assert_eq!(xe_vendor().queue_banned(&node, 7), Err(FAILURE));
+    let asked = DrmXeExecQueueGetProperty {
+        exec_queue_id: 7,
+        property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+        ..Default::default()
+    };
+    assert_eq!(
+        node.issued(),
+        [Issued {
+            cmd: DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY,
+            arg: asked.as_bytes().to_vec(),
+        }]
+    );
+
+    assert_eq!(
+        amdgpu_vendor().queue_banned(&node, 7),
+        Err(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(node.issued(), []);
 }

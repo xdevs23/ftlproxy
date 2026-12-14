@@ -230,6 +230,10 @@ impl<const ID: u8> HostDriver for Fake<ID> {
         let size = NonZeroU64::new(u64::from(ID));
         called.map(|_| size).ok_or(RegionSizeError::NotRun)
     }
+
+    fn queue_banned(&self, _node: &dyn Node, _handle: u32) -> Result<bool, Errno> {
+        Ok(ID == 2)
+    }
 }
 
 impl<const ID: u8> GuestBindRewrite for Fake<ID> {

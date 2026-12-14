@@ -77,6 +77,7 @@ impl Session for StandInSession {
         Ok(SessionReply::Executed(Executed {
             called,
             fence: None,
+            banned_queue: None,
         }))
     }
 }

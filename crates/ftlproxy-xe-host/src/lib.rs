@@ -102,6 +102,16 @@ impl HostDriver for XeHost {
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
         region::shared_region_size(call)
     }
+
+    fn queue_banned(&self, node: &dyn Node, handle: u32) -> Result<bool, Errno> {
+        queue::banned(handle, |cmd, ban| {
+            // SAFETY: the ioctl is the only way to the ban property of a queue, and the struct is
+            // the one of the command. xe reads no extension (`xe_exec_queue_get_property_ioctl`
+            // in `xe_exec_queue.c` of Linux 7.2.9), and the rest are an id, a property and the
+            // value that it returns, so the kernel follows no pointer.
+            unsafe { call(node, cmd, ban) }
+        })
+    }
 }
 
 impl GuestBindRewrite for XeHost {

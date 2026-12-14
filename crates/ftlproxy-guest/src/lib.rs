@@ -194,13 +194,20 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
     let bracket = before
         .zip(after)
         .map(|(before, after)| Bracket { before, after });
-    let Executed { called, fence } = match reply {
+    let Executed {
+        called,
+        fence,
+        banned_queue,
+    } = match reply {
         Reply::Called(executed) => executed,
         Reply::Failed(errno) => return Err(errno),
         _ => return Err(Errno::EIO),
     };
     if called.args.len() != args.len() {
         return Err(Errno::EIO);
+    }
+    if let Some(queue) = banned_queue {
+        file.ban_queue(queue);
     }
 
     let wrote = called.result.is_ok() && intents.user_fence.is_some();

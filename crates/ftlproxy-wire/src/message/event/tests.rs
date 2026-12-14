@@ -37,6 +37,10 @@ fn events_survive_encoding_within_the_event_length() {
             token: DisplayToken([0xab; 16]),
             point: 99,
         },
+        Event::QueueBanned {
+            session: SessionId(2),
+            queue: fence(4, 1).queue,
+        },
     ] {
         let mut frame = Vec::new();
         event.encode(&mut frame).unwrap();
@@ -81,4 +85,17 @@ fn a_display_timeline_event_rejects_zero_token_and_reserved_bytes() {
     .unwrap();
     reserved[HEADER_LEN + 4] = 1;
     assert_eq!(Event::decode(&mut reserved), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_queue_banned_event_names_a_queue() {
+    let mut frame = Vec::new();
+    Event::QueueBanned {
+        session: SessionId(2),
+        queue: fence(4, 1).queue,
+    }
+    .encode(&mut frame)
+    .unwrap();
+    frame[HEADER_LEN + 4..HEADER_LEN + 8].fill(0);
+    assert_eq!(Event::decode(&mut frame), Err(WireError::Malformed));
 }

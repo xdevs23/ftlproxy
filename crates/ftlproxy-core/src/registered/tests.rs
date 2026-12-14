@@ -108,6 +108,10 @@ impl GuestServices for Refusing {
         Err(Errno::EIO)
     }
 
+    fn queue_banned(&mut self, _queue: QueueId) -> Result<bool, Errno> {
+        Err(Errno::ENOENT)
+    }
+
     fn clock(&mut self, _clock: ClockId) -> Result<u64, Errno> {
         Err(Errno::EIO)
     }

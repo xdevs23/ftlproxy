@@ -251,6 +251,10 @@ impl HostDriver for TestVendor {
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
         Ok(None)
     }
+
+    fn queue_banned(&self, _: &dyn Node, _: u32) -> Result<bool, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 struct FakeNode;

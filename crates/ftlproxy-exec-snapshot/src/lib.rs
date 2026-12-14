@@ -287,6 +287,7 @@ impl Session for ReplaySession {
         Ok(SessionReply::Executed(Executed {
             called: called.into_owned(),
             fence: None,
+            banned_queue: None,
         }))
     }
 }

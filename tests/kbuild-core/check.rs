@@ -17,7 +17,7 @@ use ftlproxy_guest::{
 use ftlproxy_uapi_xe::{DrmXeDeviceQuery, DRM_XE_DEVICE_QUERY_CONFIG};
 use ftlproxy_vendors::Vendor;
 use ftlproxy_vm::{List, Mapping};
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId, VmId, WatchId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm, WatchId};
 use ftlproxy_wire::{
     Buffer, Errno, OutOfMemory, Reply, Request, RequestId, SessionId, SessionObject,
 };
@@ -203,6 +203,12 @@ impl File for NoFile {
         Err(Errno::ENOENT)
     }
 
+    fn queue_banned(&mut self, _queue: QueueId) -> Result<bool, Errno> {
+        Err(Errno::ENOENT)
+    }
+
+    fn ban_queue(&mut self, _queue: QueueId) {}
+
     fn reserve_queue(&mut self) -> Result<(), Errno> {
         Err(Errno::ENOMEM)
     }
@@ -243,7 +249,7 @@ struct NoVms;
 impl VmMap for NoVms {
     type Mappings = NoMappings;
 
-    fn get(&mut self, _vm: VmId) -> Option<&mut Vm<NoMappings>> {
+    fn get(&mut self, _vm: SessionVm) -> Option<&mut Vm<NoMappings>> {
         None
     }
 
@@ -251,11 +257,11 @@ impl VmMap for NoVms {
         Err(OutOfMemory)
     }
 
-    fn insert(&mut self, _vm: VmId, _completion: Completion) -> Result<(), OutOfMemory> {
+    fn insert(&mut self, _vm: SessionVm, _completion: Completion) -> Result<(), OutOfMemory> {
         Err(OutOfMemory)
     }
 
-    fn remove(&mut self, _vm: VmId) {}
+    fn remove(&mut self, _vm: SessionVm) {}
 }
 
 struct NoMappings;

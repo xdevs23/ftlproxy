@@ -40,7 +40,7 @@ pub use message::{
 pub use pci::{PCI_CONFIG_HEADER_LEN, PciConfigHeader};
 
 /// The version of the guest protocol. Both ends of a link must use the same one.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The id of the only shared memory region of the transport device.
 pub const SHM_ID: u8 = 0;

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use ftlproxy_core::walk::{Signal, Syncs};
-use ftlproxy_executor::CallError;
+use ftlproxy_executor::{CallError, Session};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::{Fence, SessionEvent};
+use ftlproxy_wire::session::{Fence, QueueId, SessionEvent};
+use ftlproxy_xe::nr::EXEC;
 use ftlproxy_xe::sync::Sync;
 use zerocopy::IntoBytes;
 
@@ -251,4 +252,82 @@ fn a_closed_session_hands_out_no_more_events() {
     drop(session);
     node.complete();
     assert!(events.recv().is_err(), "the thread and its events are gone");
+}
+
+#[test]
+fn timeline_completion_on_banned_queue_emits_queue_banned_once_before_fence_signalled() {
+    let (node, mut session, events) = session_with_events();
+    let vm = create_vm(&mut session, 0);
+    let queue = create_queue(&mut session, vm);
+    let host_handle = *node.state().queues.last().unwrap();
+
+    assert_eq!(
+        exec(&mut session, queue, &[]).unwrap(),
+        Some(fence(queue, 1))
+    );
+    node.complete();
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::FenceSignalled(fence(queue, 1)))
+    );
+
+    assert_eq!(
+        exec(&mut session, queue, &[]).unwrap(),
+        Some(fence(queue, 2))
+    );
+    node.reset(host_handle);
+    node.complete();
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::QueueBanned(QueueId::new(queue).unwrap())),
+        "QueueBanned must precede FenceSignalled"
+    );
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::FenceSignalled(fence(queue, 2)))
+    );
+
+    assert_eq!(
+        exec(&mut session, queue, &[]).unwrap(),
+        Some(fence(queue, 3))
+    );
+    node.complete();
+    assert_eq!(
+        events.recv(),
+        Ok(SessionEvent::FenceSignalled(fence(queue, 3))),
+        "subsequent completion on an already banned queue must not emit a duplicate QueueBanned"
+    );
+}
+
+#[test]
+fn failed_exec_on_banned_queue_emits_queue_banned_once() {
+    let (node, mut session, events) = session_with_events();
+    let vm = create_vm(&mut session, 0);
+    let queue = create_queue(&mut session, vm);
+    let queue_id = QueueId::new(queue).unwrap();
+    let host_handle = *node.state().queues.last().unwrap();
+    let exec_args = DrmXeExec {
+        exec_queue_id: queue,
+        address: 0x10_0000,
+        num_batch_buffer: 1,
+        ..Default::default()
+    };
+
+    node.reset(host_handle);
+    node.state().exec_fails = Some(Errno::ECANCELED);
+    let first = session.call(EXEC, exec_args.as_bytes(), &[]).unwrap();
+    assert_eq!(first.called.result, Err(Errno::ECANCELED));
+    assert_eq!(first.fence, None);
+    assert_eq!(first.banned_queue, Some(queue_id));
+    assert_eq!(events.recv(), Ok(SessionEvent::QueueBanned(queue_id)));
+
+    let second = session.call(EXEC, exec_args.as_bytes(), &[]).unwrap();
+    assert_eq!(second.called.result, Err(Errno::ECANCELED));
+    assert_eq!(second.fence, None);
+    assert_eq!(second.banned_queue, Some(queue_id));
+    drop(session);
+    assert!(
+        events.recv().is_err(),
+        "repeated failed exec on a banned queue must not emit a duplicate QueueBanned"
+    );
 }

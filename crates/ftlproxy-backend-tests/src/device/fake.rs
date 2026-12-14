@@ -234,6 +234,7 @@ impl Session for FakeSession {
                 args,
             },
             fence: None,
+            banned_queue: None,
         }))
     }
 }

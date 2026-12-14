@@ -16,7 +16,9 @@ use ftlproxy_wire::session::{Fence, QueueId, SessionEvent, TimelineId};
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::event::{EventfdFlags, eventfd};
 
-use crate::Timelines;
+use crate::{BannedQueues, Timelines, query_queue_banned};
+
+pub(crate) type QueueBanned = Arc<dyn Fn(&dyn Node, u32) -> Result<bool, Errno> + Send + Sync>;
 
 const MAIL: u64 = u64::MAX;
 const TIMELINE_WATCH_BASE: u64 = 1u64 << 32;
@@ -27,6 +29,8 @@ pub(crate) struct Fences {
     node: Arc<dyn Node>,
     events: Events,
     exported_timelines: Arc<Timelines>,
+    banned: BannedQueues,
+    queue_banned: QueueBanned,
     timelines: HashMap<QueueId, Timeline>,
     active_watches: Arc<Mutex<HashSet<(TimelineId, u64)>>>,
     next_watch: u64,
@@ -50,6 +54,7 @@ struct Reporter {
 enum Mail {
     Track {
         queue: QueueId,
+        host_handle: u32,
         syncobj: u32,
         eventfd: OwnedFd,
     },
@@ -65,9 +70,11 @@ enum Mail {
 }
 
 struct Tracked {
+    host_handle: u32,
     syncobj: u32,
     eventfd: OwnedFd,
     reported: u64,
+    banned: bool,
 }
 
 struct WatchedTimeline {
@@ -81,11 +88,15 @@ impl Fences {
         node: Arc<dyn Node>,
         events: Events,
         exported_timelines: Arc<Timelines>,
+        banned: BannedQueues,
+        queue_banned: QueueBanned,
     ) -> Fences {
         Fences {
             node,
             events,
             exported_timelines,
+            banned,
+            queue_banned,
             timelines: HashMap::new(),
             active_watches: Arc::default(),
             next_watch: TIMELINE_WATCH_BASE,
@@ -97,9 +108,9 @@ impl Fences {
         self.timelines.get(&queue).map(|timeline| timeline.syncobj)
     }
 
-    pub(crate) fn next(&mut self, queue: QueueId) -> Result<(u32, Fence), Errno> {
+    pub(crate) fn next(&mut self, queue: QueueId, host_handle: u32) -> Result<(u32, Fence), Errno> {
         if !self.timelines.contains_key(&queue) {
-            let timeline = self.create(queue)?;
+            let timeline = self.create(queue, host_handle)?;
             let _none_before_the_first_point = self.timelines.insert(queue, timeline);
         }
         let timeline = &self.timelines[&queue];
@@ -191,7 +202,7 @@ impl Fences {
             .is_some_and(|reporter| reporter.failed.try_recv() != Err(TryRecvError::Empty))
     }
 
-    fn create(&mut self, queue: QueueId) -> Result<Timeline, Errno> {
+    fn create(&mut self, queue: QueueId, host_handle: u32) -> Result<Timeline, Errno> {
         let handle = syncobj::create(&*self.node, false)?;
         let eventfd =
             eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(wire_errno)?;
@@ -200,6 +211,7 @@ impl Fences {
             .map_err(|error| ftlproxy_executor::errno(&error))?;
         self.post(Mail::Track {
             queue,
+            host_handle,
             syncobj: handle,
             eventfd: tracked,
         })?;
@@ -238,6 +250,8 @@ impl Fences {
             node: self.node.clone(),
             exported_timelines: self.exported_timelines.clone(),
             active_watches: self.active_watches.clone(),
+            banned: self.banned.clone(),
+            queue_banned: self.queue_banned.clone(),
             events: self.events.clone(),
         };
         let spawned = thread::Builder::new().name("fences".into()).spawn(move || {
@@ -271,6 +285,8 @@ struct ReportContext {
     node: Arc<dyn Node>,
     exported_timelines: Arc<Timelines>,
     active_watches: Arc<Mutex<HashSet<(TimelineId, u64)>>>,
+    banned: BannedQueues,
+    queue_banned: QueueBanned,
     events: Events,
 }
 
@@ -333,6 +349,18 @@ fn report(
                 continue;
             };
             if let Some(fence) = completed(&*context.node, queue, timeline)? {
+                if !timeline.banned {
+                    if context.banned.is_banned(queue) {
+                        timeline.banned = true;
+                    } else if query_queue_banned(
+                        |node, handle| (context.queue_banned)(node, handle),
+                        &*context.node,
+                        timeline.host_handle,
+                    )? {
+                        context.banned.emit_if_open(queue, &context.events);
+                        timeline.banned = true;
+                    }
+                }
                 (context.events)(SessionEvent::FenceSignalled(fence));
             }
         }
@@ -372,15 +400,18 @@ fn read_mail(
         match inbox.try_recv() {
             Ok(Mail::Track {
                 queue,
+                host_handle,
                 syncobj,
                 eventfd,
             }) => {
                 let data = EventData::new_u64(queue.0.get().into());
                 epoll::add(epoll, &eventfd, data, EventFlags::IN).map_err(wire_errno)?;
                 let timeline = Tracked {
+                    host_handle,
                     syncobj,
                     eventfd,
                     reported: 0,
+                    banned: false,
                 };
                 let _none_for_an_untracked_queue = tracked.insert(queue, timeline);
             }

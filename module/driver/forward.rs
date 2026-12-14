@@ -532,6 +532,17 @@ impl ftlproxy_guest::File for Names<'_> {
         found.ok_or(Errno::ENOENT)
     }
 
+    fn queue_banned(&mut self, queue: QueueId) -> Result<bool, Errno> {
+        let session = self.file.session.lock().current()?.ok_or(Errno::ENOENT)?;
+        self.forwarder.link.queue_banned(session, queue)
+    }
+
+    fn ban_queue(&mut self, queue: QueueId) {
+        if let Some(session) = self.session() {
+            self.forwarder.link.ban_queue(session, queue);
+        }
+    }
+
     fn reserve_queue(&mut self) -> Result<(), Errno> {
         if self.queue.is_none() {
             let room = RBTreeNodeReservation::new(GFP_KERNEL).map_err(|_| Errno::ENOMEM)?;

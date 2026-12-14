@@ -171,6 +171,7 @@ impl Session for StandInSession {
                 Ok(SessionReply::Executed(Executed {
                     called,
                     fence: None,
+                    banned_queue: None,
                 }))
             }
             SessionRequest::Write(changes) => {
@@ -299,6 +300,7 @@ fn the_remote_executor_runs_calls_on_the_host_service() {
                 args: args.to_vec(),
             },
             fence: None,
+            banned_queue: None,
         };
         assert_eq!(session.call(ECHOED, &args, &segments).unwrap(), echoed);
         assert!(matches!(

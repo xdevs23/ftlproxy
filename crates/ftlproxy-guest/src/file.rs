@@ -109,6 +109,16 @@ pub trait File {
     /// Fails with `ENOENT` for a queue that the file does not have.
     fn queue(&mut self, queue: QueueId) -> Result<Queue, Errno>;
 
+    /// Reports whether the queue has been marked banned by the host.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOENT` for a queue that the file does not have.
+    fn queue_banned(&mut self, queue: QueueId) -> Result<bool, Errno>;
+
+    /// Marks the queue `queue` banned synchronously from a call reply.
+    fn ban_queue(&mut self, queue: QueueId);
+
     /// # Errors
     ///
     /// Fails with `ENOMEM` without memory for the room.
