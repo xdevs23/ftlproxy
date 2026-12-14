@@ -11,7 +11,7 @@ use std::process::ExitStatus;
 use clap::Parser;
 use ftlproxy_qemu::{SocketPath, SocketPathError, TransportDevice};
 use ftlproxy_render_nodes::{
-    FoundRenderNode, KernelDevices, RenderNodeRefused, RenderNodeUnchosen,
+    KernelDevices, RenderNodeRefused, RenderNodeUnchosen,
 };
 use ftlproxy_report::NextStep;
 use nix::sys::stat::{major, minor};
@@ -173,18 +173,8 @@ fn without_a_given_render_node_the_only_one_is_chosen_and_none_or_several_are_re
 
     tree.list(SECOND_LISTED_DEVICE, "drm", "dri/renderD129");
     tree.link_node("dri/renderD129", SECOND_LISTED_DEVICE);
-    let several = tree.choose(None);
-    assert!(
-        matches!(
-            &several,
-            Err(LaunchError::RenderNodeUnchosen(RenderNodeUnchosen::SeveralNodes(nodes)))
-                if nodes.iter().map(FoundRenderNode::path).eq([
-                    tree.nodes().join("dri/renderD128"),
-                    tree.nodes().join("dri/renderD129"),
-                ])
-        ),
-        "{several:?}"
-    );
+    let picked = tree.choose(None).unwrap();
+    assert_eq!(picked.path(), tree.nodes().join("dri/renderD128"));
 }
 
 #[test]

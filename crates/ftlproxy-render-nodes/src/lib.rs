@@ -125,6 +125,23 @@ impl KernelDevices<'_> {
 
     /// # Errors
     ///
+    /// Fails when the render nodes cannot be listed, or when there is none.
+    pub fn strongest_render_node(&self) -> Result<FoundRenderNode, RenderNodeUnchosen> {
+        let dir = self.drm_nodes();
+        let nodes = self
+            .render_nodes_ranked()
+            .map_err(|source| RenderNodeUnchosen::Unlisted {
+                dir: dir.clone(),
+                source,
+            })?;
+        nodes
+            .into_iter()
+            .next()
+            .ok_or(RenderNodeUnchosen::NoNode(dir))
+    }
+
+    /// # Errors
+    ///
     /// Fails when the render nodes cannot be listed, or when there is none or several.
     pub fn only_render_node(&self) -> Result<FoundRenderNode, RenderNodeUnchosen> {
         let dir = self.drm_nodes();
@@ -132,6 +149,50 @@ impl KernelDevices<'_> {
             Ok(nodes) => only_one(nodes, dir),
             Err(source) => Err(RenderNodeUnchosen::Unlisted { dir, source }),
         }
+    }
+
+    fn render_nodes_ranked(&self) -> io::Result<Vec<FoundRenderNode>> {
+        let entries = match fs::read_dir(self.drm_nodes()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut nodes = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let metadata = fs::metadata(&path)?;
+            let device = metadata
+                .file_type()
+                .is_char_device()
+                .then(|| metadata.rdev());
+            if let Some(device) = device
+                && self.render_node_path(device)?.as_ref() == Some(&path)
+            {
+                let pci_address = self.pci_address(device)?;
+                let strength = self.node_strength(device, pci_address.as_deref());
+                nodes.push((
+                    strength,
+                    FoundRenderNode {
+                        path,
+                        group: metadata.gid(),
+                        pci_address,
+                    },
+                ));
+            }
+        }
+        nodes.sort_by(|(a_rank, a), (b_rank, b)| b_rank.cmp(a_rank).then_with(|| a.path.cmp(&b.path)));
+        Ok(nodes.into_iter().map(|(_, node)| node).collect())
+    }
+
+    fn node_strength(&self, device: u64, pci_address: Option<&str>) -> (bool, u64, u32, bool) {
+        let dev = self.char_device_entry(device).join("device");
+        let vram = read_u64_file(&dev.join("mem_info_vram_total"))
+            .or_else(|| read_u64_file(&dev.join("lmem_total_bytes")))
+            .unwrap_or_else(|| max_prefetchable_bar(&dev.join("resource")));
+        let lanes = read_u32_file(&dev.join("max_link_width")).unwrap_or(0);
+        let non_root_bus = pci_address
+            .and_then(|addr| addr.split(':').nth(1))
+            .is_some_and(|bus| bus != "00");
+        (pci_address.is_some(), vram, lanes, non_root_bus)
     }
 
     /// # Errors
@@ -244,6 +305,38 @@ impl Error for RenderNodeUnchosen {
             RenderNodeUnchosen::NoNode(_) | RenderNodeUnchosen::SeveralNodes(_) => None,
         }
     }
+}
+
+fn read_u64_file(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn read_u32_file(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn max_prefetchable_bar(path: &Path) -> u64 {
+    const IORESOURCE_MEM: u64 = 0x0200;
+    const IORESOURCE_PREFETCH: u64 = 0x2000;
+    const WANT: u64 = IORESOURCE_MEM | IORESOURCE_PREFETCH;
+    let Ok(contents) = fs::read_to_string(path) else {
+        return 0;
+    };
+    contents
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let start = parse_hex(parts.next()?)?;
+            let end = parse_hex(parts.next()?)?;
+            let flags = parse_hex(parts.next()?)?;
+            ((flags & WANT) == WANT && end >= start).then(|| end - start + 1)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn parse_hex(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()
 }
 
 fn is_render_node(class: &Path, node: &Path) -> bool {

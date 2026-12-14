@@ -26,8 +26,8 @@ impl RenderNode {
             Some(path) => (kernel.render_node_at(path))
                 .map(|found| RenderNode::from(&found))
                 .map_err(LaunchError::RenderNodeRefused),
-            None => (kernel.only_render_node())
-                .map(|only| RenderNode::from(&only))
+            None => (kernel.strongest_render_node())
+                .map(|best| RenderNode::from(&best))
                 .map_err(LaunchError::RenderNodeUnchosen),
         }
     }
