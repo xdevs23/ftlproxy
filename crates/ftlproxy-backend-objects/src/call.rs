@@ -17,6 +17,13 @@ use ftlproxy_wire::{Errno, WireError};
 use super::{Failure, New};
 use crate::usage::Usage;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallRefs {
+    pub objects: Vec<ObjectId>,
+    pub queues: Vec<QueueId>,
+    pub vms: Vec<VmId>,
+}
+
 #[derive(Default)]
 pub(super) struct Call {
     pub(super) new: Option<New>,
@@ -27,6 +34,7 @@ pub(super) struct Call {
     pub(super) closed_queue: Option<QueueId>,
     pub(super) closed_vm: Option<VmId>,
     pub(super) exec: Option<Exec>,
+    pub(super) refs: CallRefs,
 }
 
 #[derive(Clone, Copy)]
@@ -279,7 +287,12 @@ impl Visitor for Sent<'_> {
                 });
             }
             Name::ClosedObject => self.call.closed = ObjectId::new(*field),
-            Name::Vm { .. } => self.call.vm = VmId::new(*field).map(SessionVm::Created),
+            Name::Vm { .. } => {
+                if let Some(id) = VmId::new(*field) {
+                    self.call.vm = Some(SessionVm::Created(id));
+                    self.call.refs.vms.push(id);
+                }
+            }
             Name::NewQueue {
                 vm, unknown, state, ..
             } => {
@@ -288,7 +301,22 @@ impl Visitor for Sent<'_> {
             }
             Name::ClosedQueue => self.call.closed_queue = QueueId::new(*field),
             Name::ClosedVm { .. } => self.call.closed_vm = VmId::new(*field),
-            Name::Object | Name::NewVm { .. } | Name::VmAttributes { .. } | Name::Queue => {}
+            Name::Object => {
+                if let Some(id) = ObjectId::new(*field) {
+                    self.call.refs.objects.push(id);
+                }
+            }
+            Name::Queue => {
+                if let Some(id) = QueueId::new(*field) {
+                    self.call.refs.queues.push(id);
+                }
+            }
+            Name::VmAttributes { .. } => {
+                if let Some(id) = VmId::new(*field) {
+                    self.call.refs.vms.push(id);
+                }
+            }
+            Name::NewVm { .. } => {}
         }
         Ok(())
     }

@@ -334,8 +334,11 @@ fn map_deferred(
             segments: &[],
         })
         .unwrap();
-    assert!(outcome.executed.called.result.is_ok());
-    outcome.deferred_bind.unwrap()
+    let ftlproxy_executor::CallOutcome::DeferredBind { executed, bind } = outcome else {
+        panic!("expected CallOutcome::DeferredBind");
+    };
+    assert!(executed.called.result.is_ok());
+    bind
 }
 
 fn unmap_deferred(
@@ -358,8 +361,11 @@ fn unmap_deferred(
             segments: &[],
         })
         .unwrap();
-    assert!(outcome.executed.called.result.is_ok());
-    outcome.deferred_bind.unwrap()
+    let ftlproxy_executor::CallOutcome::DeferredBind { executed, bind } = outcome else {
+        panic!("expected CallOutcome::DeferredBind");
+    };
+    assert!(executed.called.result.is_ok());
+    bind
 }
 
 #[test]
@@ -437,10 +443,13 @@ fn failed_non_userptr_deferred_bind_marks_session_lost() {
         ..Default::default()
     };
 
-    let outcome = session
+    let ftlproxy_executor::CallOutcome::DeferredBind { bind, .. } = session
         .call_deferred(BIND_NR, args.as_bytes(), &[])
-        .unwrap();
-    assert_eq!(outcome.deferred_bind.unwrap().wait(), Err(Errno::EIO));
+        .unwrap()
+    else {
+        panic!("expected CallOutcome::DeferredBind");
+    };
+    assert_eq!(bind.wait(), Err(Errno::EIO));
 
     STATE.fail_wait.store(false, Ordering::Release);
     assert!(matches!(

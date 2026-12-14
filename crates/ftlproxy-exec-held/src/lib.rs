@@ -8,8 +8,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_executor::{
-    BindCall, CallError, CallOutcome, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
-    InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
+    BindCall, CallError, CallOutcome, CancelFlag, DisplayFiles, Events, Executor, InProcess,
+    InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile,
+    ObjectFileError, Session,
 };
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::{
@@ -200,6 +201,16 @@ impl<S: Session + ?Sized> Session for HeldSession<S> {
         args: &[u8],
         segments: &[u8],
     ) -> Result<CallOutcome, CallError> {
-        self.held(nr, |inner| inner.call_deferred(nr, args, segments))
+        if !self.calls.contains(&nr) {
+            return self.inner.call_deferred(nr, args, segments);
+        }
+        self.held(nr, |inner| {
+            match inner.call_deferred(nr, args, segments)? {
+                CallOutcome::Concurrent(pending) => {
+                    pending.run(&CancelFlag::new()).map(CallOutcome::Ready)
+                }
+                outcome => Ok(outcome),
+            }
+        })
     }
 }

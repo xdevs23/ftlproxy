@@ -18,6 +18,7 @@ use ftlproxy_wire::{Call, Called, Errno, Reply, Request, RequestId, SessionId};
 use self::driver::Driver;
 
 mod backend_channel;
+mod concurrent_calls;
 mod deferred_bind;
 mod display;
 mod driver;

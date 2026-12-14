@@ -39,10 +39,7 @@ pub trait InProcess {
     ///
     /// Fails as [`InProcess::bind_call`] fails.
     fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
-        Ok(CallOutcome {
-            executed: self.bind_call(call)?,
-            deferred_bind: None,
-        })
+        Ok(CallOutcome::Ready(self.bind_call(call)?))
     }
 
     /// # Errors

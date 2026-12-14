@@ -181,14 +181,17 @@ impl Setup {
                 segments,
                 pages: &mut list,
             },
-            || Ok(()),
+            |_| Ok(()),
         )?;
-        assert_eq!(forwarded.ended, []);
-        let result = forwarded.executed.called.result.as_ref();
+        let ftlproxy_backend_objects::Forwarded::Ready { executed, ended } = forwarded else {
+            panic!("objects tests expect synchronous Forwarded::Ready");
+        };
+        assert_eq!(ended, []);
+        let result = executed.called.result.as_ref();
         let returned_segments =
             result.map_err(|errno| Failure::Call(CallError::Refused(*errno)))?;
         assert!(returned_segments.is_empty(), "the call returns no segments");
-        Ok(forwarded.executed)
+        Ok(executed)
     }
 
     pub(super) fn call<T: IntoBytes + FromBytes + Immutable>(
@@ -341,9 +344,12 @@ impl Setup {
                 segments: &[],
                 pages: &mut no_pages,
             },
-            || Ok(()),
+            |_| Ok(()),
         )?;
-        Ok(forwarded.ended)
+        let ftlproxy_backend_objects::Forwarded::Ready { ended, .. } = forwarded else {
+            panic!("queue destroy expects Forwarded::Ready");
+        };
+        Ok(ended)
     }
 
     pub(super) fn close(&mut self, object: u32) {

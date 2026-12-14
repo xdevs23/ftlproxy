@@ -57,6 +57,8 @@ pub(crate) struct Link {
     #[pin]
     events: CondVar,
     #[pin]
+    faults_done: CondVar,
+    #[pin]
     resumed: Opaque<sys::wait_queue_head>,
     resumes: AtomicU64,
     #[pin]
@@ -79,6 +81,8 @@ struct State {
     closing: KVec<KBox<InFlight>>,
     prepared: usize,
     objects: RBTree<SessionObject, Registered>,
+    active_faults: usize,
+    draining_faults: usize,
     region_released: bool,
     session_queues: RBTree<(SessionId, QueueId), SessionQueue>,
     display_watches: DisplayWatches,
@@ -185,7 +189,33 @@ struct InFlight {
 struct EventBuffer([u8; EVENT_LEN]);
 
 pub(crate) struct Resumed<'a> {
+    link: &'a Link,
     state: MutexGuard<'a, State>,
+}
+
+pub(crate) struct FaultGuard<'a> {
+    link: &'a Link,
+}
+
+impl<'a> Resumed<'a> {
+    pub(crate) fn begin_fault(mut self) -> FaultGuard<'a> {
+        self.state.active_faults += 1;
+        let link = self.link;
+        drop(self.state);
+        FaultGuard { link }
+    }
+}
+
+impl Drop for FaultGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.link.state.lock();
+        state.active_faults -= 1;
+        let done = state.active_faults == 0;
+        drop(state);
+        if done {
+            self.link.faults_done.notify_all();
+        }
+    }
 }
 
 pub(crate) struct ReplyFrame {
@@ -215,6 +245,8 @@ impl Link {
                     closing: KVec::new(),
                     prepared: 0,
                     objects: RBTree::new(),
+                    active_faults: 0,
+                    draining_faults: 0,
                     region_released: false,
                     session_queues: RBTree::new(),
                     display_watches: DisplayWatches::new(),
@@ -226,6 +258,7 @@ impl Link {
                 }),
                 room <- new_condvar!(),
                 events <- new_condvar!(),
+                faults_done <- new_condvar!(),
                 // SAFETY: the shim initializes the queue it is passed.
                 resumed <- Opaque::ffi_init(|slot| unsafe { sys::ftlproxy_init_wait_queue(slot) }),
                 resumes: AtomicU64::new(0),
@@ -256,32 +289,33 @@ impl Link {
 
     pub(crate) fn down(&self) {
         let mut guard = self.state.lock();
-        let state = &mut *guard;
-        state.unmap_objects(|_| true);
-        let holds = core::mem::replace(&mut state.holds, RBTree::new());
+        let queues = guard.queues.take();
+        guard.region_released = true;
+        self.unmap_objects(&mut guard, |_| true);
+        let holds = core::mem::replace(&mut guard.holds, RBTree::new());
         let stored = holds.values().filter(|holds| holds.ack.is_some()).count();
-        state.prepared = state.prepared.saturating_sub(stored);
+        guard.prepared = guard.prepared.saturating_sub(stored);
         drop(holds);
         self.resume_all();
-        if let Some(queues) = state.queues.take() {
+        if let Some(queues) = queues {
             queues.delete(
                 |mut request| {
                     core::mem::forget(request.held.take());
-                    self.complete(state, request, Err(Errno::ECANCELED));
+                    self.complete(&mut guard, request, Err(Errno::ECANCELED));
                 },
                 drop,
             );
-            state.sessions.reset();
-            while let Some(mut close) = state.closing.pop() {
+            guard.sessions.reset();
+            while let Some(mut close) = guard.closing.pop() {
                 core::mem::forget(close.held.take());
-                self.complete(state, close, Err(Errno::ECANCELED));
+                self.complete(&mut guard, close, Err(Errno::ECANCELED));
             }
         }
-        state.end(|_| true);
-        state.session_queues = RBTree::new();
-        state.display_watches.cancel_all();
-        state.watches.lose(&Loss::Device);
-        state.woken = state.woken.wrapping_add(1);
+        guard.end(|_| true);
+        guard.session_queues = RBTree::new();
+        guard.display_watches.cancel_all();
+        guard.watches.lose(&Loss::Device);
+        guard.woken = guard.woken.wrapping_add(1);
         drop(guard);
         self.room.notify_all();
         self.events.notify_all();
@@ -366,7 +400,7 @@ impl Link {
     }
 
     pub(crate) fn resumes(&self) -> u64 {
-        self.resumes.load(Ordering::Relaxed)
+        self.resumes.load(Ordering::Acquire)
     }
 
     pub(crate) fn resumed_now(
@@ -374,6 +408,9 @@ impl Link {
         sessions: impl IntoIterator<Item = SessionId>,
     ) -> Option<Resumed<'_>> {
         let state = self.state.lock();
+        if state.draining_faults > 0 {
+            return None;
+        }
         let waits = |session| {
             let holds = state.holds.get(&session);
             holds.is_some_and(|holds| holds.held || !state.sessions.has(session))
@@ -381,7 +418,7 @@ impl Link {
         if sessions.into_iter().any(waits) {
             return None;
         }
-        Some(Resumed { state })
+        Some(Resumed { link: self, state })
     }
 
     pub(crate) fn wait_resumed(&self, seen: u64) -> Result<(), Errno> {
@@ -423,7 +460,7 @@ impl Link {
         let limit = Msecs::try_from(RELEASE_LIMIT.as_millis()).map_err(|_| ERANGE)?;
         let mut state = self.state.lock();
         state.region_released = true;
-        state.unmap_objects(|_| true);
+        self.unmap_objects(&mut state, |_| true);
         if !state.backend_may_map_objects() {
             return Ok(());
         }
@@ -603,15 +640,14 @@ impl Link {
 
     pub(crate) fn cancel_watch(&self, session: SessionId, watch: WatchId) {
         let mut guard = self.state.lock();
-        let state = &mut *guard;
-        let Some(cancel) = state.cancels.remove(&(session, watch)) else {
+        let Some(cancel) = guard.cancels.remove(&(session, watch)) else {
             return;
         };
-        if state.watches.cancel(session, watch) == Some(WatchState::Running) {
+        if guard.watches.cancel(session, watch) == Some(WatchState::Running) {
             let request = Request::<&[u8]>::CancelWatch { session, watch };
-            self.send_prepared(state, cancel, &request, None);
+            self.send_prepared(&mut guard, cancel, &request, None);
         } else {
-            state.prepared = state.prepared.saturating_sub(1);
+            guard.prepared = guard.prepared.saturating_sub(1);
         }
     }
 
@@ -662,7 +698,7 @@ impl Link {
 
     fn send_prepared(
         &self,
-        state: &mut State,
+        state: &mut MutexGuard<'_, State>,
         mut prepared: KBox<InFlight>,
         request: &Request<&[u8]>,
         held: Option<KBox<dyn Send>>,
@@ -770,7 +806,52 @@ impl Link {
         )?)
     }
 
-    fn complete(&self, state: &mut State, request: KBox<InFlight>, written: Result<u32, Errno>) {
+    fn wait_faults(&self, state: &mut MutexGuard<'_, State>) {
+        if state.active_faults == 0 {
+            return;
+        }
+        state.draining_faults += 1;
+        while state.active_faults > 0 {
+            self.faults_done.wait(state);
+        }
+        state.draining_faults -= 1;
+        if state.draining_faults == 0 {
+            self.resume_all();
+        }
+    }
+
+    fn unmap_objects(
+        &self,
+        state: &mut MutexGuard<'_, State>,
+        mut ends: impl FnMut(&SessionObject) -> bool,
+    ) {
+        let mut matched = false;
+        let mut detached = false;
+        for (object, registered) in state.objects.iter() {
+            if ends(object) {
+                matched = true;
+                // SAFETY: the object is registered, and the link is locked.
+                detached |= unsafe { registered.object.detach(*object) };
+            }
+        }
+        if !matched || (!detached && state.active_faults == 0) {
+            return;
+        }
+        self.wait_faults(state);
+        for (object, registered) in state.objects.iter() {
+            if ends(object) {
+                // SAFETY: the object is registered, and the link is locked.
+                unsafe { registered.object.zap() };
+            }
+        }
+    }
+
+    fn complete(
+        &self,
+        state: &mut MutexGuard<'_, State>,
+        request: KBox<InFlight>,
+        result: Result<u32, Errno>,
+    ) {
         if let Some(session) = request.confirms {
             return self.confirmed(state, session, request);
         }
@@ -794,7 +875,7 @@ impl Link {
         if let Some(session) = closes {
             self.end_holds(state, session);
         }
-        let reply = written.and_then(|written| {
+        let mut reply = result.and_then(|written| {
             let written = usize::try_from(written).map_err(|_| Errno::EIO)?;
             if written > reply.len() {
                 return Err(Errno::EIO);
@@ -802,7 +883,6 @@ impl Link {
             reply.truncate(written);
             Ok(reply)
         });
-        let mut reply = reply;
         let opened = match &mut reply {
             Ok(frame) if opens => match Reply::decode_for(frame, id) {
                 Ok(Reply::SessionOpened { session }) => Some(session),
@@ -824,24 +904,24 @@ impl Link {
         }
     }
 
-    fn close(&self, state: &mut State, session: SessionId) {
+    fn close(&self, state: &mut MutexGuard<'_, State>, session: SessionId) {
         if state.sessions.close(session) {
-            state.unmap_objects(|object| object.session == session);
+            self.unmap_objects(state, |object| object.session == session);
             self.send_close_session(state, session);
         }
     }
 
-    fn lost(&self, state: &mut State, loss: &Loss) {
+    fn lost(&self, state: &mut MutexGuard<'_, State>, loss: &Loss) {
         state.sessions.apply(loss);
         match *loss {
             Loss::Session { session, .. } => {
-                state.unmap_objects(|object| object.session == session);
+                self.unmap_objects(state, |object| object.session == session);
                 state.end(|ended| ended == session);
                 state.display_watches.cancel_session(session);
                 self.resume(state, session);
             }
             Loss::Device => {
-                state.unmap_objects(|_| true);
+                self.unmap_objects(state, |_| true);
                 state.end(|_| true);
                 state.display_watches.cancel_all();
                 for holds in state.holds.values_mut() {
@@ -853,7 +933,7 @@ impl Link {
         state.watches.lose(loss);
     }
 
-    fn hold(&self, state: &mut State, session: SessionId) {
+    fn hold(&self, state: &mut MutexGuard<'_, State>, session: SessionId) {
         let Some(holds) = state.holds.get_mut(&session) else {
             return self.warn(format_args!(
                 "a hold of session {} that is not open",
@@ -861,6 +941,13 @@ impl Link {
             ));
         };
         holds.held = true;
+        self.wait_faults(state);
+        let Some(holds) = state.holds.get_mut(&session) else {
+            return;
+        };
+        if !holds.held {
+            return;
+        }
         let ack = holds.ack.take();
         if ack.is_none() {
             holds.owed = true;
@@ -884,17 +971,23 @@ impl Link {
     }
 
     fn resume_all(&self) {
-        self.resumes.fetch_add(1, Ordering::Relaxed);
+        self.resumes.fetch_add(1, Ordering::Release);
         // SAFETY: the queue is valid as long as the link.
         unsafe { sys::ftlproxy_wake_all(self.resumed.get()) };
     }
 
-    fn confirmed(&self, state: &mut State, session: SessionId, mut ack: KBox<InFlight>) {
+    fn confirmed(
+        &self,
+        state: &mut MutexGuard<'_, State>,
+        session: SessionId,
+        mut ack: KBox<InFlight>,
+    ) {
         let Some(holds) = state.holds.get_mut(&session) else {
             return;
         };
         let owed = core::mem::take(&mut holds.owed);
-        if reserve_prepared(&mut state.closing, &mut state.prepared).is_err() {
+        let inner = &mut **state;
+        if reserve_prepared(&mut inner.closing, &mut inner.prepared).is_err() {
             return self.warn(format_args!(
                 "no memory to confirm holds of session {}",
                 session.0
@@ -944,20 +1037,38 @@ impl Link {
         }
     }
 
-    fn release(&self, state: &mut State, object: SessionObject) {
-        let Some(registered) = state.objects.get_mut(&object) else {
+    fn release(&self, state: &mut MutexGuard<'_, State>, object: SessionObject) {
+        let Some(registered) = state.objects.get(&object) else {
             return;
         };
         // SAFETY: the object is registered, and the link is locked.
-        unsafe { registered.object.unmap(object) };
-        let Some(ack) = registered.acks.pop() else {
-            self.warn(format_args!(
-                "no confirmation is prepared for the release of object {}",
-                object.object
-            ));
-            return;
+        let detached = unsafe { registered.object.begin_release(object) };
+        let needs_zap = detached || state.active_faults > 0;
+        self.wait_faults(state);
+        let ack = if let Some(registered) = state.objects.get_mut(&object) {
+            if needs_zap {
+                // SAFETY: the object is registered, and the link is locked.
+                unsafe { registered.object.zap() };
+            }
+            let ack = registered.acks.pop();
+            if ack.is_none() {
+                self.warn(format_args!(
+                    "no confirmation is prepared for the release of object {}",
+                    object.object
+                ));
+            }
+            ack
+        } else {
+            None
         };
-        self.send_prepared(state, ack, &Request::ReleaseAck(object), None);
+        if let Some(ack) = ack {
+            self.send_prepared(state, ack, &Request::ReleaseAck(object), None);
+        }
+        if let Some(registered) = state.objects.get(&object) {
+            // SAFETY: the object is registered, and the link is locked.
+            unsafe { registered.object.end_release() };
+        }
+        self.resume_all();
     }
 
     fn take_returned(&self) {
@@ -975,32 +1086,34 @@ impl Link {
             completed = true;
         }
         let mut guard = self.state.lock();
-        let state = &mut *guard;
-        state.closing.reverse();
-        while let Some(close) = state.closing.pop() {
-            if let Err((_, unsent)) = state.submit(close) {
-                let _room_left_by_the_pop = state.closing.push_within_capacity(unsent);
-                break;
+        {
+            let state = &mut *guard;
+            state.closing.reverse();
+            while let Some(close) = state.closing.pop() {
+                if let Err((_, unsent)) = state.submit(close) {
+                    let _room_left_by_the_pop = state.closing.push_within_capacity(unsent);
+                    break;
+                }
             }
+            state.closing.reverse();
         }
-        state.closing.reverse();
         let mut posted = false;
-        let woken = state.woken;
-        while let Some((buffer, written)) = state.queues.as_mut().and_then(|q| q.events.pop()) {
+        let woken = guard.woken;
+        while let Some((buffer, written)) = guard.queues.as_mut().and_then(|q| q.events.pop()) {
             let mut buffer = buffer;
-            state.woken = woken.wrapping_add(1);
+            guard.woken = guard.woken.wrapping_add(1);
             match usize::try_from(written)
                 .ok()
                 .filter(|len| *len <= EVENT_LEN)
             {
                 Some(len) => match Event::decode(&mut buffer.0[..len]) {
-                    Ok(Event::Lost(loss)) => self.lost(state, &loss),
-                    Ok(Event::Release(object)) => self.release(state, object),
-                    Ok(Event::Hold(session)) => self.hold(state, session),
-                    Ok(Event::Resume(session)) => self.resume(state, session),
+                    Ok(Event::Lost(loss)) => self.lost(&mut guard, &loss),
+                    Ok(Event::Release(object)) => self.release(&mut guard, object),
+                    Ok(Event::Hold(session)) => self.hold(&mut guard, session),
+                    Ok(Event::Resume(session)) => self.resume(&mut guard, session),
                     Ok(Event::FenceSignalled { session, fence }) => {
                         let key = (session, fence.queue);
-                        if let Some(found) = state.session_queues.get_mut(&key) {
+                        if let Some(found) = guard.session_queues.get_mut(&key) {
                             found.track.complete(fence.point.get());
                         }
                     }
@@ -1008,18 +1121,18 @@ impl Link {
                         session,
                         watch,
                         result,
-                    }) => state.watches.fired(session, watch, result),
+                    }) => guard.watches.fired(session, watch, result),
                     Ok(Event::DisplayTimelineSignalled {
                         session,
                         token,
                         point,
-                    }) => state.display_watches.signal(session, token, point),
-                    Ok(Event::QueueBanned { session, queue }) => state.ban_queue(session, queue),
+                    }) => guard.display_watches.signal(session, token, point),
+                    Ok(Event::QueueBanned { session, queue }) => guard.ban_queue(session, queue),
                     Err(broken) => self.warn(format_args!("an event does not decode: {broken:?}")),
                 },
                 None => self.warn(format_args!("an event of {written} bytes does not fit")),
             }
-            let Some(queues) = state.queues.as_mut() else {
+            let Some(queues) = guard.queues.as_mut() else {
                 break;
             };
             match queues.events.add(buffer) {
@@ -1029,10 +1142,10 @@ impl Link {
                 }
             }
         }
-        if let (true, Some(queues)) = (posted, state.queues.as_mut()) {
+        if let (true, Some(queues)) = (posted, guard.queues.as_mut()) {
             queues.events.kick();
         }
-        let events = state.woken != woken;
+        let events = guard.woken != woken;
         drop(guard);
         if completed {
             self.room.notify_all();
@@ -1094,15 +1207,6 @@ impl State {
         for ((session, _), found) in self.session_queues.iter_mut() {
             if ends(*session) {
                 found.track.end(Errno::ECANCELED);
-            }
-        }
-    }
-
-    fn unmap_objects(&self, mut ends: impl FnMut(&SessionObject) -> bool) {
-        for (object, registered) in self.objects.iter() {
-            if ends(object) {
-                // SAFETY: the object is registered, and the link is locked.
-                unsafe { registered.object.unmap(*object) };
             }
         }
     }

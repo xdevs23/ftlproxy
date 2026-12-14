@@ -294,6 +294,7 @@ impl Walk for Madvise {
         if s.type_ > DRM_XE_VMA_ATTR_PURGEABLE_STATE {
             return v.deny(&Refusal::UnknownValue);
         }
+        v.mutates_session();
         v.uses(Use::MadviseAttribute(s.type_))?;
         v.scalar(&mut s.type_)?;
         match s.type_ {

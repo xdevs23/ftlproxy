@@ -66,6 +66,7 @@ impl Walk for BoList {
         let operation = input_ref.operation;
         match operation {
             AMDGPU_BO_LIST_OP_CREATE => {
+                v.mutates_session();
                 let out: &mut DrmAmdgpuBoListOut =
                     zerocopy::transmute_mut!(&mut s.bindgen_union_field[0]);
                 v.returned::<BoListOut>(out)?;
@@ -75,6 +76,7 @@ impl Walk for BoList {
                 walk_entries(input, v)
             }
             AMDGPU_BO_LIST_OP_UPDATE => {
+                v.mutates_session();
                 let out: &mut DrmAmdgpuBoListOut =
                     zerocopy::transmute_mut!(&mut s.bindgen_union_field[0]);
                 v.returned::<BoListOut>(out)?;
@@ -87,6 +89,7 @@ impl Walk for BoList {
                 walk_entries(input, v)
             }
             AMDGPU_BO_LIST_OP_DESTROY => {
+                v.mutates_session();
                 let input: &mut DrmAmdgpuBoListIn = zerocopy::transmute_mut!(s);
                 if input.list_handle == 0 {
                     return v.deny(&Refusal::UnknownValue);

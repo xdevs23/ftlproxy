@@ -385,8 +385,8 @@ impl Harness {
         args: &[u8],
         segments: &[u8],
         pages: &mut [u8],
-    ) -> ftlproxy_backend_objects::Forwarded {
-        let mut forwarded = self
+    ) -> ftlproxy_wire::session::Executed<Vec<u8>> {
+        let forwarded = self
             .objects
             .call(
                 &mut *self.session,
@@ -397,14 +397,21 @@ impl Harness {
                     segments,
                     pages,
                 },
-                || Ok(()),
+                |_| Ok(()),
             )
             .unwrap();
-        if let Some(bind) = forwarded.deferred_bind.take() {
-            bind.wait().unwrap();
-        }
-        assert!(forwarded.executed.called.result.is_ok());
-        forwarded
+        let executed = match forwarded {
+            ftlproxy_backend_objects::Forwarded::Ready { executed, .. } => executed,
+            ftlproxy_backend_objects::Forwarded::DeferredBind { executed, bind, .. } => {
+                bind.wait().unwrap();
+                executed
+            }
+            ftlproxy_backend_objects::Forwarded::Concurrent { call, .. } => {
+                call.run(&ftlproxy_executor::CancelFlag::new()).unwrap()
+            }
+        };
+        assert!(executed.called.result.is_ok());
+        executed
     }
 
     fn call_ok(
@@ -412,7 +419,7 @@ impl Harness {
         ioctl_nr: u32,
         args: &[u8],
         segments: &[u8],
-    ) -> ftlproxy_backend_objects::Forwarded {
+    ) -> ftlproxy_wire::session::Executed<Vec<u8>> {
         self.call_with_pages(ioctl_nr, args, segments, &mut [])
     }
 
@@ -434,8 +441,8 @@ impl Harness {
             )
             .unwrap();
         }
-        let forwarded = self.call_with_pages(nr::GEM_CREATE, args.as_bytes(), &[], &mut pages);
-        let out = DrmAmdgpuGemCreateOut::read_from_prefix(&forwarded.executed.called.args)
+        let executed = self.call_with_pages(nr::GEM_CREATE, args.as_bytes(), &[], &mut pages);
+        let out = DrmAmdgpuGemCreateOut::read_from_prefix(&executed.called.args)
             .unwrap()
             .0;
         assert_ne!(out.handle, 0);
@@ -451,8 +458,8 @@ impl Harness {
             ctx_id: 0,
             priority: AMDGPU_CTX_PRIORITY_NORMAL.cast_signed(),
         };
-        let forwarded = self.call_ok(nr::CTX, args.as_bytes(), &[]);
-        let out = DrmAmdgpuCtxOutBindgenTy1::read_from_prefix(&forwarded.executed.called.args)
+        let executed = self.call_ok(nr::CTX, args.as_bytes(), &[]);
+        let out = DrmAmdgpuCtxOutBindgenTy1::read_from_prefix(&executed.called.args)
             .unwrap()
             .0;
         assert_ne!(out.ctx_id, 0);
@@ -511,13 +518,13 @@ impl Harness {
         };
         let first = self.call_ok(nr::CS, cs_args.as_bytes(), &first_segments);
         assert_eq!(
-            DrmAmdgpuCsOut::read_from_prefix(&first.executed.called.args)
+            DrmAmdgpuCsOut::read_from_prefix(&first.called.args)
                 .unwrap()
                 .0
                 .handle,
             0xdead_beef
         );
-        let first_fence = first.executed.fence.unwrap();
+        let first_fence = first.fence.unwrap();
 
         let wait_chunk = DrmAmdgpuCsChunk {
             chunk_id: AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT,
@@ -536,7 +543,7 @@ impl Harness {
         let second_segments =
             encode_segments(&[&second_chunks, ib_data.as_bytes(), wait_entry.as_bytes()]);
         let second = self.call_ok(nr::CS, cs_args.as_bytes(), &second_segments);
-        assert!(second.executed.fence.is_some());
+        assert!(second.fence.is_some());
 
         let state = self.node.state.lock().unwrap();
         assert_eq!(state.cs_ib_vas, [0x40_0000, 0x40_0000]);
@@ -553,8 +560,8 @@ impl Harness {
             query: AMDGPU_INFO_MEMORY,
             ..Default::default()
         };
-        let forwarded = self.call_ok(nr::INFO, info_mem.as_bytes(), &[]);
-        let mut returned_seg = forwarded.executed.called.result.unwrap();
+        let executed = self.call_ok(nr::INFO, info_mem.as_bytes(), &[]);
+        let mut returned_seg = executed.called.result.unwrap();
         let mem_bytes = Segments::new(&mut returned_seg).next().unwrap().unwrap();
         let Rewrite::SystemMemory(rewrite) =
             Amdgpu.rewrite(info_query(AMDGPU_INFO_MEMORY)).unwrap()
@@ -579,8 +586,8 @@ impl Harness {
             query: AMDGPU_INFO_DEV_INFO,
             ..Default::default()
         };
-        let forwarded = self.call_ok(nr::INFO, info_dev.as_bytes(), &[]);
-        let mut returned_dev = forwarded.executed.called.result.unwrap();
+        let executed = self.call_ok(nr::INFO, info_dev.as_bytes(), &[]);
+        let mut returned_dev = executed.called.result.unwrap();
         let dev_bytes = Segments::new(&mut returned_dev).next().unwrap().unwrap();
         let operation = self
             .vendor

@@ -17,7 +17,7 @@ use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
 use vm_memory::{Bytes, MmapRegion, VolatileMemory};
 
 use super::LocalSession;
-use super::call::{BindWait, MemoryRequest, execute_with_memory};
+use super::call::{MemoryRequest, execute_with_memory_deferred, execute_with_memory_sync};
 
 impl<V: HostVendorDriver> InProcess for LocalSession<V> {
     fn bind_memory(&mut self, request: MemoryBind) -> Result<(), MemoryError> {
@@ -51,12 +51,43 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
     }
 
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
-        self.run_bind_call(call, BindWait::Synchronous)
-            .map(|outcome| outcome.executed)
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let request = memory_request(call.vm, call.changes);
+        let outcome = execute_with_memory_sync(
+            &self.vendor,
+            call.nr,
+            call.args,
+            call.segments,
+            &mut self.state,
+            Some(request),
+        )
+        .map_err(CallError::from);
+        if matches!(outcome, Err(CallError::Lost)) {
+            self.state.mark_lost();
+        }
+        outcome
     }
 
     fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
-        self.run_bind_call(call, BindWait::Deferred)
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let request = memory_request(call.vm, call.changes);
+        let outcome = execute_with_memory_deferred(
+            &self.vendor,
+            call.nr,
+            call.args,
+            call.segments,
+            &mut self.state,
+            Some(request),
+        )
+        .map_err(CallError::from);
+        if matches!(outcome, Err(CallError::Lost)) {
+            self.state.mark_lost();
+        }
+        outcome
     }
 
     fn watch_memory(&mut self, watch: Watch, memory: MemoryWatch) -> Result<(), CallError> {
@@ -105,44 +136,18 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
     }
 }
 
-impl<V: HostVendorDriver> LocalSession<V> {
-    fn run_bind_call(
-        &mut self,
-        call: BindCall<'_>,
-        bind_wait: BindWait,
-    ) -> Result<CallOutcome, CallError> {
-        if self.lost() {
-            return Err(CallError::Lost);
-        }
-        let runs = call
-            .changes
-            .iter()
-            .filter_map(|change| match change {
-                MemoryChange::Map(run) => Some(run.clone()),
-                MemoryChange::Unmap(_) => None,
-            })
-            .collect();
-        let request = MemoryRequest {
-            vm: call.vm,
-            runs,
-            changes: call.changes,
-        };
-        let outcome = execute_with_memory(
-            &self.vendor,
-            call.nr,
-            call.args,
-            call.segments,
-            &mut self.state,
-            Some(request),
-            bind_wait,
-        )
-        .map_err(CallError::from);
-        if matches!(outcome, Err(CallError::Lost)) {
-            self.state.mark_lost();
-        }
-        outcome
-    }
+fn memory_request(vm: SessionVm, changes: Vec<MemoryChange>) -> MemoryRequest {
+    let runs = changes
+        .iter()
+        .filter_map(|change| match change {
+            MemoryChange::Map(run) => Some(run.clone()),
+            MemoryChange::Unmap(_) => None,
+        })
+        .collect();
+    MemoryRequest { vm, runs, changes }
+}
 
+impl<V: HostVendorDriver> LocalSession<V> {
     fn vm(&mut self, vm: SessionVm) -> Result<SessionVm, MemoryError> {
         if self.lost() {
             return Err(MemoryError::Lost);

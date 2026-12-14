@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, PoisonError};
 
 use ftlproxy_backend_objects::{
-    CallArgs, Failure, Forwarded, Guest, HoldTimes, Objects, SessionOps, Shares,
+    CallArgs, DrainTarget, Failure, Forwarded, Guest, HoldTimes, Objects, SessionOps, Shares,
 };
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::CallError;
@@ -17,10 +17,36 @@ use ftlproxy_wire::session::{Fence, ObjectId, QueueWatch, SessionEvent, Watch, W
 use ftlproxy_wire::{DisplayToken, Errno, Event, Loss, Reply, RequestId, SessionId, ShareId};
 use vm_memory::GuestMemoryMmap;
 
-use crate::bind_worker::{BindWorker, BindWorkerContext, PendingBind};
+use crate::bind_worker::{BindWorker, PendingBind};
 use crate::delivery::Rings;
 use crate::display::DisplayExports;
+use crate::io_pool::{IoPool, SessionIo};
 use crate::shared::Chain;
+
+#[derive(Clone)]
+pub(crate) struct SessionContext {
+    pub(crate) session: SessionId,
+    pub(crate) executor: SessionId,
+    pub(crate) generation: u64,
+    pub(crate) lost: Arc<AtomicBool>,
+    pub(crate) session_open: Arc<AtomicBool>,
+    pub(crate) display: Arc<DisplayExports>,
+    pub(crate) rings: Rings,
+}
+
+impl SessionContext {
+    pub(crate) fn lose_cause(&self, cause: Cause) {
+        self.session_open.store(false, Ordering::Release);
+        if !self.lost.swap(true, Ordering::AcqRel) {
+            self.rings.shared.log.write(LogEvent::SessionFailed {
+                session: self.executor.0,
+                cause,
+            });
+            self.display.release_session(self.session);
+            self.rings.lose(self.generation, self.session);
+        }
+    }
+}
 
 pub(crate) enum Message {
     Work(Work),
@@ -139,6 +165,7 @@ pub(crate) struct SessionTables<'a> {
     pub(crate) shares: &'a Shares,
     pub(crate) display: Arc<DisplayExports>,
     pub(crate) open: Arc<AtomicBool>,
+    pub(crate) io_pool: Arc<IoPool>,
 }
 
 pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
@@ -151,33 +178,29 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
     rings: &Rings,
 ) {
     let executor = session.id();
-    let lost = Arc::new(AtomicBool::new(false));
-    let bind_worker = BindWorker::new(BindWorkerContext {
+    let context = SessionContext {
         session: id,
         executor,
         generation,
-        lost: lost.clone(),
-        session_open: tables.open.clone(),
-        display: tables.display.clone(),
-        rings: rings.clone(),
-    });
-    let mut thread: SessionThread<'_, R, S> = SessionThread {
-        id,
-        generation,
-        executor,
-        bind_worker,
-        open: Some((session, objects)),
-        lost,
+        lost: Arc::new(AtomicBool::new(false)),
         session_open: tables.open,
         display: tables.display,
-        rings,
+        rings: rings.clone(),
+    };
+    let session_io = SessionIo::new(tables.io_pool, context.clone());
+    let bind_worker = BindWorker::new(context.clone());
+    let mut thread: SessionThread<R, S> = SessionThread {
+        context,
+        session_io,
+        bind_worker,
+        open: Some((session, objects)),
     };
     let mut deferred = None;
     while let Some(message) = deferred.take().or_else(|| messages.recv().ok()) {
         match message {
             Message::Work(work) => thread.run(work),
             Message::ReleaseShare(release) => release.run(tables.shares, rings),
-            Message::ReleaseDisplay(release) => release.run(&thread.display, rings),
+            Message::ReleaseDisplay(release) => release.run(&thread.context.display, rings),
             Message::Event(event) => {
                 let mut events = vec![event];
                 while let Ok(message) = messages.try_recv() {
@@ -195,23 +218,18 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
             }
         }
     }
-    thread.session_open.store(false, Ordering::Release);
-    thread.display.release_session(id);
+    thread.context.session_open.store(false, Ordering::Release);
+    thread.context.display.release_session(id);
 }
 
-struct SessionThread<'a, R, S: SessionOps + ?Sized> {
-    id: SessionId,
-    generation: u64,
-    executor: SessionId,
+struct SessionThread<R, S: SessionOps + ?Sized> {
+    context: SessionContext,
+    session_io: SessionIo,
     bind_worker: BindWorker,
     open: Option<(Box<S>, Objects<R, S>)>,
-    lost: Arc<AtomicBool>,
-    session_open: Arc<AtomicBool>,
-    display: Arc<DisplayExports>,
-    rings: &'a Rings,
 }
 
-impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
+impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<R, S> {
     fn run(&mut self, work: Work) {
         let Work {
             generation,
@@ -219,22 +237,28 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
             chain,
             job,
         } = work;
-        let rings = self.rings;
-        if generation != rings.shared.generation() {
+        if generation != self.context.rings.shared.generation() {
             return;
         }
         let Some((session, objects)) = self.open.as_mut() else {
-            rings.complete::<&[u8]>(generation, chain, request, Err(Errno::EINVAL));
+            self.context
+                .rings
+                .complete::<&[u8]>(generation, chain, request, Err(Errno::EINVAL));
             return;
         };
-        if !matches!(job, Job::Close) && self.lost.load(Ordering::Acquire) {
-            rings.complete::<&[u8]>(generation, chain, request, Err(Errno::ECANCELED));
+        if !matches!(job, Job::Close) && self.context.lost.load(Ordering::Acquire) {
+            self.context
+                .rings
+                .complete::<&[u8]>(generation, chain, request, Err(Errno::ECANCELED));
             return;
         }
-        let memory = rings.shared.ram();
-        let id = self.id;
-        let display = &self.display;
-        let bind_worker = &self.bind_worker;
+        let memory = self.context.rings.shared.ram();
+        let id = self.context.session;
+        let display = &self.context.display;
+        let workers = Workers {
+            io: &self.session_io,
+            binds: &self.bind_worker,
+        };
         let run = || {
             run_job(
                 id,
@@ -242,24 +266,24 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
                 objects,
                 &memory,
                 display,
-                bind_worker,
+                workers,
                 job,
             )
         };
         let ran = panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
-            self.log(Cause::Panicked);
+            self.context.lose_cause(Cause::Panicked);
             Err(CallError::Lost.into())
         });
-        if self.lost.load(Ordering::Acquire) {
-            self.display.release_session(self.id);
+        if self.context.lost.load(Ordering::Acquire) {
+            self.context.display.release_session(self.context.session);
         }
         let closed = matches!(ran, Ok(Ran::Closed));
         let (reply, ended) = match ran {
             Ok(Ran::Reply(reply)) => (Ok(reply), Vec::new()),
-            Ok(Ran::Called(Forwarded {
+            Ok(Ran::Called(Forwarded::DeferredBind {
                 executed,
                 ended,
-                deferred_bind: Some(bind),
+                bind,
             })) => {
                 self.post(ended);
                 self.bind_worker.submit(PendingBind {
@@ -270,16 +294,19 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
                 });
                 return;
             }
-            Ok(Ran::Called(Forwarded {
-                executed,
-                ended,
-                deferred_bind: None,
-            })) => (Ok(Reply::Called(executed)), ended),
+            Ok(Ran::Called(Forwarded::Concurrent { call, refs })) => {
+                self.session_io.submit(chain, request, call, refs);
+                return;
+            }
+            Ok(Ran::Called(Forwarded::Ready { executed, ended })) => {
+                (Ok(Reply::Called(executed)), ended)
+            }
             Ok(Ran::Closed) => {
+                self.session_io.cancel_and_drain_all();
                 self.bind_worker.drain();
-                self.session_open.store(false, Ordering::Release);
+                self.context.session_open.store(false, Ordering::Release);
                 self.open = None;
-                self.display.release_session(self.id);
+                self.context.display.release_session(self.context.session);
                 (Ok(Reply::SessionClosed), Vec::new())
             }
             Err(failure) => {
@@ -289,21 +316,24 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
             }
         };
         self.post(ended);
-        rings.complete(generation, chain, request, reply);
+        self.context
+            .rings
+            .complete(generation, chain, request, reply);
         if closed {
-            let _ended_thread = lock(&rings.shared.sessions).open.remove(&self.id);
+            let _ended_thread = lock(&self.context.rings.shared.sessions)
+                .open
+                .remove(&self.context.session);
         }
     }
 
     fn report(&mut self, events: Vec<SessionEvent>) {
-        let rings = self.rings;
-        if self.generation != rings.shared.generation() {
+        if self.context.generation != self.context.rings.shared.generation() {
             return;
         }
         let Some((session, objects)) = self.open.as_mut() else {
             return;
         };
-        let memory = rings.shared.ram();
+        let memory = self.context.rings.shared.ram();
         let read_back = || objects.reported(session.as_mut(), &memory, events);
         let reported = match panic::catch_unwind(AssertUnwindSafe(read_back)) {
             Ok(reported) => reported.map_err(Cause::from),
@@ -316,42 +346,39 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
                     objects.sync_event_routing();
                 }
             }
-            Err(cause) => {
-                self.log(cause);
-                self.lose();
-            }
+            Err(cause) => self.context.lose_cause(cause),
         }
     }
 
     fn post(&self, events: Vec<SessionEvent>) {
-        let rings = self.rings;
+        let rings = &self.context.rings;
         for event in events {
-            if let Some(event) = guest_event(self.id, event, &self.display) {
+            if let Some(event) = guest_event(self.context.session, event, &self.context.display) {
                 rings
                     .shared
-                    .post(Some(&event), self.generation, &rings.events);
+                    .post(Some(&event), self.context.generation, &rings.events);
             }
         }
     }
 
     fn fail(&mut self, failure: Failure) {
         match failure {
-            Failure::Call(CallError::Lost) => self.lose(),
+            Failure::Call(CallError::Lost) => self.context.lose_cause(Cause::Lost),
             Failure::Call(_) => {}
             Failure::Denied {
                 nr,
                 selector,
                 denied,
             } => {
-                let call = denied.log_event(self.executor.0, nr, selector);
-                self.rings.shared.log.write(call);
+                let call = denied.log_event(self.context.executor.0, nr, selector);
+                self.context.rings.shared.log.write(call);
             }
             Failure::Refused {
                 nr,
                 selector,
                 errno,
-            } => self.rings.shared.log.write(LogEvent::CallRefused {
-                session: self.executor.0,
+            } => self.context.rings.shared.log.write(LogEvent::CallRefused {
+                session: self.context.executor.0,
                 nr,
                 selector,
                 errno: errno.get(),
@@ -361,34 +388,23 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
                     errno: refusal.errno().get(),
                     cause: refusal.into(),
                 };
-                self.rings.shared.log.write(LogEvent::Region {
-                    session: self.executor.0,
+                self.context.rings.shared.log.write(LogEvent::Region {
+                    session: self.context.executor.0,
                     object: object.get(),
                     step: RegionStep::Map(failed),
                 });
             }
             Failure::Completion { .. }
             | Failure::RecordsDiverged { .. }
-            | Failure::ImportDiverged { .. } => {
-                self.log(failure.into());
-                self.lose();
-            }
+            | Failure::ImportDiverged { .. } => self.context.lose_cause(failure.into()),
         }
     }
+}
 
-    fn log(&self, cause: Cause) {
-        let session = self.executor.0;
-        let failed = LogEvent::SessionFailed { session, cause };
-        self.rings.shared.log.write(failed);
-    }
-
-    fn lose(&mut self) {
-        self.session_open.store(false, Ordering::Release);
-        if !self.lost.swap(true, Ordering::AcqRel) {
-            self.display.release_session(self.id);
-            self.rings.lose(self.generation, self.id);
-        }
-    }
+#[derive(Clone, Copy)]
+struct Workers<'a> {
+    io: &'a SessionIo,
+    binds: &'a BindWorker,
 }
 
 fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
@@ -397,7 +413,7 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
     objects: &mut Objects<R, S>,
     memory: &GuestMemoryMmap,
     display: &DisplayExports,
-    bind_worker: &BindWorker,
+    workers: Workers<'_>,
     job: Job,
 ) -> Result<Ran, Failure> {
     match job {
@@ -413,7 +429,12 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
                 segments: &segments,
                 pages: &mut pages,
             };
-            let forwarded = objects.call(session, memory, call, || bind_worker.drain_or_lost())?;
+            let forwarded = objects.call(session, memory, call, |target| match target {
+                DrainTarget::Binds => workers.binds.drain_or_lost(),
+                DrainTarget::Object(object) => workers.io.drain_object(object),
+                DrainTarget::Vm(vm) => workers.io.drain_vm(vm),
+                DrainTarget::Queue(queue) => workers.io.drain_queue(queue),
+            })?;
             Ok(Ran::Called(forwarded))
         }
         Job::Map(object) => {

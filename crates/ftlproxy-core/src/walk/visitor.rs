@@ -213,6 +213,10 @@ pub trait Visitor: Sized {
         Ok(())
     }
 
+    /// Records that the call mutates kernel session state even without creating/closing a tracked
+    /// resource or submitting GPU work.
+    fn mutates_session(&mut self) {}
+
     /// # Errors
     ///
     /// Fails with the error of the visitor for the rule.

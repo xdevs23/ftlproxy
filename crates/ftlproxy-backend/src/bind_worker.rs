@@ -2,17 +2,16 @@
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SendError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use ftlproxy_executor::{CallError, DeferredBind};
-use ftlproxy_log::{Cause, Event as LogEvent};
+use ftlproxy_log::Cause;
 use ftlproxy_wire::session::Executed;
-use ftlproxy_wire::{Errno, Reply, RequestId, SessionId};
+use ftlproxy_wire::{Errno, Reply, RequestId};
 
-use crate::delivery::Rings;
-use crate::display::DisplayExports;
+use crate::session::SessionContext;
 use crate::shared::Chain;
 
 pub(crate) struct PendingBind {
@@ -22,37 +21,8 @@ pub(crate) struct PendingBind {
     pub(crate) bind: DeferredBind,
 }
 
-#[derive(Clone)]
-pub(crate) struct BindWorkerContext {
-    pub(crate) session: SessionId,
-    pub(crate) executor: SessionId,
-    pub(crate) generation: u64,
-    pub(crate) lost: Arc<AtomicBool>,
-    pub(crate) session_open: Arc<AtomicBool>,
-    pub(crate) display: Arc<DisplayExports>,
-    pub(crate) rings: Rings,
-}
-
-impl BindWorkerContext {
-    fn lose(&self, errno: Errno) {
-        self.lose_cause(Cause::Refused { errno: errno.get() });
-    }
-
-    fn lose_cause(&self, cause: Cause) {
-        self.session_open.store(false, Ordering::Release);
-        if !self.lost.swap(true, Ordering::AcqRel) {
-            self.rings.shared.log.write(LogEvent::SessionFailed {
-                session: self.executor.0,
-                cause,
-            });
-            self.display.release_session(self.session);
-            self.rings.lose(self.generation, self.session);
-        }
-    }
-}
-
 pub(crate) struct BindWorker {
-    context: BindWorkerContext,
+    context: SessionContext,
     pending: Arc<AtomicUsize>,
     worker: Option<Worker>,
 }
@@ -68,7 +38,7 @@ enum BindMessage {
 }
 
 impl BindWorker {
-    pub(crate) fn new(context: BindWorkerContext) -> BindWorker {
+    pub(crate) fn new(context: SessionContext) -> BindWorker {
         BindWorker {
             context,
             pending: Arc::new(AtomicUsize::new(0)),
@@ -169,11 +139,7 @@ impl Drop for BindWorker {
     }
 }
 
-fn run_worker(
-    context: &BindWorkerContext,
-    pending: &AtomicUsize,
-    receiver: &Receiver<BindMessage>,
-) {
+fn run_worker(context: &SessionContext, pending: &AtomicUsize, receiver: &Receiver<BindMessage>) {
     for message in receiver {
         match message {
             BindMessage::Bind(item) => {
@@ -195,7 +161,7 @@ fn run_worker(
     }
 }
 
-fn run_pending(context: &BindWorkerContext, item: PendingBind) {
+fn run_pending(context: &SessionContext, item: PendingBind) {
     let PendingBind {
         chain,
         request,
@@ -216,7 +182,7 @@ fn run_pending(context: &BindWorkerContext, item: PendingBind) {
             );
         }
         Ok(Err(errno)) => {
-            context.lose(errno);
+            context.lose_cause(Cause::Refused { errno: errno.get() });
             context
                 .rings
                 .complete::<Vec<u8>>(context.generation, chain, request, Err(errno));

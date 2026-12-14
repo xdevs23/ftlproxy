@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use ftlproxy_backend_objects::{Failure, MapRefusal};
@@ -11,38 +10,33 @@ use ftlproxy_log::{Event as LogEvent, Log, RegionMapFailure, RegionMapOutcome, R
 use ftlproxy_wire::session::{Executed, ObjectId};
 use ftlproxy_wire::{Called, Errno, RequestId, SessionId};
 
-use super::SessionThread;
+use super::{SessionContext, SessionThread};
 use crate::bench::Bench;
-use crate::bind_worker::{BindWorker, BindWorkerContext, PendingBind};
+use crate::bind_worker::{BindWorker, PendingBind};
 use crate::delivery::Rings;
+use crate::io_pool::{IoPool, SessionIo};
 use ftlproxy_backend_test_support::NoIoctls;
 
 impl Bench {
     fn logged_for(&self, session: u32, failure: Failure) -> Vec<LogEvent> {
         let rings = Rings::new(&self.vrings, &self.device.shared);
         let display = self.device.current_display();
-        let lost = Arc::new(AtomicBool::new(false));
-        let session_open = Arc::new(AtomicBool::new(true));
-        let generation = self.generation();
-        let bind_worker = BindWorker::new(BindWorkerContext {
+        let context = SessionContext {
             session: SessionId(1),
             executor: SessionId(session),
-            generation,
-            lost: lost.clone(),
-            session_open: session_open.clone(),
-            display: display.clone(),
-            rings: rings.clone(),
-        });
-        let mut thread: SessionThread<'_, NoIoctls, dyn Session> = SessionThread {
-            id: SessionId(1),
-            generation,
-            executor: SessionId(session),
+            generation: self.generation(),
+            lost: Arc::new(AtomicBool::new(false)),
+            session_open: Arc::new(AtomicBool::new(true)),
+            display,
+            rings,
+        };
+        let session_io = SessionIo::new(IoPool::new(self.device.shared.clone()), context.clone());
+        let bind_worker = BindWorker::new(context.clone());
+        let mut thread: SessionThread<NoIoctls, dyn Session> = SessionThread {
+            context,
+            session_io,
             bind_worker,
             open: None,
-            lost,
-            session_open,
-            display,
-            rings: &rings,
         };
         thread.fail(failure);
         let records = Log::read(self.log.path()).unwrap();
@@ -95,7 +89,7 @@ fn a_call_that_the_executor_denied_is_not_logged_again() {
 fn bind_worker_drain_blocks_until_in_flight_bind_completes() {
     let bench = Bench::new();
     let rings = Rings::new(&bench.vrings, &bench.device.shared);
-    let mut worker = BindWorker::new(BindWorkerContext {
+    let mut worker = BindWorker::new(SessionContext {
         session: SessionId(1),
         executor: SessionId(1),
         generation: bench.generation(),

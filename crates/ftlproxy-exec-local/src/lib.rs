@@ -46,7 +46,7 @@ mod timelines;
 mod usage;
 mod watches;
 
-use call::{execute, execute_deferred};
+use call::{execute_deferred, execute_sync};
 
 pub struct Local<V> {
     render: PathBuf,
@@ -538,7 +538,7 @@ impl<V: HostVendorDriver> LocalSession<V> {
         let node = &*state.node;
         Ok(match request {
             SessionRequest::Call { nr, args, segments } => {
-                SessionReply::Executed(execute(&self.vendor, nr, args, segments, state)?)
+                SessionReply::Executed(execute_sync(&self.vendor, nr, args, segments, state)?)
             }
             SessionRequest::Read(range) => SessionReply::Bytes(state.objects.read(node, range)?),
             SessionRequest::Write(changes) => {

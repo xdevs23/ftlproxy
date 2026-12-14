@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use ftlproxy_core::walk::{Completion, Ioctl, Registry, Visitor};
 use ftlproxy_executor::{
-    CallError, CallOutcome, DeferredBind, DisplayFiles, Events, Executor, Session, discard_events,
+    CallError, CallOutcome, CancelFlag, DeferredBind, DisplayFiles, Events, Executor, PendingCall,
+    Session, discard_events,
 };
 use ftlproxy_log::{Event, Log, LogFile};
 use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
@@ -82,7 +83,7 @@ impl Session for DeferredStubSession {
 
     fn call_deferred(&mut self, _: u32, args: &[u8], _: &[u8]) -> Result<CallOutcome, CallError> {
         let result = self.outcomes.lock().unwrap().pop_front().unwrap();
-        Ok(CallOutcome {
+        Ok(CallOutcome::DeferredBind {
             executed: Executed {
                 called: Called {
                     result: Ok(Vec::new()),
@@ -91,7 +92,7 @@ impl Session for DeferredStubSession {
                 fence: None,
                 banned_queue: None,
             },
-            deferred_bind: Some(DeferredBind::new(move || result)),
+            bind: DeferredBind::new(move || result),
         })
     }
 }
@@ -120,8 +121,12 @@ fn deferred_call_is_logged_only_after_wait_completes() {
     );
     let mut session = logged.open(discard_events()).unwrap();
 
-    let first = session.call_deferred(0x40, &[], &[]).unwrap();
-    let first_bind = first.deferred_bind.unwrap();
+    let CallOutcome::DeferredBind {
+        bind: first_bind, ..
+    } = session.call_deferred(0x40, &[], &[]).unwrap()
+    else {
+        panic!("expected CallOutcome::DeferredBind");
+    };
     assert_eq!(
         logged_calls(log_file.path()),
         [],
@@ -130,8 +135,12 @@ fn deferred_call_is_logged_only_after_wait_completes() {
     first_bind.wait().unwrap();
     assert_eq!(logged_calls(log_file.path()), [(7, 0x40, None)]);
 
-    let second = session.call_deferred(0x41, &[], &[]).unwrap();
-    let second_bind = second.deferred_bind.unwrap();
+    let CallOutcome::DeferredBind {
+        bind: second_bind, ..
+    } = session.call_deferred(0x41, &[], &[]).unwrap()
+    else {
+        panic!("expected CallOutcome::DeferredBind");
+    };
     assert_eq!(
         logged_calls(log_file.path()),
         [(7, 0x40, None)],
@@ -142,4 +151,138 @@ fn deferred_call_is_logged_only_after_wait_completes() {
         logged_calls(log_file.path()),
         [(7, 0x40, None), (7, 0x41, Some(Errno::EIO.get()))]
     );
+}
+
+enum ConcurrentStubOutcome {
+    Executed(Result<(), Errno>),
+    Refused(Errno),
+}
+
+struct ConcurrentStubExecutor {
+    outcomes: Arc<Mutex<VecDeque<ConcurrentStubOutcome>>>,
+}
+
+impl ConcurrentStubExecutor {
+    fn new(outcomes: impl IntoIterator<Item = ConcurrentStubOutcome>) -> ConcurrentStubExecutor {
+        ConcurrentStubExecutor {
+            outcomes: Arc::new(Mutex::new(outcomes.into_iter().collect())),
+        }
+    }
+}
+
+impl Executor for ConcurrentStubExecutor {
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+        Ok(Box::new(ConcurrentStubSession {
+            outcomes: self.outcomes.clone(),
+        }))
+    }
+
+    fn health(&self) -> Health {
+        Health::Ok
+    }
+
+    fn replies(&self) -> bool {
+        true
+    }
+
+    fn release_export(&self, _: ExportId) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
+    }
+}
+
+struct ConcurrentStubSession {
+    outcomes: Arc<Mutex<VecDeque<ConcurrentStubOutcome>>>,
+}
+
+impl Session for ConcurrentStubSession {
+    fn id(&self) -> SessionId {
+        SessionId(9)
+    }
+
+    fn run(&mut self, _: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
+        unreachable!("test only exercises call_deferred")
+    }
+
+    fn call_deferred(&mut self, _: u32, args: &[u8], _: &[u8]) -> Result<CallOutcome, CallError> {
+        let outcome = self.outcomes.lock().unwrap().pop_front().unwrap();
+        let args = args.to_vec();
+        Ok(CallOutcome::Concurrent(PendingCall::new(
+            move |_| match outcome {
+                ConcurrentStubOutcome::Executed(result) => Ok(Executed {
+                    called: Called {
+                        result: result.map(|()| Vec::new()),
+                        args,
+                    },
+                    fence: None,
+                    banned_queue: None,
+                }),
+                ConcurrentStubOutcome::Refused(errno) => Err(CallError::Refused(errno)),
+            },
+            None,
+            None,
+        )))
+    }
+}
+
+#[test]
+fn concurrent_call_is_logged_only_after_run_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = LogFile::create(dir.path(), "test-logged-concurrent").unwrap();
+    let logged = Logged::new(
+        ConcurrentStubExecutor::new([
+            ConcurrentStubOutcome::Executed(Ok(())),
+            ConcurrentStubOutcome::Executed(Err(Errno::ETIME)),
+            ConcurrentStubOutcome::Refused(Errno::ECANCELED),
+        ]),
+        log_file.log().clone(),
+        EmptyRegistry,
+    );
+    let mut session = logged.open(discard_events()).unwrap();
+
+    let CallOutcome::Concurrent(first) = session.call_deferred(0x50, &[], &[]).unwrap() else {
+        panic!("expected CallOutcome::Concurrent");
+    };
+    assert_eq!(logged_calls(log_file.path()), []);
+    assert!(first.run(&CancelFlag::new()).unwrap().called.result.is_ok());
+    assert_eq!(logged_calls(log_file.path()), [(9, 0x50, None)]);
+
+    let CallOutcome::Concurrent(second) = session.call_deferred(0x51, &[], &[]).unwrap() else {
+        panic!("expected CallOutcome::Concurrent");
+    };
+    assert_eq!(logged_calls(log_file.path()), [(9, 0x50, None)]);
+    assert_eq!(
+        second.run(&CancelFlag::new()).unwrap().called.result,
+        Err(Errno::ETIME)
+    );
+    assert_eq!(
+        logged_calls(log_file.path()),
+        [(9, 0x50, None), (9, 0x51, Some(Errno::ETIME.get()))]
+    );
+
+    let CallOutcome::Concurrent(third) = session.call_deferred(0x52, &[], &[]).unwrap() else {
+        panic!("expected CallOutcome::Concurrent");
+    };
+    assert!(matches!(
+        third.run(&CancelFlag::new()),
+        Err(CallError::Refused(Errno::ECANCELED))
+    ));
+    let refused: Vec<_> = Log::read(log_file.path())
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record.event {
+            Event::CallRefused {
+                session, nr, errno, ..
+            } => Some((session, nr, errno)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, [(9, 0x52, Errno::ECANCELED.get())]);
 }

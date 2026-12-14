@@ -533,6 +533,10 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
         }
     }
 
+    fn mutates_session(&mut self) {
+        self.intents.changes = true;
+    }
+
     fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Errno> {
         Err(rule.errno())
     }

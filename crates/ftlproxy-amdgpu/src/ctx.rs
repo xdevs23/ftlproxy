@@ -140,6 +140,7 @@ impl Walk for Ctx {
                 ) {
                     return v.deny(&Refusal::UnknownValue);
                 }
+                v.mutates_session();
                 let input_mut: &mut DrmAmdgpuCtxIn = zerocopy::transmute_mut!(s);
                 v.scalar(&mut input_mut.op)?;
                 v.scalar(&mut input_mut.flags)?;

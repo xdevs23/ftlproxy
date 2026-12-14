@@ -157,7 +157,7 @@ impl Setup {
         if let Some(runs) = runs {
             pages::push(&mut list, runs).unwrap();
         }
-        let mut forwarded = self.objects.call(
+        let forwarded = self.objects.call(
             self.executor.as_mut(),
             &self.memory,
             ftlproxy_backend_objects::CallArgs {
@@ -166,20 +166,26 @@ impl Setup {
                 segments,
                 pages: &mut list,
             },
-            || Ok(()),
+            |_| Ok(()),
         )?;
-        if let Some(bind) = forwarded.deferred_bind.take() {
-            bind.wait().map_err(|_| Failure::Call(CallError::Lost))?;
-        }
-        let returned_segments = forwarded
-            .executed
+        let executed = match forwarded {
+            ftlproxy_backend_objects::Forwarded::Ready { executed, .. } => executed,
+            ftlproxy_backend_objects::Forwarded::DeferredBind { executed, bind, .. } => {
+                bind.wait().map_err(|_| Failure::Call(CallError::Lost))?;
+                executed
+            }
+            ftlproxy_backend_objects::Forwarded::Concurrent { call, .. } => call
+                .run(&ftlproxy_executor::CancelFlag::new())
+                .map_err(Failure::Call)?,
+        };
+        let returned_segments = executed
             .called
             .result
             .map_err(|errno| Failure::Call(CallError::Refused(errno)))?;
         assert!(returned_segments.is_empty(), "the call returns no segments");
         Ok((
-            T::read_from_bytes(&forwarded.executed.called.args).unwrap(),
-            forwarded.executed.fence,
+            T::read_from_bytes(&executed.called.args).unwrap(),
+            executed.fence,
         ))
     }
 

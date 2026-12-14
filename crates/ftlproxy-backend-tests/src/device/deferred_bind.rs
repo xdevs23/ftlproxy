@@ -313,13 +313,14 @@ impl DeferredSession {
             }
             _ => {}
         }
-        CallOutcome {
-            executed: Executed {
-                called: Called { result, args: out },
-                fence,
-                banned_queue: None,
-            },
-            deferred_bind,
+        let executed = Executed {
+            called: Called { result, args: out },
+            fence,
+            banned_queue: None,
+        };
+        match deferred_bind {
+            Some(bind) => CallOutcome::DeferredBind { executed, bind },
+            None => CallOutcome::Ready(executed),
         }
     }
 }
@@ -341,13 +342,16 @@ impl Session for DeferredSession {
 
     fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
         match request {
-            SessionRequest::Call { nr, args, .. } => {
-                let outcome = self.run_call(nr, args);
-                if let Some(bind) = outcome.deferred_bind {
+            SessionRequest::Call { nr, args, .. } => match self.run_call(nr, args) {
+                CallOutcome::Ready(executed) => Ok(SessionReply::Executed(executed)),
+                CallOutcome::DeferredBind { executed, bind } => {
                     bind.wait().map_err(|_| CallError::Lost)?;
+                    Ok(SessionReply::Executed(executed))
                 }
-                Ok(SessionReply::Executed(outcome.executed))
-            }
+                CallOutcome::Concurrent(pending) => Ok(SessionReply::Executed(
+                    pending.run(&ftlproxy_executor::CancelFlag::new())?,
+                )),
+            },
             SessionRequest::Write(_) => Ok(SessionReply::Done),
             SessionRequest::Read(range) => Ok(SessionReply::Bytes(vec![0; range.len as usize])),
             SessionRequest::ReadChanged(ranges) => {
@@ -390,11 +394,14 @@ impl InProcess for DeferredSession {
     }
 
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
-        let outcome = self.bind_call_deferred(call)?;
-        if let Some(bind) = outcome.deferred_bind {
-            bind.wait().map_err(|_| CallError::Lost)?;
+        match self.bind_call_deferred(call)? {
+            CallOutcome::Ready(executed) => Ok(executed),
+            CallOutcome::DeferredBind { executed, bind } => {
+                bind.wait().map_err(|_| CallError::Lost)?;
+                Ok(executed)
+            }
+            CallOutcome::Concurrent(pending) => pending.run(&ftlproxy_executor::CancelFlag::new()),
         }
-        Ok(outcome.executed)
     }
 
     fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
@@ -404,16 +411,17 @@ impl InProcess for DeferredSession {
             } else {
                 (Ok(Vec::new()), self.take_bind_deferred())
             };
-        Ok(CallOutcome {
-            executed: Executed {
-                called: Called {
-                    result,
-                    args: call.args.to_vec(),
-                },
-                fence: None,
-                banned_queue: None,
+        let executed = Executed {
+            called: Called {
+                result,
+                args: call.args.to_vec(),
             },
-            deferred_bind,
+            fence: None,
+            banned_queue: None,
+        };
+        Ok(match deferred_bind {
+            Some(bind) => CallOutcome::DeferredBind { executed, bind },
+            None => CallOutcome::Ready(executed),
         })
     }
 

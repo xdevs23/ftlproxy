@@ -22,6 +22,7 @@ use crate::DeviceExecutor;
 use crate::delivery::{Outgoing, Rings, SessionQueues};
 use crate::display::{DisplayExports, DisplayLimits, DisplayRelease};
 use crate::hello::{Answer, HelloReplies};
+use crate::io_pool::IoPool;
 use crate::ring::{Ring, Start};
 use crate::session::{
     Job, Message, Release, ReleaseDisplay, SessionGuest, SessionTables, Work, run_session,
@@ -54,6 +55,7 @@ pub(crate) struct Device<R, E: DeviceExecutor + ?Sized = dyn Executor> {
     display_release: DisplayRelease,
     display_limits: DisplayLimits,
     display: Arc<Mutex<Arc<DisplayExports>>>,
+    io_pool: Arc<IoPool>,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -96,6 +98,19 @@ where
             display_release.clone(),
             config.display_limits,
         ));
+        let shared = Arc::new(Shared {
+            sessions: Mutex::default(),
+            memory: Mutex::new(GuestMemoryAtomic::new(GuestMemoryMmap::new())),
+            ram: Mutex::new(GuestMemoryAtomic::new(GuestMemoryMmap::new())),
+            pending: Mutex::default(),
+            waiting_replies: Mutex::default(),
+            waiting_answers: Mutex::default(),
+            started: Condvar::new(),
+            generation: AtomicU64::new(0),
+            held: Mutex::default(),
+            confirmed: Condvar::new(),
+            log,
+        });
         Device {
             shares: Mutex::new(Arc::new(Shares::new(release.clone()))),
             release,
@@ -103,6 +118,7 @@ where
             display_release,
             display_limits: config.display_limits,
             display: Arc::new(Mutex::new(display)),
+            io_pool: IoPool::new(shared.clone()),
             executor,
             registry,
             residency: objects.residency,
@@ -110,19 +126,7 @@ where
             region: config.region,
             identity: config.identity,
             hello: config.hello,
-            shared: Arc::new(Shared {
-                sessions: Mutex::default(),
-                memory: Mutex::new(GuestMemoryAtomic::new(GuestMemoryMmap::new())),
-                ram: Mutex::new(GuestMemoryAtomic::new(GuestMemoryMmap::new())),
-                pending: Mutex::default(),
-                waiting_replies: Mutex::default(),
-                waiting_answers: Mutex::default(),
-                started: Condvar::new(),
-                generation: AtomicU64::new(0),
-                held: Mutex::default(),
-                confirmed: Condvar::new(),
-                log,
-            }),
+            shared,
         }
     }
 
@@ -473,6 +477,7 @@ where
             shares.clone(),
             needs_session_events,
         );
+        let io_pool = self.io_pool.clone();
         let thread = thread::Builder::new()
             .name(format!("session {}", id.0))
             .spawn(move || {
@@ -480,6 +485,7 @@ where
                     shares: &shares,
                     display,
                     open: session_open,
+                    io_pool,
                 };
                 run_session(id, generation, session, objects, tables, &receiver, &rings);
             })
@@ -513,6 +519,7 @@ where
         ));
         let ended_display = std::mem::replace(&mut *lock(&self.display), fresh_display);
         drop(sessions);
+        self.io_pool.cancel_before(generation);
         lock(&self.shared.pending).clear();
         waiting.clear();
         self.shared.started.notify_all();
@@ -559,6 +566,13 @@ where
     pub(crate) fn join_sessions(&self) {
         let threads = std::mem::take(&mut lock(&self.shared.sessions).threads);
         join(threads);
+        self.io_pool.shutdown();
+    }
+}
+
+impl<R, E: DeviceExecutor + ?Sized> Drop for Device<R, E> {
+    fn drop(&mut self) {
+        self.io_pool.shutdown();
     }
 }
 

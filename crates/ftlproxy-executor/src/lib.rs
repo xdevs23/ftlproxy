@@ -4,7 +4,9 @@
 
 use std::error::Error;
 use std::os::fd::OwnedFd;
+use std::os::unix::thread::RawPthread;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fmt, io};
 
 use ftlproxy_host_driver::wire_errno_from_raw;
@@ -192,10 +194,110 @@ impl fmt::Debug for DeferredBind {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    #[must_use]
+    pub fn new() -> CancelFlag {
+        CancelFlag(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+pub type Interrupter = Arc<dyn Fn(RawPthread) -> Result<(), Errno> + Send + Sync>;
+
+pub type Disarmer = Arc<dyn Fn() + Send + Sync>;
+
+type PendingRun = Box<dyn FnOnce(&CancelFlag) -> Result<Executed<Vec<u8>>, CallError> + Send>;
+
+pub struct PendingCall {
+    run: PendingRun,
+    interrupt: Option<Interrupter>,
+    disarm: Option<Disarmer>,
+}
+
+impl PendingCall {
+    #[must_use]
+    pub fn new(
+        run: impl FnOnce(&CancelFlag) -> Result<Executed<Vec<u8>>, CallError> + Send + 'static,
+        interrupt: Option<Interrupter>,
+        disarm: Option<Disarmer>,
+    ) -> PendingCall {
+        PendingCall {
+            run: Box::new(run),
+            interrupt,
+            disarm,
+        }
+    }
+
+    #[must_use]
+    pub fn interrupter(&self) -> Option<Interrupter> {
+        self.interrupt.clone()
+    }
+
+    #[must_use]
+    pub fn disarmer(&self) -> Option<Disarmer> {
+        self.disarm.clone()
+    }
+
+    /// # Errors
+    ///
+    /// Fails with [`CallError`] when the call is refused, denied, cancelled, or loses the session.
+    pub fn run(self, cancel: &CancelFlag) -> Result<Executed<Vec<u8>>, CallError> {
+        (self.run)(cancel)
+    }
+
+    #[must_use]
+    pub fn map_result(
+        self,
+        f: impl FnOnce(Result<Executed<Vec<u8>>, CallError>) -> Result<Executed<Vec<u8>>, CallError>
+        + Send
+        + 'static,
+    ) -> PendingCall {
+        let PendingCall {
+            run,
+            interrupt,
+            disarm,
+        } = self;
+        PendingCall {
+            run: Box::new(move |cancel| f(run(cancel))),
+            interrupt,
+            disarm,
+        }
+    }
+
+    #[must_use]
+    pub fn map_executed(
+        self,
+        f: impl FnOnce(Executed<Vec<u8>>) -> Result<Executed<Vec<u8>>, CallError> + Send + 'static,
+    ) -> PendingCall {
+        self.map_result(move |result| result.and_then(f))
+    }
+}
+
+impl fmt::Debug for PendingCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingCall(..)")
+    }
+}
+
 #[derive(Debug)]
-pub struct CallOutcome {
-    pub executed: Executed<Vec<u8>>,
-    pub deferred_bind: Option<DeferredBind>,
+pub enum CallOutcome {
+    Ready(Executed<Vec<u8>>),
+    DeferredBind {
+        executed: Executed<Vec<u8>>,
+        bind: DeferredBind,
+    },
+    Concurrent(PendingCall),
 }
 
 pub trait Session: Send {
@@ -230,10 +332,7 @@ pub trait Session: Send {
         args: &[u8],
         segments: &[u8],
     ) -> Result<CallOutcome, CallError> {
-        Ok(CallOutcome {
-            executed: self.call(nr, args, segments)?,
-            deferred_bind: None,
-        })
+        Ok(CallOutcome::Ready(self.call(nr, args, segments)?))
     }
 
     /// # Errors

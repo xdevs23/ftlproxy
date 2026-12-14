@@ -259,10 +259,12 @@ impl FileVmSetup {
                 segments,
                 pages: &mut list,
             },
-            || Ok(()),
+            |_| Ok(()),
         )?;
-        assert_eq!(forwarded.ended, []);
-        let executed = forwarded.executed;
+        let ftlproxy_backend_objects::Forwarded::Ready { executed, ended } = forwarded else {
+            panic!("file_vm tests expect synchronous Forwarded::Ready");
+        };
+        assert_eq!(ended, []);
         let returned = executed
             .called
             .result

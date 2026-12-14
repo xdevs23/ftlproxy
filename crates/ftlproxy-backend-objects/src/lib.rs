@@ -13,8 +13,9 @@ use ftlproxy_residency::{New, Residency, Resident};
 use ftlproxy_wire::session::ObjectId;
 
 pub use bind::{Bind, BindContext, Rewritten};
+pub use call::CallRefs;
 pub use failure::{Failure, MapRefusal};
-pub use forward::{CallArgs, Forwarded};
+pub use forward::{CallArgs, DrainTarget, Forwarded};
 pub use guest::{Guest, HoldTimes};
 pub use session::SessionOps;
 pub use shares::{ReleaseExport, Shares};

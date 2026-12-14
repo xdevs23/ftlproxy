@@ -4,14 +4,14 @@ use std::collections::hash_map::Entry;
 
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::walk::{Backing, Binding};
-use ftlproxy_executor::{BindCall, CallError, CallOutcome, DeferredBind};
+use ftlproxy_executor::{BindCall, CallError, CallOutcome, DeferredBind, PendingCall};
 use ftlproxy_log::RecordedId;
 use ftlproxy_residency::{ExecutorForm, Resident};
-use ftlproxy_wire::session::{Executed, ObjectId, SessionEvent};
+use ftlproxy_wire::session::{Executed, ObjectId, QueueId, SessionEvent, VmId};
 use ftlproxy_wire::{Called, Errno};
 use vm_memory::GuestMemoryMmap;
 
-use super::call::{Call, CallFailure, NewObjectId, Returned, Sent, write_new_object_id};
+use super::call::{Call, CallFailure, CallRefs, NewObjectId, Returned, Sent, write_new_object_id};
 use super::completions::cancel_ended;
 use super::{BindContext, Failure, Objects, SessionOps};
 
@@ -22,10 +22,28 @@ pub struct CallArgs<'a> {
     pub pages: &'a mut [u8],
 }
 
-pub struct Forwarded {
-    pub executed: Executed<Vec<u8>>,
-    pub ended: Vec<SessionEvent>,
-    pub deferred_bind: Option<DeferredBind>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainTarget {
+    Binds,
+    Object(ObjectId),
+    Vm(VmId),
+    Queue(QueueId),
+}
+
+pub enum Forwarded {
+    Ready {
+        executed: Executed<Vec<u8>>,
+        ended: Vec<SessionEvent>,
+    },
+    DeferredBind {
+        executed: Executed<Vec<u8>>,
+        ended: Vec<SessionEvent>,
+        bind: DeferredBind,
+    },
+    Concurrent {
+        call: PendingCall,
+        refs: CallRefs,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -44,11 +62,11 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         session: &mut S,
         memory: &GuestMemoryMmap,
         call: CallArgs<'_>,
-        drain_binds: impl FnOnce() -> Result<(), CallError>,
+        drain: impl FnMut(DrainTarget) -> Result<(), CallError>,
     ) -> Result<Forwarded, Failure> {
         let nr = call.nr;
         let args = call.args;
-        self.try_call(session, memory, call, drain_binds)
+        self.try_call(session, memory, call, drain)
             .map_err(|failure| failure.into_failure(&self.registry, nr, args))
     }
 
@@ -62,7 +80,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             segments,
             pages,
         }: CallArgs<'_>,
-        drain_binds: impl FnOnce() -> Result<(), CallError>,
+        mut drain: impl FnMut(DrainTarget) -> Result<(), CallError>,
     ) -> Result<Forwarded, CallFailure> {
         let read = Sent::read(
             &self.registry,
@@ -74,15 +92,20 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             self.bind.is_some(),
         )?;
         let Some(mut call) = read else {
-            let CallOutcome {
-                executed,
-                deferred_bind,
-            } = session.call_deferred(nr, args, segments)?;
-            let ended = Vec::new();
-            return Ok(Forwarded {
-                executed,
-                ended,
-                deferred_bind,
+            return Ok(match session.call_deferred(nr, args, segments)? {
+                CallOutcome::Ready(executed) => Forwarded::Ready {
+                    executed,
+                    ended: Vec::new(),
+                },
+                CallOutcome::DeferredBind { executed, bind } => Forwarded::DeferredBind {
+                    executed,
+                    ended: Vec::new(),
+                    bind,
+                },
+                CallOutcome::Concurrent(call) => Forwarded::Concurrent {
+                    call,
+                    refs: CallRefs::default(),
+                },
             });
         };
         let new = call.new.take();
@@ -97,29 +120,40 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             return Err(CallFailure::Refused(Errno::EINVAL));
         }
         self.write_used(session, memory, &call)?;
-        let CallOutcome {
-            executed,
-            deferred_bind,
-        } = if guest_pages {
-            CallOutcome {
-                executed: self
-                    .create_guest_object(nr, args)
+        let outcome = if guest_pages {
+            CallOutcome::Ready(
+                self.create_guest_object(nr, args)
                     .map_err(CallFailure::Refused)?,
-                deferred_bind: None,
-            }
+            )
         } else if call.vm.is_some() && self.bind.is_some() {
             self.rewritten_bind(session, memory, nr, args, segments, &call)?
         } else if let Some(id) = call.closed.filter(|&id| self.guest_object(id)) {
-            drain_binds()?;
-            CallOutcome {
-                executed: self.close_guest_object(session, args, id)?,
-                deferred_bind: None,
-            }
+            drain(DrainTarget::Binds)?;
+            drain(DrainTarget::Object(id))?;
+            CallOutcome::Ready(self.close_guest_object(session, args, id)?)
         } else {
-            if call.closed_vm.is_some() || call.closed_queue.is_some() {
-                drain_binds()?;
+            if let Some(id) = call.closed {
+                drain(DrainTarget::Object(id))?;
+            }
+            if let Some(vm) = call.closed_vm {
+                drain(DrainTarget::Binds)?;
+                drain(DrainTarget::Vm(vm))?;
+            }
+            if let Some(queue) = call.closed_queue {
+                drain(DrainTarget::Binds)?;
+                drain(DrainTarget::Queue(queue))?;
             }
             self.forward_call(session, nr, args, segments, &call)?
+        };
+        let (executed, deferred_bind) = match outcome {
+            CallOutcome::Ready(executed) => (executed, None),
+            CallOutcome::DeferredBind { executed, bind } => (executed, Some(bind)),
+            CallOutcome::Concurrent(pending) => {
+                return Ok(Forwarded::Concurrent {
+                    call: pending,
+                    refs: call.refs,
+                });
+            }
         };
         let ended = match executed.called.result {
             Ok(_) => self.record(
@@ -135,10 +169,13 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             )?,
             Err(_) => Vec::new(),
         };
-        Ok(Forwarded {
-            executed,
-            ended,
-            deferred_bind,
+        Ok(match deferred_bind {
+            Some(bind) => Forwarded::DeferredBind {
+                executed,
+                ended,
+                bind,
+            },
+            None => Forwarded::Ready { executed, ended },
         })
     }
 

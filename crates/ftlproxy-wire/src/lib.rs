@@ -116,6 +116,8 @@ impl Errno {
     pub const EPERM: Errno = Errno::known(linux::EPERM);
     /// No such file or directory: no object or watch of that id.
     pub const ENOENT: Errno = Errno::known(linux::ENOENT);
+    /// No such process: the target thread already exited.
+    pub const ESRCH: Errno = Errno::known(linux::ESRCH);
     /// Argument list too long: more links of an extension chain than the callee accepts.
     pub const E2BIG: Errno = Errno::known(linux::E2BIG);
     /// Bad file descriptor.

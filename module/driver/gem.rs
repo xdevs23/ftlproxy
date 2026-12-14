@@ -337,6 +337,7 @@ impl NewCallerObject {
 struct Mapping {
     mapped: Option<Mapped>,
     releases: u64,
+    releasing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -375,6 +376,7 @@ impl ObjectRef {
                 let mapping = Mapping {
                     mapped: None,
                     releases: 0,
+                    releasing: false,
                 };
                 Place::Host(KBox::pin_init(new_mutex!(mapping), GFP_KERNEL)?)
             }
@@ -726,9 +728,10 @@ unsafe extern "C" fn fault(vmf: *mut sys::vm_fault) -> sys::vm_fault_t {
     let Some((pfn, left)) = run else {
         return SIGBUS;
     };
-    let Ok((_resumed, ())) = object.resumed(|_, _| ()) else {
+    let Ok((resumed, ())) = object.resumed(|_, _| ()) else {
         return SIGBUS;
     };
+    let _fault = resumed.begin_fault();
     // SAFETY: the mapping is a mixed map, and the pages are the object's.
     unsafe { insert(sys::vmf_insert_mixed, vma, address, pfn, left.min(room)) }
 }
@@ -748,7 +751,15 @@ unsafe fn fault_host(
         return SIGBUS;
     };
     loop {
+        let seen = object.link.resumes();
         let mut state = mapping.lock();
+        if state.releasing {
+            drop(state);
+            if object.link.wait_resumed(seen).is_err() {
+                return SIGBUS;
+            }
+            continue;
+        }
         if state.mapped.is_none() {
             let releases = state.releases;
             drop(state);
@@ -765,22 +776,29 @@ unsafe fn fault_host(
                 Err(_) => return SIGBUS,
             };
             state = mapping.lock();
-            if state.releases != releases {
+            if state.releasing || state.releases != releases {
                 continue;
             }
             state.mapped = Some(Mapped { home, offset });
         }
         drop(state);
-        let Ok((_resumed, ())) = object.resumed(|_, _| ()) else {
+        let Ok((resumed, ())) = object.resumed(|_, _| ()) else {
             return SIGBUS;
         };
         let state = mapping.lock();
+        if state.releasing {
+            drop(state);
+            drop(resumed);
+            continue;
+        }
         let Some(Mapped { offset, .. }) = state.mapped else {
             continue;
         };
         let Some((pfn, left)) = frames(region, offset, object, page) else {
             return SIGBUS;
         };
+        drop(state);
+        let _fault = resumed.begin_fault();
         // SAFETY: the caller vouches for the mapping, and the frames are the object's in the
         // shared memory region.
         return unsafe { insert(sys::vmf_insert_pfn, vma, address, pfn, left.min(room)) };
@@ -841,7 +859,36 @@ impl RegisteredObject {
     ///
     /// The object is registered as `home`, as it is until its release removes it from the
     /// registry while the link is locked, which the caller has locked.
-    pub(crate) unsafe fn unmap(&self, home: SessionObject) {
+    pub(crate) unsafe fn begin_release(&self, home: SessionObject) -> bool {
+        // SAFETY: the object is valid while it is registered.
+        let object = unsafe { self.0.as_ref() };
+        if let Place::Host(mapping) = &object.place {
+            let mut state = mapping.lock();
+            state.releases = state.releases.wrapping_add(1);
+            state.releasing = true;
+            if state.mapped.is_some_and(|mapped| mapped.home == home) {
+                state.mapped = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// # Safety
+    ///
+    /// As for [`RegisteredObject::begin_release`].
+    pub(crate) unsafe fn end_release(&self) {
+        // SAFETY: the object is valid while it is registered.
+        let object = unsafe { self.0.as_ref() };
+        if let Place::Host(mapping) = &object.place {
+            mapping.lock().releasing = false;
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As for [`RegisteredObject::begin_release`].
+    pub(crate) unsafe fn detach(&self, home: SessionObject) -> bool {
         // SAFETY: the object is valid while it is registered.
         let object = unsafe { self.0.as_ref() };
         if let Place::Host(mapping) = &object.place {
@@ -849,15 +896,15 @@ impl RegisteredObject {
             state.releases = state.releases.wrapping_add(1);
             if state.mapped.is_some_and(|mapped| mapped.home == home) {
                 state.mapped = None;
-                // SAFETY: the object is valid, and so is its device.
-                unsafe { sys::ftlproxy_gem_unmap_user((&raw const object.gem).cast_mut()) };
+                return true;
             }
         }
+        false
     }
 
     /// # Safety
     ///
-    /// As for [`RegisteredObject::unmap`].
+    /// As for [`RegisteredObject::begin_release`].
     pub(crate) unsafe fn zap(&self) {
         // SAFETY: the object is valid while it is registered, and so is its device.
         unsafe { sys::ftlproxy_gem_unmap_user((&raw const self.0.as_ref().gem).cast_mut()) };

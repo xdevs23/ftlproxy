@@ -28,6 +28,7 @@ mod delivery;
 mod device;
 mod display;
 mod hello;
+mod io_pool;
 mod ring;
 mod session;
 mod shared;

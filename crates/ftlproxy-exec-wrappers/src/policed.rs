@@ -81,29 +81,38 @@ struct PolicedSession<S: ?Sized, R> {
 }
 
 impl<S: ?Sized, R: HostVendor> PolicedSession<S, R> {
+    fn rewrite_for(&self, nr: u32, args: &[u8]) -> Option<HostRewrite> {
+        self.registry
+            .operation(nr, args)
+            .and_then(|operation| self.registry.host_rewrite(operation))
+    }
+
     fn apply_rewrite(
         &self,
         nr: u32,
         args: &[u8],
         executed: &mut Executed<Vec<u8>>,
     ) -> Result<(), CallError> {
-        let rewrite = self
-            .registry
-            .operation(nr, args)
-            .and_then(|operation| self.registry.host_rewrite(operation));
-        if let (Some(rewrite), Ok(returned)) = (rewrite, &mut executed.called.result)
-            && let Some(data) = Segments::new(returned).next()
-        {
-            let data = data.map_err(|_| CallError::Refused(Errno::EIO))?;
-            match rewrite {
-                HostRewrite::Data(apply) => {
-                    apply(data).map_err(|_| CallError::Refused(Errno::EIO))?;
-                }
-                HostRewrite::Unsupported => executed.called.result = Err(Errno::ENODEV),
-            }
-        }
-        Ok(())
+        apply_host_rewrite(self.rewrite_for(nr, args), executed)
     }
+}
+
+fn apply_host_rewrite(
+    rewrite: Option<HostRewrite>,
+    executed: &mut Executed<Vec<u8>>,
+) -> Result<(), CallError> {
+    if let (Some(rewrite), Ok(returned)) = (rewrite, &mut executed.called.result)
+        && let Some(data) = Segments::new(returned).next()
+    {
+        let data = data.map_err(|_| CallError::Refused(Errno::EIO))?;
+        match rewrite {
+            HostRewrite::Data(apply) => {
+                apply(data).map_err(|_| CallError::Refused(Errno::EIO))?;
+            }
+            HostRewrite::Unsupported => executed.called.result = Err(Errno::ENODEV),
+        }
+    }
+    Ok(())
 }
 
 impl<S: Session + ?Sized, R: HostVendor> Session for PolicedSession<S, R> {
@@ -126,9 +135,23 @@ impl<S: Session + ?Sized, R: HostVendor> Session for PolicedSession<S, R> {
         args: &[u8],
         segments: &[u8],
     ) -> Result<CallOutcome, CallError> {
-        let mut outcome = self.inner.call_deferred(nr, args, segments)?;
-        self.apply_rewrite(nr, args, &mut outcome.executed)?;
-        Ok(outcome)
+        let rewrite = self.rewrite_for(nr, args);
+        match self.inner.call_deferred(nr, args, segments)? {
+            CallOutcome::Ready(mut executed) => {
+                apply_host_rewrite(rewrite, &mut executed)?;
+                Ok(CallOutcome::Ready(executed))
+            }
+            CallOutcome::DeferredBind { mut executed, bind } => {
+                apply_host_rewrite(rewrite, &mut executed)?;
+                Ok(CallOutcome::DeferredBind { executed, bind })
+            }
+            CallOutcome::Concurrent(pending) => Ok(CallOutcome::Concurrent(pending.map_executed(
+                move |mut executed| {
+                    apply_host_rewrite(rewrite, &mut executed)?;
+                    Ok(executed)
+                },
+            ))),
+        }
     }
 }
 
@@ -155,5 +178,173 @@ impl<S: InProcessSession + ?Sized, R> InProcess for PolicedSession<S, R> {
 
     fn object_file(&mut self, object: ObjectId) -> Result<ObjectFile, ObjectFileError> {
         self.inner.object_file(object)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
+    use ftlproxy_core::rewrite::Malformed;
+    use ftlproxy_core::walk::{Completion, Feature, Ioctl, Operation, Registry, Visitor};
+    use ftlproxy_executor::{
+        CallError, CallOutcome, CancelFlag, DisplayFiles, Events, Executor, PendingCall, Session,
+        discard_events,
+    };
+    use ftlproxy_wire::segment;
+    use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
+    use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
+
+    use super::Policed;
+
+    const NR_DATA: u32 = 0x60;
+    const NR_UNSUPPORTED: u32 = 0x61;
+
+    #[derive(Clone, Copy)]
+    struct TestVendor;
+
+    impl Registry for TestVendor {
+        fn ioctl<V: Visitor>(&self, _: u32) -> Option<Ioctl<V>> {
+            None
+        }
+
+        fn file_vm(&self) -> Option<Completion> {
+            None
+        }
+
+        fn operation(&self, nr: u32, _: &[u8]) -> Option<Operation> {
+            Some(Operation { nr, selector: None })
+        }
+    }
+
+    fn flip_first_byte(bytes: &mut [u8]) -> Result<(), Malformed> {
+        let first = bytes.first_mut().ok_or(Malformed)?;
+        *first ^= 0xff;
+        Ok(())
+    }
+
+    impl Policy for TestVendor {
+        fn check_use(&self, _: &dyn Feature) -> Result<(), UseDenied> {
+            Ok(())
+        }
+
+        fn host_rewrite(&self, operation: Operation) -> Option<HostRewrite> {
+            match operation.nr {
+                NR_DATA => Some(HostRewrite::Data(flip_first_byte)),
+                NR_UNSUPPORTED => Some(HostRewrite::Unsupported),
+                _ => None,
+            }
+        }
+    }
+
+    struct ConcurrentExecutor {
+        interrupted: Arc<AtomicBool>,
+    }
+
+    impl Executor for ConcurrentExecutor {
+        fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+            Err(Errno::EOPNOTSUPP)
+        }
+
+        fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+            Ok(Box::new(ConcurrentSession {
+                interrupted: self.interrupted.clone(),
+            }))
+        }
+
+        fn health(&self) -> Health {
+            Health::Ok
+        }
+
+        fn replies(&self) -> bool {
+            true
+        }
+
+        fn release_export(&self, _: ExportId) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn display_files(&self) -> Option<&dyn DisplayFiles> {
+            None
+        }
+    }
+
+    struct ConcurrentSession {
+        interrupted: Arc<AtomicBool>,
+    }
+
+    impl Session for ConcurrentSession {
+        fn id(&self) -> SessionId {
+            SessionId(3)
+        }
+
+        fn run(&mut self, _: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
+            unreachable!("test only exercises call_deferred")
+        }
+
+        fn call_deferred(
+            &mut self,
+            _: u32,
+            args: &[u8],
+            _: &[u8],
+        ) -> Result<CallOutcome, CallError> {
+            let args = args.to_vec();
+            let interrupted = self.interrupted.clone();
+            Ok(CallOutcome::Concurrent(PendingCall::new(
+                move |_| {
+                    let mut segments = Vec::new();
+                    segment::append(&mut segments, &[0xaa, 0x11]).unwrap();
+                    Ok(Executed {
+                        called: Called {
+                            result: Ok(segments),
+                            args,
+                        },
+                        fence: None,
+                        banned_queue: None,
+                    })
+                },
+                Some(Arc::new(move |_| {
+                    interrupted.store(true, Ordering::Release);
+                    Ok(())
+                })),
+                None,
+            )))
+        }
+    }
+
+    #[test]
+    fn policed_session_applies_host_rewrite_on_concurrent_call() {
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let policed = Policed::new(
+            ConcurrentExecutor {
+                interrupted: interrupted.clone(),
+            },
+            TestVendor,
+        );
+        let mut session = policed.open(discard_events()).unwrap();
+
+        let CallOutcome::Concurrent(data_call) = session.call_deferred(NR_DATA, &[], &[]).unwrap()
+        else {
+            panic!("expected CallOutcome::Concurrent");
+        };
+        data_call.interrupter().unwrap()(1).unwrap();
+        assert!(interrupted.load(Ordering::Acquire));
+        let executed = data_call.run(&CancelFlag::new()).unwrap();
+        let mut returned = executed.called.result.unwrap();
+        let bytes = ftlproxy_wire::segment::Segments::new(&mut returned)
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, &[0x55, 0x11]);
+
+        let CallOutcome::Concurrent(unsupported) =
+            session.call_deferred(NR_UNSUPPORTED, &[], &[]).unwrap()
+        else {
+            panic!("expected CallOutcome::Concurrent");
+        };
+        let executed = unsupported.run(&CancelFlag::new()).unwrap();
+        assert_eq!(executed.called.result, Err(Errno::ENODEV));
     }
 }

@@ -31,6 +31,7 @@ impl Walk for Vm {
         if !matches!(op, AMDGPU_VM_OP_RESERVE_VMID | AMDGPU_VM_OP_UNRESERVE_VMID) {
             return v.deny(&Refusal::UnknownValue);
         }
+        v.mutates_session();
         v.uses(Use::VmOp(op))?;
         let out: &mut DrmAmdgpuVmOut = zerocopy::transmute_mut!(s);
         v.returned::<VmOut>(out)?;

@@ -118,6 +118,7 @@ impl Walk for GemMetadata {
         v.names(&mut s.handle, Name::Object)?;
         match s.op {
             AMDGPU_GEM_METADATA_OP_SET_METADATA => {
+                v.mutates_session();
                 v.scalar(&mut s.op)?;
                 v.must_be_zero(&s.data.flags)?;
             }
@@ -186,6 +187,7 @@ impl Walk for GemOp {
                 v.blob(&mut s.value, GEM_CREATE_IN_SIZE, Dir::Out)
             }
             AMDGPU_GEM_OP_SET_PLACEMENT => {
+                v.mutates_session();
                 v.must_be_zero(&s.num_entries)?;
                 if s.value == 0 {
                     return v.deny(&Refusal::NoDomain);
