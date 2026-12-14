@@ -7,8 +7,6 @@ use ftlproxy_executor::errno;
 use ftlproxy_log::RegionMapFailure;
 use ftlproxy_wire::Errno;
 
-use crate::kernel_vhost::MaxMemRegionsError;
-
 #[derive(Debug)]
 pub(crate) enum MapError {
     NoFrontend,
@@ -17,8 +15,9 @@ pub(crate) enum MapError {
         len: u64,
         size: u64,
     },
-    NoRoom(NoRoom),
-    KernelLimit(MaxMemRegionsError),
+    NoFreeRange {
+        len: u64,
+    },
     StillMapped,
     Refused {
         offset: u64,
@@ -28,12 +27,6 @@ pub(crate) enum MapError {
     Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NoRoom {
-    NoSlot { used: usize, slots: usize },
-    NoFreeRange { len: u64 },
-}
-
 pub(crate) struct Cancelled;
 
 impl MapError {
@@ -41,10 +34,8 @@ impl MapError {
         match self {
             MapError::NoFrontend => Errno::ENODEV,
             MapError::Source(error) => errno(error),
-            MapError::LargerThanRegion { .. } | MapError::NoRoom(_) => Errno::ENOMEM,
-            MapError::KernelLimit(_) | MapError::StillMapped | MapError::Refused { .. } => {
-                Errno::EIO
-            }
+            MapError::LargerThanRegion { .. } | MapError::NoFreeRange { .. } => Errno::ENOMEM,
+            MapError::StillMapped | MapError::Refused { .. } => Errno::EIO,
             MapError::Cancelled => Errno::ECANCELED,
         }
     }
@@ -60,13 +51,7 @@ impl From<&MapError> for RegionMapFailure {
             &MapError::LargerThanRegion { len, size } => {
                 RegionMapFailure::LargerThanRegion { len, size }
             }
-            &MapError::NoRoom(NoRoom::NoSlot { used, slots }) => {
-                RegionMapFailure::NoSlot { used, slots }
-            }
-            &MapError::NoRoom(NoRoom::NoFreeRange { len }) => RegionMapFailure::NoFreeRange { len },
-            MapError::KernelLimit(error) => RegionMapFailure::KernelLimitUnknown {
-                error: causes(error),
-            },
+            &MapError::NoFreeRange { len } => RegionMapFailure::NoFreeRange { len },
             MapError::StillMapped => RegionMapFailure::StillMapped,
             MapError::Refused { offset, len, error } => RegionMapFailure::Refused {
                 offset: *offset,
@@ -75,12 +60,6 @@ impl From<&MapError> for RegionMapFailure {
             },
             MapError::Cancelled => RegionMapFailure::Cancelled,
         }
-    }
-}
-
-impl From<NoRoom> for MapError {
-    fn from(no_room: NoRoom) -> MapError {
-        MapError::NoRoom(no_room)
     }
 }
 

@@ -13,7 +13,6 @@ use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 mod frontend;
 mod guarded;
-mod kernel_vhost;
 mod map;
 mod map_error;
 mod ranges;
@@ -25,7 +24,6 @@ mod table;
 
 pub use frontend::Frontend;
 use guarded::Guarded;
-pub use kernel_vhost::{HostKernelVhost, KernelVhost, MaxMemRegionsError};
 pub use reset::Reset;
 pub use session::{SessionIds, SessionRegion};
 use state::State;
@@ -47,7 +45,6 @@ pub struct Region {
     size: u64,
     page: NonZeroU64,
     frontend: Mutex<Option<Arc<dyn Frontend>>>,
-    kernel_vhost: Arc<dyn KernelVhost>,
     log: Arc<Log>,
     state: Guarded,
 }
@@ -58,17 +55,11 @@ impl Region {
         .union(VhostUserProtocolFeatures::SHMEM)
         .union(VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS);
 
-    pub fn new(
-        size: NonZeroU64,
-        page: NonZeroU64,
-        log: Arc<Log>,
-        kernel_vhost: Arc<dyn KernelVhost>,
-    ) -> Region {
+    pub fn new(size: NonZeroU64, page: NonZeroU64, log: Arc<Log>) -> Region {
         Region {
             size: size.get(),
             page,
             frontend: Mutex::new(None),
-            kernel_vhost,
             log,
             state: Guarded::new(State::new(size.get())),
         }

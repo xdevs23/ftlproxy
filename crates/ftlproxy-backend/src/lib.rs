@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 
 use ftlproxy_backend_objects::{Bind, ObjectsConfig, SessionOps};
-use ftlproxy_backend_region::{HostKernelVhost, Region};
+use ftlproxy_backend_region::Region;
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_display_redeem::Server as RedeemServer;
 use ftlproxy_executor::{Events, Executor, InProcessExecutor, Session, io_error};
@@ -149,10 +149,9 @@ where
         version: PROTOCOL_VERSION,
         device: executor.identity().map_err(io_error)?,
     };
-    let region = options.region.map(|size| {
-        let kernel_vhost = Arc::new(HostKernelVhost);
-        Arc::new(Region::new(size, page_size(), log.clone(), kernel_vhost))
-    });
+    let region = options
+        .region
+        .map(|size| Arc::new(Region::new(size, page_size(), log.clone())));
     let (redeem_server, display_limits) = match options.display {
         Some(DisplayConfig { listener, limits }) => {
             let server = RedeemServer::new(listener).map_err(io::Error::other)?;

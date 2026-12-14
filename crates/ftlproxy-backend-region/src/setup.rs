@@ -13,7 +13,7 @@ use ftlproxy_wire::{Errno, SessionId, SessionObject};
 use tempfile::TempDir;
 
 use crate::Region;
-use crate::fake::{self, Fake, FakeKernelVhost, Running};
+use crate::fake::{self, Fake, Running};
 
 pub(crate) const EXECUTOR: SessionId = SessionId(7);
 
@@ -22,7 +22,6 @@ pub(crate) const PAGE: NonZeroU64 = NonZeroU64::new(4096).unwrap();
 pub(crate) struct Setup {
     pub(crate) region: Arc<Region>,
     pub(crate) fake: Arc<Fake>,
-    pub(crate) kernel_vhost: Arc<FakeKernelVhost>,
     log: LogFile,
     _dir: TempDir,
 }
@@ -35,12 +34,10 @@ impl Setup {
     pub(crate) fn with_page(size: u64, page: NonZeroU64) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let log = LogFile::create(dir.path(), "test-region").unwrap();
-        let kernel_vhost = Arc::new(FakeKernelVhost::default());
-        let (region, fake) = fake::region(size, page, log.log(), kernel_vhost.clone());
+        let (region, fake) = fake::region(size, page, log.log());
         Setup {
             region,
             fake,
-            kernel_vhost,
             log,
             _dir: dir,
         }

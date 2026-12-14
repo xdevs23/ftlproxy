@@ -27,7 +27,7 @@ impl SourceId {
 
 #[derive(Default)]
 pub(crate) struct Table {
-    memory: Option<Arc<GuestMemoryMmap>>,
+    _memory: Option<Arc<GuestMemoryMmap>>,
     sources: HashMap<usize, SourceId>,
 }
 
@@ -42,19 +42,13 @@ impl Table {
             })
             .collect();
         Table {
-            memory: Some(memory),
+            _memory: Some(memory),
             sources,
         }
     }
 
     pub(crate) fn contains(&self, source: SourceId) -> bool {
         self.sources.values().any(|known| *known == source)
-    }
-
-    pub(crate) fn ranges(&self) -> usize {
-        self.memory
-            .as_ref()
-            .map_or(0, |memory| memory.num_regions())
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ftlproxy_wire::{SessionId, SessionObject};
 use vm_memory::GuestMemoryMmap;
 
-use crate::map_error::{Cancelled, NoRoom};
+use crate::map_error::Cancelled;
 use crate::ranges::FreeRanges;
 use crate::table::{SourceId, Table};
 use crate::{Reset, SessionIds};
@@ -21,6 +21,18 @@ pub(crate) struct State {
     sessions: HashMap<SessionId, SessionId>,
     table: Table,
     completed: u64,
+    removed: u64,
+    retry_reservation: Option<RetryTicket>,
+    next_retry_ticket: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetryTicket(u64);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Counts {
+    completed: u64,
+    removed: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +64,7 @@ pub(crate) enum MapStep {
     Kept(u64),
     Wait,
     StillMapped,
-    MakeRoom(NoRoom),
+    MakeRoom,
     Claim(u64),
 }
 
@@ -114,6 +126,13 @@ impl Phase {
     }
 }
 
+impl Counts {
+    pub(crate) fn net_removed_since(self, earlier: Counts) -> bool {
+        self.removed.saturating_sub(earlier.removed)
+            > self.completed.saturating_sub(earlier.completed)
+    }
+}
+
 impl State {
     pub(crate) fn new(size: u64) -> State {
         State {
@@ -125,11 +144,50 @@ impl State {
             sessions: HashMap::new(),
             table: Table::default(),
             completed: 0,
+            removed: 0,
+            retry_reservation: None,
+            next_retry_ticket: 0,
         }
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn counts(&self) -> Counts {
+        Counts {
+            completed: self.completed,
+            removed: self.removed,
+        }
+    }
+
+    pub(crate) fn removed(&self) -> u64 {
+        self.removed
+    }
+
+    pub(crate) fn retry_reserved(&self) -> bool {
+        self.retry_reservation.is_some()
+    }
+
+    pub(crate) fn owns_retry(&self, ticket: RetryTicket) -> bool {
+        self.retry_reservation == Some(ticket)
+    }
+
+    pub(crate) fn reserve_retry(&mut self) -> RetryTicket {
+        assert!(
+            self.retry_reservation.is_none(),
+            "only one thread reserves a retry slot at a time"
+        );
+        self.next_retry_ticket += 1;
+        let ticket = RetryTicket(self.next_retry_ticket);
+        self.retry_reservation = Some(ticket);
+        ticket
+    }
+
+    pub(crate) fn release_retry(&mut self, ticket: RetryTicket) {
+        if self.retry_reservation == Some(ticket) {
+            self.retry_reservation = None;
+        }
     }
 
     pub(crate) fn ensure_current(&self, generation: u64) -> Result<(), Cancelled> {
@@ -142,6 +200,7 @@ impl State {
 
     pub(crate) fn reset(&mut self, generation: u64, reset: Reset) {
         self.generation = generation;
+        self.retry_reservation = None;
         if reset == Reset::DeviceReset {
             self.device_reset_generation = generation;
             for retained in self.retained.drain(..) {
@@ -190,8 +249,14 @@ impl State {
         object: SessionObject,
         source: SourceId,
         len: u64,
-        slots: usize,
+        retry: Option<RetryTicket>,
     ) -> MapStep {
+        if self.retry_reservation.is_some() && self.retry_reservation != retry {
+            return match self.mappings.get(&object) {
+                Some(mapping) if mapping.phase.mapped_by_guest() => MapStep::Kept(mapping.offset),
+                _ => MapStep::Wait,
+            };
+        }
         if let Some((abandoned, mapping)) = self.abandoned_mapping() {
             return MapStep::RemoveAbandoned(abandoned, mapping);
         }
@@ -205,9 +270,9 @@ impl State {
         if self.sources().any(|known| known == source) || self.table.contains(source) {
             return MapStep::StillMapped;
         }
-        match self.free_range(len, slots) {
-            Ok(offset) => MapStep::Claim(offset),
-            Err(no_room) => MapStep::MakeRoom(no_room),
+        match self.free.first_fit(len) {
+            Some(offset) => MapStep::Claim(offset),
+            None => MapStep::MakeRoom,
         }
     }
 
@@ -345,17 +410,10 @@ impl State {
             .mappings
             .remove(&object)
             .expect("only the thread that sends or removes a mapping takes it out");
-        self.free.release(mapping.offset, mapping.len);
-    }
-
-    fn free_range(&self, len: u64, slots: usize) -> Result<u64, NoRoom> {
-        let sources = self.sources();
-        let unlisted = sources.filter(|&source| !self.table.contains(source));
-        let used = self.table.ranges() + unlisted.count();
-        if used >= slots {
-            return Err(NoRoom::NoSlot { used, slots });
+        if matches!(mapping.phase, Phase::Removing(_)) {
+            self.removed += 1;
         }
-        self.free.first_fit(len).ok_or(NoRoom::NoFreeRange { len })
+        self.free.release(mapping.offset, mapping.len);
     }
 
     fn sources(&self) -> impl Iterator<Item = SourceId> {

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ftlproxy_backend_region::{Region, SessionIds};
-use ftlproxy_backend_region_fake::{self as fake, Fake, FakeKernelVhost};
+use ftlproxy_backend_region_fake::{self as fake, Fake};
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
@@ -84,8 +84,7 @@ impl Device {
             .unwrap()
             .log()
             .clone();
-        let kernel_vhost = Arc::new(FakeKernelVhost::default());
-        let (region, frontend) = fake::region(16 * PAGE_SIZE, HOST_PAGE, &log, kernel_vhost);
+        let (region, frontend) = fake::region(16 * PAGE_SIZE, HOST_PAGE, &log);
         Device {
             memory: GuestMemoryMmap::from_ranges(&[(GuestAddress(RAM), RAM_LEN)]).unwrap(),
             region,

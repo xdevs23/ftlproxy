@@ -47,15 +47,8 @@ pub enum RegionMapFailure {
         len: u64,
         size: u64,
     },
-    NoSlot {
-        used: usize,
-        slots: usize,
-    },
     NoFreeRange {
         len: u64,
-    },
-    KernelLimitUnknown {
-        error: String,
     },
     StillMapped,
     Refused {

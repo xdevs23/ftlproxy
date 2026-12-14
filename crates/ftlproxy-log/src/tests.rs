@@ -362,7 +362,7 @@ fn region_records_survive_their_log() {
             error: "gone".to_owned(),
             range: RangeAfterRefusal::StillAllocated,
         })),
-        region(failed(RegionMapFailure::NoSlot { used: 1, slots: 1 })),
+        region(failed(RegionMapFailure::NoFreeRange { len: 65536 })),
         region(failed(RegionMapFailure::Refused {
             offset: 0,
             len: 65536,
@@ -380,10 +380,10 @@ fn the_step_of_a_region_is_written_beside_its_object() {
         object: 1,
         step: RegionStep::Map(RegionMapOutcome::Failed {
             errno: 12,
-            cause: RegionMapFailure::NoSlot { used: 1, slots: 1 },
+            cause: RegionMapFailure::NoFreeRange { len: 65536 },
         }),
     };
-    let written = r#"{"event":"region","session":3,"object":1,"step":"map","outcome":"failed","errno":12,"cause":"no_slot","used":1,"slots":1}"#;
+    let written = r#"{"event":"region","session":3,"object":1,"step":"map","outcome":"failed","errno":12,"cause":"no_free_range","len":65536}"#;
     assert_eq!(serde_json::to_string(&failed).unwrap(), written);
 }
 

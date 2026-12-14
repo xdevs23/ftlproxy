@@ -5,12 +5,11 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::mem;
 use std::num::NonZeroU64;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
-use ftlproxy_backend_region::{Frontend, KernelVhost, MaxMemRegionsError, Queues, Region, Run};
+use ftlproxy_backend_region::{Frontend, Queues, Region, Run};
 use ftlproxy_log::Log;
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::Source;
@@ -45,6 +44,7 @@ struct State {
     mapped: BTreeMap<u64, File>,
     ram: u64,
     refuse: usize,
+    mapping_limit: Option<usize>,
     held_map_answer: Option<Hold>,
     held_unmap_answer: Option<Hold>,
 }
@@ -66,15 +66,6 @@ struct Hold {
     release: Receiver<()>,
 }
 
-#[derive(Default)]
-pub struct FakeKernelVhost(Mutex<KernelVhostState>);
-
-#[derive(Default)]
-struct KernelVhostState {
-    max_mem_regions: Option<u16>,
-    fail_next_read: bool,
-}
-
 impl Fake {
     pub fn list_mappings_in_memory_table(&self) {
         self.lock().table = TableContent::RamAndMappings;
@@ -94,6 +85,10 @@ impl Fake {
 
     pub fn refuse_next(&self, count: usize) {
         self.lock().refuse = count;
+    }
+
+    pub fn limit_mappings(&self, limit: usize) {
+        self.lock().mapping_limit = Some(limit);
     }
 
     /// # Panics
@@ -176,6 +171,7 @@ impl Fake {
     fn add_mapping(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
         let mut state = self.lock();
         state.refused()?;
+        state.at_mapping_limit()?;
         if state.lists_mappings() {
             let file = FileOffset::new(source.file.try_clone()?, source.offset);
             let range = GuestRegionMmap::from_range(
@@ -281,26 +277,6 @@ impl Hold {
     }
 }
 
-impl FakeKernelVhost {
-    pub fn load(&self, max_mem_regions: u16) {
-        lock(&self.0).max_mem_regions = Some(max_mem_regions);
-    }
-
-    pub fn fail_next_read(&self) {
-        lock(&self.0).fail_next_read = true;
-    }
-}
-
-impl KernelVhost for FakeKernelVhost {
-    fn max_mem_regions(&self) -> Result<Option<u16>, MaxMemRegionsError> {
-        let mut state = lock(&self.0);
-        if mem::take(&mut state.fail_next_read) {
-            return Err(MaxMemRegionsError::Read(io::Error::other("unreadable")));
-        }
-        Ok(state.max_mem_regions)
-    }
-}
-
 pub struct Running<F>(pub F);
 
 impl<F: Fn(SessionObject) + Send> Queues for Running<F> {
@@ -325,19 +301,24 @@ impl State {
         self.refuse -= 1;
         Err(io::Error::other("refused"))
     }
+
+    fn at_mapping_limit(&self) -> io::Result<()> {
+        if self
+            .mapping_limit
+            .is_some_and(|limit| self.mapped.len() >= limit)
+        {
+            return Err(io::Error::other("mapping limit reached"));
+        }
+        Ok(())
+    }
 }
 
 /// # Panics
 ///
 /// Panics if `size` is zero.
-pub fn region(
-    size: u64,
-    page: NonZeroU64,
-    log: &Arc<Log>,
-    kernel_vhost: Arc<dyn KernelVhost>,
-) -> (Arc<Region>, Arc<Fake>) {
+pub fn region(size: u64, page: NonZeroU64, log: &Arc<Log>) -> (Arc<Region>, Arc<Fake>) {
     let size = size.try_into().unwrap();
-    let region = Arc::new(Region::new(size, page, log.clone(), kernel_vhost));
+    let region = Arc::new(Region::new(size, page, log.clone()));
     let fake = Arc::new(Fake::default());
     fake.region.set(Arc::downgrade(&region)).unwrap();
     region.connect(fake.clone());

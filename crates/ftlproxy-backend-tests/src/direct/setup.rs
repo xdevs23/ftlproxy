@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, Shares};
 use ftlproxy_backend_region::{Region, SessionIds};
-use ftlproxy_backend_region_fake::{self as fake, Fake, FakeKernelVhost};
+use ftlproxy_backend_region_fake::{self as fake, Fake};
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
 use ftlproxy_core::walk::{Completion, Feature, Ioctl, Operation, Registry, Visitor};
@@ -94,8 +94,7 @@ impl Device {
             .unwrap()
             .log()
             .clone();
-        let kernel_vhost = Arc::new(FakeKernelVhost::default());
-        let (region, frontend) = fake::region(16 * PAGE, HOST_PAGE, &log, kernel_vhost);
+        let (region, frontend) = fake::region(16 * PAGE, HOST_PAGE, &log);
         let memory =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(RAM), 16 * pages::PAGE_SIZE)]).unwrap();
         Device {
