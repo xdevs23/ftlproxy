@@ -295,7 +295,9 @@ impl Walk for Info {
         };
         v.uses(Use::InfoQuery(s.query))?;
         let max_size = walk_union_input(s, v, entry.max_size)?;
-        if s.return_size > max_size {
+        if entry.max_size != 0 {
+            s.return_size = s.return_size.min(max_size);
+        } else if s.return_size > max_size {
             return v.deny(&Refusal::QuerySize);
         }
         v.blob(&mut s.return_pointer, s.return_size, Dir::Out)?;

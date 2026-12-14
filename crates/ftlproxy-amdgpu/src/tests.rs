@@ -898,6 +898,16 @@ fn info_walks_queries_and_caps_return_size() {
         assert_eq!(trace.blobs, [(0x7000, size, Dir::Out)]);
     }
 
+    let mut padded_dev_info = DrmAmdgpuInfo {
+        return_pointer: 0x7000,
+        return_size: 448,
+        query: AMDGPU_INFO_DEV_INFO,
+        ..Default::default()
+    };
+    let trace = walk_ioctl(nr::INFO, padded_dev_info.as_mut_bytes()).unwrap();
+    assert_eq!(padded_dev_info.return_size, 440);
+    assert_eq!(trace.blobs, [(0x7000, 440, Dir::Out)]);
+
     let mut bad_query = DrmAmdgpuInfo {
         query: 0x99,
         ..Default::default()

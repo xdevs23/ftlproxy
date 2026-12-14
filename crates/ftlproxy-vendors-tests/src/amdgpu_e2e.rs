@@ -587,7 +587,7 @@ impl Harness {
 
         let info_dev = DrmAmdgpuInfo {
             return_pointer: 0,
-            return_size: u32::try_from(size_of::<DrmAmdgpuInfoDevice>()).unwrap(),
+            return_size: u32::try_from(size_of::<DrmAmdgpuInfoDevice>()).unwrap() + 8,
             query: AMDGPU_INFO_DEV_INFO,
             ..Default::default()
         };
