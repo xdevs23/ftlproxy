@@ -8,8 +8,9 @@ use ftlproxy_core::walk::{
     Dir, Field, Link, Name, Queue, RecordList, Registry, Rule, SubmittedWork, Syncs, Visitor, Walk,
 };
 use ftlproxy_executor::{
-    BindCall, CallError, DisplayFiles, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
-    InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
+    BindCall, CallError, CallOutcome, DeferredBind, DisplayFiles, Events, Executor, GpuAccess,
+    InProcess, InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch,
+    ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, ObjectBytes, Requested};
 use ftlproxy_walk::Counterpart;
@@ -114,6 +115,17 @@ impl<S: Session + ?Sized, R: Registry + Send> Session for LoggedSession<S, R> {
         self.log.write(self.event(request, &reply, micros));
         reply
     }
+
+    fn call_deferred(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+    ) -> Result<CallOutcome, CallError> {
+        let started = Instant::now();
+        let outcome = self.inner.call_deferred(nr, args, segments);
+        self.log_deferred(nr, args, segments, started, outcome)
+    }
 }
 
 impl<S: InProcessSession + ?Sized, R: Registry> InProcess for LoggedSession<S, R> {
@@ -138,15 +150,18 @@ impl<S: InProcessSession + ?Sized, R: Registry> InProcess for LoggedSession<S, R
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
         let started = Instant::now();
         let (nr, args, segments) = (call.nr, call.args, call.segments);
-        let reply = self.inner.bind_call(call).map(SessionReply::Executed);
+        let executed = self.inner.bind_call(call);
         let micros = started.elapsed().as_micros();
-        let request = SessionRequest::Call { nr, args, segments };
-        self.log.write(self.event(request, &reply, micros));
-        match reply {
-            Ok(SessionReply::Executed(executed)) => Ok(executed),
-            Ok(_) => unreachable!("a bind call returns an executed call"),
-            Err(error) => Err(error),
-        }
+        self.log
+            .write(self.call_event(nr, args, segments, executed.as_ref(), micros));
+        executed
+    }
+
+    fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
+        let started = Instant::now();
+        let (nr, args, segments) = (call.nr, call.args, call.segments);
+        let outcome = self.inner.bind_call_deferred(call);
+        self.log_deferred(nr, args, segments, started, outcome)
     }
 
     fn watch_memory(&mut self, watch: Watch, memory: MemoryWatch) -> Result<(), CallError> {
@@ -187,6 +202,87 @@ fn failure<T, E: ToString>(result: &Result<T, E>) -> Option<String> {
 }
 
 impl<S: Session + ?Sized, R: Registry> LoggedSession<S, R> {
+    fn log_deferred(
+        &self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+        started: Instant,
+        outcome: Result<CallOutcome, CallError>,
+    ) -> Result<CallOutcome, CallError> {
+        let mut outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let micros = started.elapsed().as_micros();
+                self.log
+                    .write(self.call_event(nr, args, segments, Err(&error), micros));
+                return Err(error);
+            }
+        };
+        let Some(bind) = outcome.deferred_bind.take() else {
+            let micros = started.elapsed().as_micros();
+            self.log
+                .write(self.call_event(nr, args, segments, Ok(&outcome.executed), micros));
+            return Ok(outcome);
+        };
+        let log = self.log.clone();
+        let session = self.inner.id().0;
+        let selector = self.registry.selector(nr, args);
+        let queue = self.call_queue(nr, args, segments, &outcome.executed);
+        outcome.deferred_bind = Some(DeferredBind::new(move || {
+            let waited = bind.wait();
+            let micros = started.elapsed().as_micros();
+            let (errno, queue) = match waited {
+                Ok(()) => (None, queue),
+                Err(errno) => (Some(errno.get()), None),
+            };
+            log.write(Event::Call {
+                session,
+                nr,
+                selector,
+                errno,
+                micros,
+                queue,
+            });
+            waited
+        }));
+        Ok(outcome)
+    }
+
+    fn call_event(
+        &self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+        executed: Result<&Executed<Vec<u8>>, &CallError>,
+        micros: u128,
+    ) -> Event {
+        let session = self.inner.id().0;
+        let selector = self.registry.selector(nr, args);
+        match executed {
+            Ok(executed) => Event::Call {
+                session,
+                nr,
+                selector,
+                errno: executed
+                    .called
+                    .result
+                    .as_ref()
+                    .err()
+                    .map(|errno| errno.get()),
+                micros,
+                queue: self.call_queue(nr, args, segments, executed),
+            },
+            Err(CallError::Denied(denied)) => denied.log_event(session, nr, selector),
+            Err(error) => Event::CallRefused {
+                session,
+                nr,
+                selector,
+                errno: error.errno().get(),
+            },
+        }
+    }
+
     fn event(
         &self,
         request: SessionRequest<&[u8]>,
@@ -197,29 +293,13 @@ impl<S: Session + ?Sized, R: Registry> LoggedSession<S, R> {
         let errno = reply.as_ref().err().map(|error| error.errno().get());
         let request = match request {
             SessionRequest::Call { nr, args, segments } => {
-                let selector = self.registry.selector(nr, args);
-                return match reply {
-                    Ok(SessionReply::Executed(executed)) => Event::Call {
-                        session,
-                        nr,
-                        selector,
-                        errno: executed
-                            .called
-                            .result
-                            .as_ref()
-                            .err()
-                            .map(|errno| errno.get()),
-                        micros,
-                        queue: self.call_queue(nr, args, segments, executed),
-                    },
-                    Err(CallError::Denied(denied)) => denied.log_event(session, nr, selector),
-                    _ => Event::CallRefused {
-                        session,
-                        nr,
-                        selector,
-                        errno: errno.unwrap_or(Errno::EIO.get()),
-                    },
+                let unexpected = CallError::Refused(Errno::EIO);
+                let executed = match reply {
+                    Ok(SessionReply::Executed(executed)) => Ok(executed),
+                    Err(error) => Err(error),
+                    Ok(_) => Err(&unexpected),
                 };
+                return self.call_event(nr, args, segments, executed, micros);
             }
             SessionRequest::Read(range) => Requested::Read {
                 bytes: of_range(range),
@@ -442,3 +522,6 @@ impl<S: Session + ?Sized, R> Drop for LoggedSession<S, R> {
         self.log.write(Event::SessionClosed { session });
     }
 }
+
+#[cfg(test)]
+mod tests;

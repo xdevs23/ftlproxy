@@ -123,6 +123,7 @@ impl Device {
                 Some(region),
                 Box::new(guest),
                 shares,
+                Arc::default(),
             ),
             executor,
             memory: self.memory.clone(),
@@ -156,6 +157,7 @@ impl Setup {
             None,
             Box::new(guest),
             unshared(),
+            Arc::default(),
         );
     }
 
@@ -173,10 +175,13 @@ impl Setup {
         let forwarded = self.objects.call(
             &mut self.executor,
             &self.memory,
-            nr,
-            args,
-            segments,
-            &mut list,
+            ftlproxy_backend_objects::CallArgs {
+                nr,
+                args,
+                segments,
+                pages: &mut list,
+            },
+            || Ok(()),
         )?;
         assert_eq!(forwarded.ended, []);
         let result = forwarded.executed.called.result.as_ref();
@@ -330,10 +335,13 @@ impl Setup {
         let forwarded = self.objects.call(
             &mut self.executor,
             &self.memory,
-            EXEC_QUEUE_DESTROY,
-            destroy.as_bytes(),
-            &[],
-            &mut no_pages,
+            ftlproxy_backend_objects::CallArgs {
+                nr: EXEC_QUEUE_DESTROY,
+                args: destroy.as_bytes(),
+                segments: &[],
+                pages: &mut no_pages,
+            },
+            || Ok(()),
         )?;
         Ok(forwarded.ended)
     }

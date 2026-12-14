@@ -23,6 +23,7 @@ use vhost_user_backend::{Error as DaemonError, VhostUserBackend, VhostUserDaemon
 
 #[cfg(test)]
 mod bench;
+mod bind_worker;
 mod delivery;
 mod device;
 mod display;

@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_executor::{
-    BindCall, CallError, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
+    BindCall, CallError, CallOutcome, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
     InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_mutex_lock::lock;
@@ -165,6 +165,10 @@ impl<S: InProcessSession + ?Sized> InProcess for HeldSession<S> {
         self.held(call.nr, |inner| inner.bind_call(call))
     }
 
+    fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
+        self.held(call.nr, |inner| inner.bind_call_deferred(call))
+    }
+
     fn watch_memory(&mut self, watch: Watch, memory: MemoryWatch) -> Result<(), CallError> {
         self.inner.watch_memory(watch, memory)
     }
@@ -188,5 +192,14 @@ impl<S: Session + ?Sized> Session for HeldSession<S> {
             return self.inner.run(request);
         };
         self.held(nr, |inner| inner.run(request))
+    }
+
+    fn call_deferred(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+    ) -> Result<CallOutcome, CallError> {
+        self.held(nr, |inner| inner.call_deferred(nr, args, segments))
     }
 }

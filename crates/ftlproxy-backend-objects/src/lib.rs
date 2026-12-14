@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ftlproxy_backend_region::SessionRegion;
 use ftlproxy_core::host::HostVendor;
@@ -13,7 +14,7 @@ use ftlproxy_wire::session::ObjectId;
 
 pub use bind::{Bind, BindContext, Rewritten};
 pub use failure::{Failure, MapRefusal};
-pub use forward::Forwarded;
+pub use forward::{CallArgs, Forwarded};
 pub use guest::{Guest, HoldTimes};
 pub use session::SessionOps;
 pub use shares::{ReleaseExport, Shares};
@@ -50,6 +51,7 @@ pub struct Objects<R, S: SessionOps + ?Sized = dyn Session> {
     shares: Arc<Shares>,
     residents: HashMap<ObjectId, Box<dyn Resident>>,
     synced: usize,
+    needs_session_events: Arc<AtomicBool>,
     next_object: u32,
     usage: Usage,
     watches: Watches,
@@ -64,7 +66,9 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         region: Option<SessionRegion>,
         guest: Box<dyn Guest>,
         shares: Arc<Shares>,
+        needs_session_events: Arc<AtomicBool>,
     ) -> Objects<R, S> {
+        needs_session_events.store(false, Ordering::Release);
         Objects {
             registry,
             residency,
@@ -74,11 +78,17 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             shares,
             residents: HashMap::new(),
             synced: 0,
+            needs_session_events,
             next_object: u32::MAX,
             usage: Usage::new(registry.file_vm()),
             watches: Watches::default(),
             session: std::marker::PhantomData,
         }
+    }
+
+    pub fn sync_event_routing(&self) {
+        let needs = self.synced > 0 || self.usage.has_exec_records();
+        self.needs_session_events.store(needs, Ordering::Release);
     }
 
     #[must_use]

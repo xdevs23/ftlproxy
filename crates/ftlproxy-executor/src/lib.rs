@@ -156,6 +156,48 @@ pub fn discard_events() -> Events {
     Arc::new(|_| {})
 }
 
+pub struct DeferredBind {
+    wait: Option<Box<dyn FnOnce() -> Result<(), Errno> + Send>>,
+}
+
+impl DeferredBind {
+    #[must_use]
+    pub fn new(wait: impl FnOnce() -> Result<(), Errno> + Send + 'static) -> DeferredBind {
+        DeferredBind {
+            wait: Some(Box::new(wait)),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Fails with the error reported while waiting for the bind to finish.
+    pub fn wait(mut self) -> Result<(), Errno> {
+        self.wait.take().map_or(Ok(()), |wait| wait())
+    }
+}
+
+impl Drop for DeferredBind {
+    fn drop(&mut self) {
+        if let Some(wait) = self.wait.take() {
+            match wait() {
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+}
+
+impl fmt::Debug for DeferredBind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeferredBind(..)")
+    }
+}
+
+#[derive(Debug)]
+pub struct CallOutcome {
+    pub executed: Executed<Vec<u8>>,
+    pub deferred_bind: Option<DeferredBind>,
+}
+
 pub trait Session: Send {
     fn id(&self) -> SessionId;
 
@@ -177,6 +219,21 @@ pub trait Session: Send {
             SessionReply::Executed(executed) => Ok(executed),
             _ => Err(unexpected()),
         }
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn call_deferred(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+    ) -> Result<CallOutcome, CallError> {
+        Ok(CallOutcome {
+            executed: self.call(nr, args, segments)?,
+            deferred_bind: None,
+        })
     }
 
     /// # Errors

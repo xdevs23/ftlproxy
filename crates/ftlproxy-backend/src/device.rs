@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, SendError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SendError, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 
 use ftlproxy_backend_objects::{Bind, Objects, ObjectsConfig, ReleaseExport, Shares};
@@ -13,7 +13,8 @@ use ftlproxy_executor::{Events, Executor, Session as _};
 use ftlproxy_log::Log;
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::Residency;
-use ftlproxy_wire::{Errno, Identity, Reply, Request, RequestId, SessionId};
+use ftlproxy_wire::session::SessionEvent;
+use ftlproxy_wire::{Errno, Event, Identity, Reply, Request, RequestId, SessionId};
 use virtio_queue::QueueOwnedT;
 use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
 
@@ -417,22 +418,27 @@ where
     }
 
     fn open(&self, generation: u64, rings: &Rings) -> Result<SessionId, Errno> {
-        let id = {
+        let (id, display) = {
             let mut sessions = lock(&self.shared.sessions);
             if generation != self.shared.generation() {
                 return Err(Errno::ECANCELED);
             }
             sessions.last = sessions.last.checked_add(1).ok_or(Errno::ENOMEM)?;
-            SessionId(sessions.last)
+            (SessionId(sessions.last), lock(&self.display).clone())
         };
         let (sender, receiver) = mpsc::channel();
         let sender = Arc::new(sender);
-        let thread = Arc::downgrade(&sender);
-        let events: Events = Arc::new(move |event| {
-            if let Some(thread) = thread.upgrade() {
-                let _thread_ended = thread.send(Message::Event(event));
-            }
-        });
+        let needs_session_events = Arc::new(AtomicBool::new(false));
+        let session_open = Arc::new(AtomicBool::new(true));
+        let events = session_events(
+            id,
+            generation,
+            Arc::downgrade(&sender),
+            rings.clone(),
+            display.clone(),
+            needs_session_events.clone(),
+            session_open.clone(),
+        );
         let session = self.executor.open_session(events)?;
         let mut sessions = lock(&self.shared.sessions);
         if generation != self.shared.generation() {
@@ -458,7 +464,6 @@ where
             executor,
         };
         let shares = lock(&self.shares).clone();
-        let display = lock(&self.display).clone();
         let objects = Objects::<R, E::Session>::new(
             self.registry,
             self.residency.clone(),
@@ -466,13 +471,15 @@ where
             region,
             Box::new(guest),
             shares.clone(),
+            needs_session_events,
         );
         let thread = thread::Builder::new()
             .name(format!("session {}", id.0))
             .spawn(move || {
                 let tables = SessionTables {
                     shares: &shares,
-                    display: &display,
+                    display,
+                    open: session_open,
                 };
                 run_session(id, generation, session, objects, tables, &receiver, &rings);
             })
@@ -572,6 +579,44 @@ impl Restart {
         self.ended_display.close();
         self.generation
     }
+}
+
+fn session_events(
+    id: SessionId,
+    generation: u64,
+    thread: Weak<Sender<Message>>,
+    rings: Rings,
+    display: Arc<DisplayExports>,
+    needs_session_events: Arc<AtomicBool>,
+    session_open: Arc<AtomicBool>,
+) -> Events {
+    Arc::new(move |event| match event {
+        SessionEvent::FenceSignalled(fence) if !needs_session_events.load(Ordering::Acquire) => {
+            if session_open.load(Ordering::Acquire) && thread.upgrade().is_some() {
+                let event = Event::FenceSignalled { session: id, fence };
+                rings.shared.post(Some(&event), generation, &rings.events);
+            }
+        }
+        SessionEvent::TimelineSignalled { timeline, point } => {
+            if session_open.load(Ordering::Acquire)
+                && thread.upgrade().is_some()
+                && generation == rings.shared.generation()
+                && let Some((session, token)) = display.complete_timeline_watch(timeline, point)
+            {
+                let event = Event::DisplayTimelineSignalled {
+                    session,
+                    token,
+                    point,
+                };
+                rings.shared.post(Some(&event), generation, &rings.events);
+            }
+        }
+        event => {
+            if let Some(thread) = thread.upgrade() {
+                let _thread_ended = thread.send(Message::Event(event));
+            }
+        }
+    })
 }
 
 fn resumption(starts: &[Start]) -> Option<Resumption> {

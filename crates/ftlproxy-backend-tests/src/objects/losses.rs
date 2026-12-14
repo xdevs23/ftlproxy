@@ -39,6 +39,7 @@ fn bytes_come_back_to_a_guest_that_is_held_or_not_at_all() {
         None,
         Box::new(Reset),
         unshared(),
+        Arc::default(),
     );
     let object = setup.create(&[run(RAM, 1)]);
     let vm = setup.vm();

@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::vec;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{mem, vec};
 
 use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
     Backing, Binding, BoundObject, Dir, Feature, Field, Link, Name, RecordList, Rule, Signal,
     SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk, WalkError,
 };
-use ftlproxy_executor::{CallError, Denied, DeniedUse, GpuAccess, MemoryChange, MemoryRun};
+use ftlproxy_executor::{
+    CallError, CallOutcome, DeferredBind, Denied, DeniedUse, GpuAccess, MemoryChange, MemoryRun,
+};
 use ftlproxy_host_driver::bind::BindCompletion;
 use ftlproxy_host_driver::{HostDriver, HostVendorDriver, Node};
 use ftlproxy_walk::{Counterpart, Reported, walk_each, walk_each_record};
 use ftlproxy_wire::segment::{self, Segments};
 use ftlproxy_wire::session::{Executed, Fence, ObjectId, SessionVm, VmId};
 use ftlproxy_wire::{Called, Errno};
+use vm_memory::MmapRegion;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{SessionState, host_buffer, queue_id};
@@ -24,6 +29,12 @@ pub(crate) struct MemoryRequest {
     pub(crate) changes: Vec<MemoryChange>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindWait {
+    Synchronous,
+    Deferred,
+}
+
 pub(crate) fn execute<R: HostVendorDriver>(
     registry: &R,
     nr: u32,
@@ -31,7 +42,34 @@ pub(crate) fn execute<R: HostVendorDriver>(
     segments: &[u8],
     state: &mut SessionState,
 ) -> Result<Executed<Vec<u8>>, Stop> {
-    execute_with_memory(registry, nr, args, segments, state, None)
+    execute_with_memory(
+        registry,
+        nr,
+        args,
+        segments,
+        state,
+        None,
+        BindWait::Synchronous,
+    )
+    .map(|outcome| outcome.executed)
+}
+
+pub(crate) fn execute_deferred<R: HostVendorDriver>(
+    registry: &R,
+    nr: u32,
+    args: &[u8],
+    segments: &[u8],
+    state: &mut SessionState,
+) -> Result<CallOutcome, Stop> {
+    execute_with_memory(
+        registry,
+        nr,
+        args,
+        segments,
+        state,
+        None,
+        BindWait::Deferred,
+    )
 }
 
 pub(crate) fn execute_with_memory<R: HostVendorDriver>(
@@ -41,15 +79,19 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
     segments: &[u8],
     state: &mut SessionState,
     memory: Option<MemoryRequest>,
-) -> Result<Executed<Vec<u8>>, Stop> {
+    bind_wait: BindWait,
+) -> Result<CallOutcome, Stop> {
     let request = args.to_vec();
     if let Some(errno) = length_failure(registry, nr, &request, segments, state)? {
-        return Ok(Executed {
-            called: Called {
-                result: Err(errno),
-                args: request,
+        return Ok(CallOutcome {
+            executed: Executed {
+                called: Called {
+                    result: Err(errno),
+                    args: request,
+                },
+                fence: None,
             },
-            fence: None,
+            deferred_bind: None,
         });
     }
 
@@ -64,26 +106,52 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
         pending,
     } = rebuild(registry, nr, &request, segments, state, runs)?;
     let issued = issue(&*state.node, cmd, &mut returned_args);
-    let (result, fence) = match (issued, pending) {
-        (Ok(()), Some(Pending::Exec(fence))) => {
+    let (result, fence, deferred_bind) = match (issued, pending, bind_wait) {
+        (Ok(()), Some(Pending::Exec(fence)), _) => {
             state.fences.submitted(fence).map_err(|_| Stop::Lost)?;
-            (Ok(()), Some(fence))
+            (Ok(()), Some(fence), None)
         }
-        (Ok(()), Some(Pending::Bind(completion))) => (completion.wait(&*state.node), None),
-        (issued, _) => (issued, None),
+        (Ok(()), Some(Pending::Bind(completion)), BindWait::Deferred) => {
+            let node = state.node.clone();
+            let (added, removed) = match memory {
+                Some(memory) => {
+                    let added = memory.runs.into_iter().map(|run| run.memory).collect();
+                    let removed = state.memory.apply(memory.vm, memory.changes);
+                    (added, removed)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            let guard = PendingBindGuard::new(state.lost.clone(), added, removed);
+            let deferred = DeferredBind::new(move || {
+                let guard = guard;
+                completion.wait(&*node)?;
+                guard.complete();
+                Ok(())
+            });
+            (Ok(()), None, Some(deferred))
+        }
+        (Ok(()), Some(Pending::Bind(completion)), BindWait::Synchronous) => {
+            let result = completion.wait(&*state.node);
+            if let Some(memory) = memory {
+                if result.is_ok() {
+                    drop(state.memory.apply(memory.vm, memory.changes));
+                } else {
+                    state.memory.retain_unknown(memory.vm, memory.runs);
+                    state.mark_lost();
+                    return Err(Stop::Lost);
+                }
+            }
+            (result, None, None)
+        }
+        (issued, _, _) => {
+            if let Some(memory) = memory
+                && issued.is_ok()
+            {
+                drop(state.memory.apply(memory.vm, memory.changes));
+            }
+            (issued, None, None)
+        }
     };
-
-    if let Some(memory) = memory
-        && issued.is_ok()
-    {
-        if result.is_ok() {
-            state.memory.apply(memory.vm, memory.changes);
-        } else {
-            state.memory.retain_unknown(memory.vm, memory.runs);
-            state.lost = true;
-            return Err(Stop::Lost);
-        }
-    }
 
     let mut returned = Vec::new();
     let mut collect = Collect {
@@ -97,12 +165,15 @@ pub(crate) fn execute_with_memory<R: HostVendorDriver>(
         .ok_or(Denied::Unregistered(nr))?;
     walk.walk(&mut request.clone(), &mut collect)
         .map_err(|error| error.or_size(Errno::EIO))?;
-    Ok(Executed {
-        called: Called {
-            result: result.map(|()| returned),
-            args: returned_args,
+    Ok(CallOutcome {
+        executed: Executed {
+            called: Called {
+                result: result.map(|()| returned),
+                args: returned_args,
+            },
+            fence,
         },
-        fence,
+        deferred_bind,
     })
 }
 
@@ -138,6 +209,42 @@ impl From<Stop> for CallError {
 enum Pending {
     Exec(Fence),
     Bind(Box<dyn BindCompletion>),
+}
+
+struct PendingBindGuard {
+    lost: Arc<AtomicBool>,
+    added: Vec<Arc<MmapRegion>>,
+    removed: Vec<Arc<MmapRegion>>,
+    completed: bool,
+}
+
+impl PendingBindGuard {
+    fn new(
+        lost: Arc<AtomicBool>,
+        added: Vec<Arc<MmapRegion>>,
+        removed: Vec<Arc<MmapRegion>>,
+    ) -> PendingBindGuard {
+        PendingBindGuard {
+            lost,
+            added,
+            removed,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for PendingBindGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.lost.store(true, Ordering::Release);
+            mem::forget(mem::take(&mut self.added));
+            mem::forget(mem::take(&mut self.removed));
+        }
+    }
 }
 
 fn issue(node: &dyn Node, cmd: u32, args: &mut [u8]) -> Result<(), Errno> {

@@ -363,6 +363,7 @@ impl Harness {
             None,
             Box::new(NoHold),
             Arc::new(Shares::new(Arc::new(|_| {}))),
+            Arc::default(),
         );
         let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
         Self {
@@ -375,25 +376,41 @@ impl Harness {
         }
     }
 
+    fn call_with_pages(
+        &mut self,
+        ioctl_nr: u32,
+        args: &[u8],
+        segments: &[u8],
+        pages: &mut [u8],
+    ) -> ftlproxy_backend_objects::Forwarded {
+        let mut forwarded = self
+            .objects
+            .call(
+                &mut *self.session,
+                &self.memory,
+                ftlproxy_backend_objects::CallArgs {
+                    nr: ioctl_nr,
+                    args,
+                    segments,
+                    pages,
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        if let Some(bind) = forwarded.deferred_bind.take() {
+            bind.wait().unwrap();
+        }
+        assert!(forwarded.executed.called.result.is_ok());
+        forwarded
+    }
+
     fn call_ok(
         &mut self,
         ioctl_nr: u32,
         args: &[u8],
         segments: &[u8],
     ) -> ftlproxy_backend_objects::Forwarded {
-        let forwarded = self
-            .objects
-            .call(
-                &mut *self.session,
-                &self.memory,
-                ioctl_nr,
-                args,
-                segments,
-                &mut [],
-            )
-            .unwrap();
-        assert!(forwarded.executed.called.result.is_ok());
-        forwarded
+        self.call_with_pages(ioctl_nr, args, segments, &mut [])
     }
 
     fn create_bo(&mut self, domains: u64, domain_flags: u64, with_guest_page: bool) -> u32 {
@@ -414,18 +431,7 @@ impl Harness {
             )
             .unwrap();
         }
-        let forwarded = self
-            .objects
-            .call(
-                &mut *self.session,
-                &self.memory,
-                nr::GEM_CREATE,
-                args.as_bytes(),
-                &[],
-                &mut pages,
-            )
-            .unwrap();
-        assert!(forwarded.executed.called.result.is_ok());
+        let forwarded = self.call_with_pages(nr::GEM_CREATE, args.as_bytes(), &[], &mut pages);
         let out = DrmAmdgpuGemCreateOut::read_from_prefix(&forwarded.executed.called.args)
             .unwrap()
             .0;
@@ -442,18 +448,7 @@ impl Harness {
             ctx_id: 0,
             priority: AMDGPU_CTX_PRIORITY_NORMAL.cast_signed(),
         };
-        let forwarded = self
-            .objects
-            .call(
-                &mut *self.session,
-                &self.memory,
-                nr::CTX,
-                args.as_bytes(),
-                &[],
-                &mut [],
-            )
-            .unwrap();
-        assert!(forwarded.executed.called.result.is_ok());
+        let forwarded = self.call_ok(nr::CTX, args.as_bytes(), &[]);
         let out = DrmAmdgpuCtxOutBindgenTy1::read_from_prefix(&forwarded.executed.called.args)
             .unwrap()
             .0;
@@ -555,17 +550,7 @@ impl Harness {
             query: AMDGPU_INFO_MEMORY,
             ..Default::default()
         };
-        let forwarded = self
-            .objects
-            .call(
-                &mut *self.session,
-                &self.memory,
-                nr::INFO,
-                info_mem.as_bytes(),
-                &[],
-                &mut [],
-            )
-            .unwrap();
+        let forwarded = self.call_ok(nr::INFO, info_mem.as_bytes(), &[]);
         let mut returned_seg = forwarded.executed.called.result.unwrap();
         let mem_bytes = Segments::new(&mut returned_seg).next().unwrap().unwrap();
         let Rewrite::SystemMemory(rewrite) =
@@ -591,17 +576,7 @@ impl Harness {
             query: AMDGPU_INFO_DEV_INFO,
             ..Default::default()
         };
-        let forwarded = self
-            .objects
-            .call(
-                &mut *self.session,
-                &self.memory,
-                nr::INFO,
-                info_dev.as_bytes(),
-                &[],
-                &mut [],
-            )
-            .unwrap();
+        let forwarded = self.call_ok(nr::INFO, info_dev.as_bytes(), &[]);
         let mut returned_dev = forwarded.executed.called.result.unwrap();
         let dev_bytes = Segments::new(&mut returned_dev).next().unwrap().unwrap();
         let operation = self

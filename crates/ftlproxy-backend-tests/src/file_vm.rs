@@ -228,6 +228,7 @@ impl FileVmSetup {
                 None,
                 Box::new(guest),
                 unshared(),
+                Arc::default(),
             ),
             executor,
             memory: GuestMemoryMmap::from_ranges(&[(GuestAddress(RAM), ram)]).unwrap(),
@@ -248,10 +249,13 @@ impl FileVmSetup {
         let forwarded = self.objects.call(
             &mut self.executor,
             &self.memory,
-            ioc_nr(command),
-            args.as_bytes(),
-            segments,
-            &mut list,
+            ftlproxy_backend_objects::CallArgs {
+                nr: ioc_nr(command),
+                args: args.as_bytes(),
+                segments,
+                pages: &mut list,
+            },
+            || Ok(()),
         )?;
         assert_eq!(forwarded.ended, []);
         let executed = forwarded.executed;

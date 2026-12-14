@@ -11,7 +11,7 @@ use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
 use vm_memory::MmapRegion;
 
-use crate::{CallError, Events, Executor, Session, io_error};
+use crate::{CallError, CallOutcome, Events, Executor, Session, io_error};
 
 pub trait InProcessExecutor: Executor {
     /// # Errors
@@ -34,6 +34,16 @@ pub trait InProcess {
     ///
     /// Fails when the call or one of its runs is invalid, or as [`Session::call`] fails.
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError>;
+
+    /// # Errors
+    ///
+    /// Fails as [`InProcess::bind_call`] fails.
+    fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
+        Ok(CallOutcome {
+            executed: self.bind_call(call)?,
+            deferred_bind: None,
+        })
+    }
 
     /// # Errors
     ///

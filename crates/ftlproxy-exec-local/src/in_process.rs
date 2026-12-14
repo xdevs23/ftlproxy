@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::{mem, slice};
 
 use ftlproxy_executor::{
-    BindCall, CallError, GpuAccess, InProcess, MemoryBind, MemoryChange, MemoryError, MemoryRun,
-    MemoryWatch, ObjectFile, ObjectFileError, RunFault, whole_pages,
+    BindCall, CallError, CallOutcome, GpuAccess, InProcess, MemoryBind, MemoryChange, MemoryError,
+    MemoryRun, MemoryWatch, ObjectFile, ObjectFileError, RunFault, whole_pages,
 };
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError, MemoryBinder, MemoryMap};
 use ftlproxy_host_driver::{HostVendorDriver, Mapped, Node};
@@ -17,7 +17,7 @@ use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
 use vm_memory::{Bytes, MmapRegion, VolatileMemory};
 
 use super::LocalSession;
-use super::call::{MemoryRequest, execute_with_memory};
+use super::call::{BindWait, MemoryRequest, execute_with_memory};
 
 impl<V: HostVendorDriver> InProcess for LocalSession<V> {
     fn bind_memory(&mut self, request: MemoryBind) -> Result<(), MemoryError> {
@@ -39,10 +39,10 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
             .collect::<Result<Vec<_>, _>>()?;
         let state = &mut self.state;
         match state.memory.bind(id, &maps) {
-            Ok(()) => state.memory.record(id, runs),
+            Ok(()) => drop(state.memory.record(id, runs)),
             Err(MemoryBindError::Bind(BindError::Unfinished(_))) => {
                 state.memory.retain_unknown(id, runs);
-                self.lost = true;
+                state.mark_lost();
                 return Err(MemoryError::Lost);
             }
             Err(error) => return Err(MemoryError::Bind(error)),
@@ -51,31 +51,12 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
     }
 
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
-        if self.lost() {
-            return Err(CallError::Lost);
-        }
-        let runs = call
-            .changes
-            .iter()
-            .filter_map(|change| match change {
-                MemoryChange::Map(run) => Some(run.clone()),
-                MemoryChange::Unmap(_) => None,
-            })
-            .collect();
-        let request = MemoryRequest {
-            vm: call.vm,
-            runs,
-            changes: call.changes,
-        };
-        execute_with_memory(
-            &self.vendor,
-            call.nr,
-            call.args,
-            call.segments,
-            &mut self.state,
-            Some(request),
-        )
-        .map_err(Into::into)
+        self.run_bind_call(call, BindWait::Synchronous)
+            .map(|outcome| outcome.executed)
+    }
+
+    fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
+        self.run_bind_call(call, BindWait::Deferred)
     }
 
     fn watch_memory(&mut self, watch: Watch, memory: MemoryWatch) -> Result<(), CallError> {
@@ -99,7 +80,7 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
         let state = &mut self.state;
         let unbound = state.memory.unbind(id, slice::from_ref(&span));
         if unbound.is_ok() {
-            state.memory.release(id, &span);
+            drop(state.memory.release(id, &span));
         }
         unbound.map_err(MemoryError::Unbind)
     }
@@ -122,6 +103,43 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
 }
 
 impl<V: HostVendorDriver> LocalSession<V> {
+    fn run_bind_call(
+        &mut self,
+        call: BindCall<'_>,
+        bind_wait: BindWait,
+    ) -> Result<CallOutcome, CallError> {
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let runs = call
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                MemoryChange::Map(run) => Some(run.clone()),
+                MemoryChange::Unmap(_) => None,
+            })
+            .collect();
+        let request = MemoryRequest {
+            vm: call.vm,
+            runs,
+            changes: call.changes,
+        };
+        let outcome = execute_with_memory(
+            &self.vendor,
+            call.nr,
+            call.args,
+            call.segments,
+            &mut self.state,
+            Some(request),
+            bind_wait,
+        )
+        .map_err(CallError::from);
+        if matches!(outcome, Err(CallError::Lost)) {
+            self.state.mark_lost();
+        }
+        outcome
+    }
+
     fn vm(&mut self, vm: SessionVm) -> Result<SessionVm, MemoryError> {
         if self.lost() {
             return Err(MemoryError::Lost);
@@ -219,11 +237,12 @@ impl BoundMemory {
         binder.unbind(vm, spans)
     }
 
-    pub(super) fn record(&mut self, vm: SessionVm, runs: Vec<MemoryRun>) {
+    pub(super) fn record(&mut self, vm: SessionVm, runs: Vec<MemoryRun>) -> Vec<Arc<MmapRegion>> {
+        let mut removed = Vec::new();
         let ranges = self.vms.entry(vm).or_default();
         for run in runs {
             let end = run.addr + run.len as u64;
-            release(ranges, &(run.addr..end));
+            release(ranges, &(run.addr..end), &mut removed);
             let _new = ranges.insert(
                 run.addr,
                 BoundRun {
@@ -232,25 +251,34 @@ impl BoundMemory {
                 },
             );
         }
+        removed
     }
 
     pub(super) fn retain_unknown(&mut self, vm: SessionVm, runs: Vec<MemoryRun>) {
         self.unknown.entry(vm).or_default().extend(runs);
     }
 
-    pub(super) fn apply(&mut self, vm: SessionVm, changes: Vec<MemoryChange>) {
+    pub(super) fn apply(
+        &mut self,
+        vm: SessionVm,
+        changes: Vec<MemoryChange>,
+    ) -> Vec<Arc<MmapRegion>> {
+        let mut removed = Vec::new();
         for change in changes {
             match change {
-                MemoryChange::Map(run) => self.record(vm, vec![run]),
-                MemoryChange::Unmap(range) => self.release(vm, &range),
+                MemoryChange::Map(run) => removed.extend(self.record(vm, vec![run])),
+                MemoryChange::Unmap(range) => removed.extend(self.release(vm, &range)),
             }
         }
+        removed
     }
 
-    pub(super) fn release(&mut self, vm: SessionVm, unmapped: &Span<u64>) {
+    pub(super) fn release(&mut self, vm: SessionVm, unmapped: &Span<u64>) -> Vec<Arc<MmapRegion>> {
+        let mut removed = Vec::new();
         if let Some(ranges) = self.vms.get_mut(&vm) {
-            release(ranges, unmapped);
+            release(ranges, unmapped, &mut removed);
         }
+        removed
     }
 
     pub(super) fn release_vm(&mut self, vm: SessionVm) {
@@ -259,21 +287,34 @@ impl BoundMemory {
     }
 }
 
-fn release(ranges: &mut BTreeMap<u64, BoundRun>, unmapped: &Span<u64>) {
+fn release(
+    ranges: &mut BTreeMap<u64, BoundRun>,
+    unmapped: &Span<u64>,
+    removed: &mut Vec<Arc<MmapRegion>>,
+) {
     if let Some((_, before)) = ranges.range_mut(..unmapped.start).next_back()
         && before.end > unmapped.start
     {
+        removed.push(before.memory.clone());
         let end = mem::replace(&mut before.end, unmapped.start);
         if end > unmapped.end {
             let memory = before.memory.clone();
             let _new = ranges.insert(unmapped.end, BoundRun { end, memory });
         }
     }
-    let last = ranges.extract_if(unmapped.clone(), |_, _| true).last();
-    if let Some((_, run)) = last
-        && run.end > unmapped.end
-    {
-        let _new = ranges.insert(unmapped.end, run);
+    let mut last = None;
+    for (_, run) in ranges.extract_if(unmapped.clone(), |_, _| true) {
+        if let Some(prev) = last.replace(run) {
+            removed.push(prev.memory);
+        }
+    }
+    if let Some(run) = last {
+        if run.end > unmapped.end {
+            removed.push(run.memory.clone());
+            let _new = ranges.insert(unmapped.end, run);
+        } else {
+            removed.push(run.memory);
+        }
     }
 }
 
@@ -325,3 +366,6 @@ fn unbind_open_error(error: MemoryBindError) -> BindError {
         MemoryBindError::Unreachable => BindError::Refused(Errno::EFAULT),
     }
 }
+
+#[cfg(test)]
+mod tests;

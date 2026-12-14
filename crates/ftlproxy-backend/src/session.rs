@@ -2,10 +2,13 @@
 
 use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, PoisonError};
 
-use ftlproxy_backend_objects::{Failure, Forwarded, Guest, HoldTimes, Objects, SessionOps, Shares};
+use ftlproxy_backend_objects::{
+    CallArgs, Failure, Forwarded, Guest, HoldTimes, Objects, SessionOps, Shares,
+};
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::CallError;
 use ftlproxy_log::{Cause, Event as LogEvent, RegionMapOutcome, RegionStep};
@@ -14,6 +17,7 @@ use ftlproxy_wire::session::{Fence, ObjectId, QueueWatch, SessionEvent, Watch, W
 use ftlproxy_wire::{DisplayToken, Errno, Event, Loss, Reply, RequestId, SessionId, ShareId};
 use vm_memory::GuestMemoryMmap;
 
+use crate::bind_worker::{BindWorker, BindWorkerContext, PendingBind};
 use crate::delivery::Rings;
 use crate::display::DisplayExports;
 use crate::shared::Chain;
@@ -131,10 +135,10 @@ enum Ran {
     Closed,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct SessionTables<'a> {
     pub(crate) shares: &'a Shares,
-    pub(crate) display: &'a DisplayExports,
+    pub(crate) display: Arc<DisplayExports>,
+    pub(crate) open: Arc<AtomicBool>,
 }
 
 pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
@@ -146,12 +150,25 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
     messages: &Receiver<Message>,
     rings: &Rings,
 ) {
+    let executor = session.id();
+    let lost = Arc::new(AtomicBool::new(false));
+    let bind_worker = BindWorker::new(BindWorkerContext {
+        session: id,
+        executor,
+        generation,
+        lost: lost.clone(),
+        session_open: tables.open.clone(),
+        display: tables.display.clone(),
+        rings: rings.clone(),
+    });
     let mut thread: SessionThread<'_, R, S> = SessionThread {
         id,
         generation,
-        executor: session.id(),
+        executor,
+        bind_worker,
         open: Some((session, objects)),
-        lost: false,
+        lost,
+        session_open: tables.open,
         display: tables.display,
         rings,
     };
@@ -160,7 +177,7 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
         match message {
             Message::Work(work) => thread.run(work),
             Message::ReleaseShare(release) => release.run(tables.shares, rings),
-            Message::ReleaseDisplay(release) => release.run(tables.display, rings),
+            Message::ReleaseDisplay(release) => release.run(&thread.display, rings),
             Message::Event(event) => {
                 let mut events = vec![event];
                 while let Ok(message) = messages.try_recv() {
@@ -178,6 +195,7 @@ pub(crate) fn run_session<R: HostVendor, S: SessionOps + ?Sized>(
             }
         }
     }
+    thread.session_open.store(false, Ordering::Release);
     thread.display.release_session(id);
 }
 
@@ -185,9 +203,11 @@ struct SessionThread<'a, R, S: SessionOps + ?Sized> {
     id: SessionId,
     generation: u64,
     executor: SessionId,
+    bind_worker: BindWorker,
     open: Option<(Box<S>, Objects<R, S>)>,
-    lost: bool,
-    display: &'a DisplayExports,
+    lost: Arc<AtomicBool>,
+    session_open: Arc<AtomicBool>,
+    display: Arc<DisplayExports>,
     rings: &'a Rings,
 }
 
@@ -207,19 +227,57 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
             rings.complete::<&[u8]>(generation, chain, request, Err(Errno::EINVAL));
             return;
         };
+        if !matches!(job, Job::Close) && self.lost.load(Ordering::Acquire) {
+            rings.complete::<&[u8]>(generation, chain, request, Err(Errno::ECANCELED));
+            return;
+        }
         let memory = rings.shared.ram();
         let id = self.id;
-        let display = self.display;
-        let run = || run_job(id, session.as_mut(), objects, &memory, display, job);
+        let display = &self.display;
+        let bind_worker = &self.bind_worker;
+        let run = || {
+            run_job(
+                id,
+                session.as_mut(),
+                objects,
+                &memory,
+                display,
+                bind_worker,
+                job,
+            )
+        };
         let ran = panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
             self.log(Cause::Panicked);
             Err(CallError::Lost.into())
         });
+        if self.lost.load(Ordering::Acquire) {
+            self.display.release_session(self.id);
+        }
         let closed = matches!(ran, Ok(Ran::Closed));
         let (reply, ended) = match ran {
             Ok(Ran::Reply(reply)) => (Ok(reply), Vec::new()),
-            Ok(Ran::Called(Forwarded { executed, ended })) => (Ok(Reply::Called(executed)), ended),
+            Ok(Ran::Called(Forwarded {
+                executed,
+                ended,
+                deferred_bind: Some(bind),
+            })) => {
+                self.post(ended);
+                self.bind_worker.submit(PendingBind {
+                    chain,
+                    request,
+                    executed,
+                    bind,
+                });
+                return;
+            }
+            Ok(Ran::Called(Forwarded {
+                executed,
+                ended,
+                deferred_bind: None,
+            })) => (Ok(Reply::Called(executed)), ended),
             Ok(Ran::Closed) => {
+                self.bind_worker.drain();
+                self.session_open.store(false, Ordering::Release);
                 self.open = None;
                 self.display.release_session(self.id);
                 (Ok(Reply::SessionClosed), Vec::new())
@@ -252,7 +310,12 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
             Err(_) => Err(Cause::Panicked),
         };
         match reported {
-            Ok(reported) => self.post(reported),
+            Ok(reported) => {
+                self.post(reported);
+                if let Some((_, objects)) = &self.open {
+                    objects.sync_event_routing();
+                }
+            }
             Err(cause) => {
                 self.log(cause);
                 self.lose();
@@ -263,7 +326,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
     fn post(&self, events: Vec<SessionEvent>) {
         let rings = self.rings;
         for event in events {
-            if let Some(event) = guest_event(self.id, event, self.display) {
+            if let Some(event) = guest_event(self.id, event, &self.display) {
                 rings
                     .shared
                     .post(Some(&event), self.generation, &rings.events);
@@ -320,8 +383,8 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<'_, R, S> {
     }
 
     fn lose(&mut self) {
-        if !self.lost {
-            self.lost = true;
+        self.session_open.store(false, Ordering::Release);
+        if !self.lost.swap(true, Ordering::AcqRel) {
             self.display.release_session(self.id);
             self.rings.lose(self.generation, self.id);
         }
@@ -334,6 +397,7 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
     objects: &mut Objects<R, S>,
     memory: &GuestMemoryMmap,
     display: &DisplayExports,
+    bind_worker: &BindWorker,
     job: Job,
 ) -> Result<Ran, Failure> {
     match job {
@@ -343,7 +407,13 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
             segments,
             mut pages,
         } => {
-            let forwarded = objects.call(session, memory, nr, &args, &segments, &mut pages)?;
+            let call = CallArgs {
+                nr,
+                args: &args,
+                segments: &segments,
+                pages: &mut pages,
+            };
+            let forwarded = objects.call(session, memory, call, || bind_worker.drain_or_lost())?;
             Ok(Ran::Called(forwarded))
         }
         Job::Map(object) => {

@@ -9,6 +9,10 @@ use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{DeviceIdentity, Errno, Health, Identity, PROTOCOL_VERSION, QUEUE_SIZE, Queue};
 use vhost_user_backend::{VhostUserBackend, VringT};
+use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
+use virtio_queue::QueueOwnedT;
+use virtio_queue::desc::RawDescriptor;
+use virtio_queue::desc::split::Descriptor as SplitDescriptor;
 use virtio_queue::mock::MockSplitQueue;
 use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
 use vmm_sys_util::epoll::EventSet;
@@ -16,6 +20,7 @@ use vmm_sys_util::epoll::EventSet;
 use crate::device::DeviceConfig;
 use crate::display::DisplayLimits;
 use crate::ring::Ring;
+use crate::shared::Chain;
 use crate::{Device, Immediate};
 use ftlproxy_backend_test_support::{NoIoctls, identity};
 
@@ -136,5 +141,39 @@ impl Bench {
 
     pub(crate) fn generation(&self) -> u64 {
         self.device.shared.generation()
+    }
+
+    pub(crate) fn request_chain(&self) -> Chain {
+        let memory = self.memory.memory();
+        let rings = MockSplitQueue::create(&*memory, GuestAddress(0), QUEUE_LEN);
+        let descriptor = RawDescriptor::from(SplitDescriptor::new(
+            0x1_0000,
+            64,
+            u16::try_from(VRING_DESC_F_WRITE).unwrap(),
+            0,
+        ));
+        assert_eq!(
+            rings.build_desc_chain(&[descriptor]).unwrap().head_index(),
+            0
+        );
+        let ring = &self.vrings[0];
+        ring.set_queue_size(QUEUE_LEN);
+        ring.set_queue_next_avail(0);
+        let (descriptors, available, used) = (
+            rings.desc_table_addr(),
+            rings.avail_addr(),
+            rings.used_addr(),
+        );
+        ring.set_queue_info(descriptors.0, available.0, used.0)
+            .unwrap();
+        ring.set_queue_next_used(0);
+        ring.set_queue_ready(true);
+        ring.set_enabled(true);
+        ring.get_mut()
+            .get_queue_mut()
+            .iter(self.memory.memory())
+            .unwrap()
+            .next()
+            .unwrap()
     }
 }

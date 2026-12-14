@@ -3,7 +3,7 @@
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::policy::HostRewrite;
 use ftlproxy_executor::{
-    BindCall, CallError, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
+    BindCall, CallError, CallOutcome, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
     InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
 use ftlproxy_wire::segment::Segments;
@@ -80,16 +80,13 @@ struct PolicedSession<S: ?Sized, R> {
     inner: Box<S>,
 }
 
-impl<S: Session + ?Sized, R: HostVendor> Session for PolicedSession<S, R> {
-    fn id(&self) -> SessionId {
-        self.inner.id()
-    }
-
-    fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
-        let SessionRequest::Call { nr, args, segments } = request else {
-            return self.inner.run(request);
-        };
-        let mut executed = self.inner.call(nr, args, segments)?;
+impl<S: ?Sized, R: HostVendor> PolicedSession<S, R> {
+    fn apply_rewrite(
+        &self,
+        nr: u32,
+        args: &[u8],
+        executed: &mut Executed<Vec<u8>>,
+    ) -> Result<(), CallError> {
         let rewrite = self
             .registry
             .operation(nr, args)
@@ -105,7 +102,33 @@ impl<S: Session + ?Sized, R: HostVendor> Session for PolicedSession<S, R> {
                 HostRewrite::Unsupported => executed.called.result = Err(Errno::ENODEV),
             }
         }
+        Ok(())
+    }
+}
+
+impl<S: Session + ?Sized, R: HostVendor> Session for PolicedSession<S, R> {
+    fn id(&self) -> SessionId {
+        self.inner.id()
+    }
+
+    fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
+        let SessionRequest::Call { nr, args, segments } = request else {
+            return self.inner.run(request);
+        };
+        let mut executed = self.inner.call(nr, args, segments)?;
+        self.apply_rewrite(nr, args, &mut executed)?;
         Ok(SessionReply::Executed(executed))
+    }
+
+    fn call_deferred(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+    ) -> Result<CallOutcome, CallError> {
+        let mut outcome = self.inner.call_deferred(nr, args, segments)?;
+        self.apply_rewrite(nr, args, &mut outcome.executed)?;
+        Ok(outcome)
     }
 }
 
@@ -116,6 +139,10 @@ impl<S: InProcessSession + ?Sized, R> InProcess for PolicedSession<S, R> {
 
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
         self.inner.bind_call(call)
+    }
+
+    fn bind_call_deferred(&mut self, call: BindCall<'_>) -> Result<CallOutcome, CallError> {
+        self.inner.bind_call_deferred(call)
     }
 
     fn watch_memory(&mut self, watch: Watch, memory: MemoryWatch) -> Result<(), CallError> {

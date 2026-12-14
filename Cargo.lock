@@ -739,6 +739,7 @@ dependencies = [
  "ftlproxy-log",
  "ftlproxy-walk",
  "ftlproxy-wire",
+ "tempfile",
 ]
 
 [[package]]

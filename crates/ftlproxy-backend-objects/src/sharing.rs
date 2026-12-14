@@ -59,6 +59,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         };
         let resident = vacant.insert(resident);
         self.synced += usize::from(resident.synced().is_some());
+        self.sync_event_routing();
         Ok(id)
     }
 

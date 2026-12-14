@@ -127,6 +127,7 @@ impl Device {
                 Some(session_region),
                 Box::new(NoHold),
                 shares,
+                Arc::default(),
             ),
             executor: Box::new(executor),
             memory: self.memory.clone(),
@@ -156,14 +157,20 @@ impl Setup {
         if let Some(runs) = runs {
             pages::push(&mut list, runs).unwrap();
         }
-        let forwarded = self.objects.call(
+        let mut forwarded = self.objects.call(
             self.executor.as_mut(),
             &self.memory,
-            nr,
-            args.as_bytes(),
-            segments,
-            &mut list,
+            ftlproxy_backend_objects::CallArgs {
+                nr,
+                args: args.as_bytes(),
+                segments,
+                pages: &mut list,
+            },
+            || Ok(()),
         )?;
+        if let Some(bind) = forwarded.deferred_bind.take() {
+            bind.wait().map_err(|_| Failure::Call(CallError::Lost))?;
+        }
         let returned_segments = forwarded
             .executed
             .called

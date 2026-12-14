@@ -17,3 +17,6 @@ ftlproxy-executor.workspace = true
 ftlproxy-log.workspace = true
 ftlproxy-walk.workspace = true
 ftlproxy-wire = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+tempfile.workspace = true

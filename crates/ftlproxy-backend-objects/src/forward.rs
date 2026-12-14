@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::walk::{Backing, Binding};
-use ftlproxy_executor::{BindCall, CallError};
+use ftlproxy_executor::{BindCall, CallError, CallOutcome, DeferredBind};
 use ftlproxy_log::RecordedId;
 use ftlproxy_residency::{ExecutorForm, Resident};
 use ftlproxy_wire::session::{Executed, ObjectId, SessionEvent};
@@ -15,9 +15,17 @@ use super::call::{Call, CallFailure, NewObjectId, Returned, Sent, write_new_obje
 use super::completions::cancel_ended;
 use super::{BindContext, Failure, Objects, SessionOps};
 
+pub struct CallArgs<'a> {
+    pub nr: u32,
+    pub args: &'a [u8],
+    pub segments: &'a [u8],
+    pub pages: &'a mut [u8],
+}
+
 pub struct Forwarded {
     pub executed: Executed<Vec<u8>>,
     pub ended: Vec<SessionEvent>,
+    pub deferred_bind: Option<DeferredBind>,
 }
 
 #[derive(Clone, Copy)]
@@ -35,12 +43,12 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         &mut self,
         session: &mut S,
         memory: &GuestMemoryMmap,
-        nr: u32,
-        args: &[u8],
-        segments: &[u8],
-        pages: &mut [u8],
+        call: CallArgs<'_>,
+        drain_binds: impl FnOnce() -> Result<(), CallError>,
     ) -> Result<Forwarded, Failure> {
-        self.try_call(session, memory, nr, args, segments, pages)
+        let nr = call.nr;
+        let args = call.args;
+        self.try_call(session, memory, call, drain_binds)
             .map_err(|failure| failure.into_failure(&self.registry, nr, args))
     }
 
@@ -48,10 +56,13 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         &mut self,
         session: &mut S,
         memory: &GuestMemoryMmap,
-        nr: u32,
-        args: &[u8],
-        segments: &[u8],
-        pages: &mut [u8],
+        CallArgs {
+            nr,
+            args,
+            segments,
+            pages,
+        }: CallArgs<'_>,
+        drain_binds: impl FnOnce() -> Result<(), CallError>,
     ) -> Result<Forwarded, CallFailure> {
         let read = Sent::read(
             &self.registry,
@@ -63,9 +74,16 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             self.bind.is_some(),
         )?;
         let Some(mut call) = read else {
-            let executed = session.call(nr, args, segments)?;
+            let CallOutcome {
+                executed,
+                deferred_bind,
+            } = session.call_deferred(nr, args, segments)?;
             let ended = Vec::new();
-            return Ok(Forwarded { executed, ended });
+            return Ok(Forwarded {
+                executed,
+                ended,
+                deferred_bind,
+            });
         };
         let new = call.new.take();
         let mut new = new
@@ -79,14 +97,28 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             return Err(CallFailure::Refused(Errno::EINVAL));
         }
         self.write_used(session, memory, &call)?;
-        let executed = if guest_pages {
-            self.create_guest_object(nr, args)
-                .map_err(CallFailure::Refused)?
+        let CallOutcome {
+            executed,
+            deferred_bind,
+        } = if guest_pages {
+            CallOutcome {
+                executed: self
+                    .create_guest_object(nr, args)
+                    .map_err(CallFailure::Refused)?,
+                deferred_bind: None,
+            }
         } else if call.vm.is_some() && self.bind.is_some() {
             self.rewritten_bind(session, memory, nr, args, segments, &call)?
         } else if let Some(id) = call.closed.filter(|&id| self.guest_object(id)) {
-            self.close_guest_object(session, args, id)?
+            drain_binds()?;
+            CallOutcome {
+                executed: self.close_guest_object(session, args, id)?,
+                deferred_bind: None,
+            }
         } else {
+            if call.closed_vm.is_some() || call.closed_queue.is_some() {
+                drain_binds()?;
+            }
             self.forward_call(session, nr, args, segments, &call)?
         };
         let ended = match executed.called.result {
@@ -103,7 +135,11 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             )?,
             Err(_) => Vec::new(),
         };
-        Ok(Forwarded { executed, ended })
+        Ok(Forwarded {
+            executed,
+            ended,
+            deferred_bind,
+        })
     }
 
     fn create_guest_object(&mut self, nr: u32, args: &[u8]) -> Result<Executed<Vec<u8>>, Errno> {
@@ -148,7 +184,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         args: &[u8],
         segments: &[u8],
         call: &Call,
-    ) -> Result<Executed<Vec<u8>>, CallFailure> {
+    ) -> Result<CallOutcome, CallFailure> {
         let vm = call.vm.ok_or(CallFailure::Refused(Errno::EINVAL))?;
         let bind = self
             .bind
@@ -175,8 +211,8 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         };
         let in_process = session.in_process();
         let in_process = in_process.ok_or(CallFailure::Refused(Errno::EINVAL))?;
-        let executed = in_process.bind_call(bind)?;
-        Ok(executed)
+        let outcome = in_process.bind_call_deferred(bind)?;
+        Ok(outcome)
     }
 
     fn close_guest_object(
@@ -235,16 +271,16 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         args: &[u8],
         segments: &[u8],
         call: &Call,
-    ) -> Result<Executed<Vec<u8>>, CallFailure> {
+    ) -> Result<CallOutcome, CallFailure> {
         if let Some(vm) = call.vm {
             let reserved = self.usage.reserve(vm, call.binds.len());
             reserved.map_err(|_| CallFailure::Refused(Errno::ENOMEM))?;
         }
-        let executed = session.call(nr, args, segments);
+        let outcome = session.call_deferred(nr, args, segments);
         if let Some(id) = call.closed {
             self.remove(session, id)?;
         }
-        Ok(executed?)
+        Ok(outcome?)
     }
 
     fn record(
@@ -276,6 +312,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             };
             let resident = vacant.insert(resident);
             self.synced += usize::from(resident.synced().is_some());
+            self.sync_event_routing();
         }
         if let Some((vm, completion)) = returned.vm {
             self.usage.add_vm(vm, completion).map_err(diverged)?;
@@ -291,6 +328,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         }
         if let Some(exec) = call.exec {
             self.submitted(session, exec, executed.fence)?;
+            self.sync_event_routing();
         }
         let Some(queue) = call.closed_queue else {
             return Ok(Vec::new());
@@ -301,6 +339,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         cancel_ended(session.as_session(), completions.into_iter().chain(watches))?;
         let changed = self.usage.remove_queue(queue);
         self.read_back(session, memory, changed)?;
+        self.sync_event_routing();
         let failed = |(_, watch)| SessionEvent::WatchFired {
             watch,
             result: Err(Errno::EIO),
@@ -311,6 +350,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
     fn remove(&mut self, session: &mut S, object: ObjectId) -> Result<(), Failure> {
         if let Some(mut resident) = self.residents.remove(&object) {
             self.synced -= usize::from(resident.synced().is_some());
+            self.sync_event_routing();
             if let Some(region) = &self.region {
                 region.unmap(object);
             }

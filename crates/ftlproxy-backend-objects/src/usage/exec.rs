@@ -17,6 +17,10 @@ pub(super) struct ExecRecords {
 }
 
 impl ExecRecords {
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_queue.is_empty()
+    }
+
     pub(super) fn ended(&mut self, queue: QueueId) -> Vec<ObjectId> {
         let execs = self.by_queue.remove(&queue).unwrap_or_default();
         execs.into_values().flatten().collect()
@@ -59,11 +63,18 @@ impl ExecRecords {
             None => BTreeMap::new(),
         };
         let completed = std::mem::replace(execs, later);
+        if execs.is_empty() {
+            drop(self.by_queue.remove(&queue));
+        }
         completed.into_values().flatten().collect()
     }
 }
 
 impl Usage {
+    pub(crate) fn has_exec_records(&self) -> bool {
+        !self.execs.is_empty()
+    }
+
     pub(crate) fn ended(&mut self, queue: QueueId) -> Vec<ObjectId> {
         self.execs.ended(queue)
     }

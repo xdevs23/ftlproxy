@@ -7,12 +7,13 @@ use std::num::NonZeroU64;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ftlproxy_core::walk::{Completion, VmRef};
 use ftlproxy_exec_objects::{Copier, Objects, SessionLog, Table};
 use ftlproxy_executor::{
-    CallError, DisplayFiles, Events, Executor, InProcessExecutor, InProcessSession, Session, errno,
+    CallError, CallOutcome, DisplayFiles, Events, Executor, InProcessExecutor, InProcessSession,
+    Session, errno,
 };
 use ftlproxy_host_driver::device_file::drm_version;
 use ftlproxy_host_driver::{HostVendorDriver, Node, page_size, pick_vendor, syncobj};
@@ -43,7 +44,7 @@ mod timelines;
 mod usage;
 mod watches;
 
-use call::execute;
+use call::{execute, execute_deferred};
 
 pub struct Local<V> {
     render: PathBuf,
@@ -218,7 +219,6 @@ pub struct LocalSession<V: HostVendorDriver> {
     file: Arc<File>,
     exports: Arc<Exports>,
     timelines: Arc<Timelines>,
-    lost: bool,
     log: Option<Arc<Log>>,
 }
 
@@ -229,7 +229,7 @@ struct SessionState {
     queues: Table<Queue>,
     fences: Fences,
     memory: BoundMemory,
-    lost: bool,
+    lost: Arc<AtomicBool>,
     page: NonZeroU64,
 }
 
@@ -260,9 +260,13 @@ impl SessionState {
                 .into_iter()
                 .collect(),
             queues: Table::default(),
-            lost: false,
+            lost: Arc::new(AtomicBool::new(false)),
             page,
         }
+    }
+
+    fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
     }
 
     fn queue_handle(&self, queue: QueueId) -> Result<u32, Errno> {
@@ -324,7 +328,7 @@ impl SessionState {
         let handle = syncobj::create(&*self.node, false)?;
         let exported = syncobj::handle_to_fd(&*self.node, handle);
         if syncobj::destroy(&*self.node, handle).is_err() {
-            self.lost = true;
+            self.mark_lost();
         }
         timelines.insert(exported?)
     }
@@ -353,7 +357,7 @@ impl SessionState {
             None => syncobj::signal_timeline(&*self.node, dst_handle, point),
         };
         if syncobj::destroy(&*self.node, dst_handle).is_err() {
-            self.lost = true;
+            self.mark_lost();
         }
         outcome
     }
@@ -371,7 +375,7 @@ impl SessionState {
         let handle = syncobj::fd_to_handle(&*self.node, fd.as_fd())?;
         let outcome = self.fences.watch_timeline(timeline, handle, point);
         if syncobj::destroy(&*self.node, handle).is_err() {
-            self.lost = true;
+            self.mark_lost();
         }
         outcome
     }
@@ -397,14 +401,19 @@ impl<V: HostVendorDriver> LocalSession<V> {
             file,
             exports,
             timelines,
-            lost: false,
             log,
         }
     }
 
-    fn lost(&mut self) -> bool {
-        self.lost |= self.state.lost || self.state.fences.failed();
-        self.lost
+    fn lost(&self) -> bool {
+        if self.state.lost.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.state.fences.failed() {
+            self.state.mark_lost();
+            return true;
+        }
+        false
     }
 }
 
@@ -418,8 +427,27 @@ impl<V: HostVendorDriver> Session for LocalSession<V> {
             return Err(CallError::Lost);
         }
         let reply = self.serve(request);
-        self.lost = matches!(reply, Err(CallError::Lost));
+        if matches!(reply, Err(CallError::Lost)) {
+            self.state.mark_lost();
+        }
         reply
+    }
+
+    fn call_deferred(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+    ) -> Result<CallOutcome, CallError> {
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let outcome =
+            execute_deferred(&self.vendor, nr, args, segments, &mut self.state).map_err(Into::into);
+        if matches!(outcome, Err(CallError::Lost)) {
+            self.state.mark_lost();
+        }
+        outcome
     }
 }
 
