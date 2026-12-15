@@ -85,6 +85,13 @@ fn unbind(session: &mut LocalSession, vm: u32, addr: u64, len: u64) -> Result<()
     session.unbind(vm_id(vm), addr, len)
 }
 
+fn map_rw(run: MemoryRun) -> MemoryChange {
+    MemoryChange::Map {
+        run,
+        access: GpuAccess::ReadWrite,
+    }
+}
+
 fn bind_call(
     session: &mut LocalSession,
     vm: u32,
@@ -93,7 +100,7 @@ fn bind_call(
 ) -> Result<Executed<Vec<u8>>, ftlproxy_executor::CallError> {
     let changes = runs
         .into_iter()
-        .map(MemoryChange::Map)
+        .map(map_rw)
         .chain(unmaps.iter().cloned().map(MemoryChange::Unmap))
         .collect();
     bind_changes(session, vm, changes)
@@ -107,7 +114,7 @@ fn bind_changes(
     let operations: Vec<DrmXeVmBindOp> = changes
         .iter()
         .map(|change| match change {
-            MemoryChange::Map(run) => {
+            MemoryChange::Map { run, .. } => {
                 let mut op = DrmXeVmBindOp {
                     op: DRM_XE_VM_BIND_OP_MAP_USERPTR,
                     addr: run.addr,
@@ -330,7 +337,7 @@ fn a_bind_whose_wait_fails_loses_the_session_and_retains_the_memory() {
 }
 
 #[test]
-fn an_unbind_whose_wait_fails_retains_the_memory() {
+fn an_unbind_whose_wait_fails_loses_the_session_and_retains_the_memory() {
     let (node, mut session, vm) = session();
     let memory = memory(1, READ_WRITE);
     let page = page_size().get();
@@ -341,7 +348,9 @@ fn an_unbind_whose_wait_fails_retains_the_memory() {
         Err(MemoryError::Unbind(BindError::Unfinished(Errno::EIO)))
     );
     assert_eq!(Arc::strong_count(&memory), 2);
-    unbind(&mut session, vm, ADDR, page).unwrap();
+    assert_eq!(unbind(&mut session, vm, ADDR, page), Err(MemoryError::Lost));
+    drop(session);
+    assert_eq!(node.state().host_ranges(vm), []);
     assert_eq!(Arc::strong_count(&memory), 1);
 }
 
@@ -609,7 +618,7 @@ fn overlapping_changes_of_one_bind_retain_memory_in_operation_order() {
         vm,
         vec![
             MemoryChange::Unmap(ADDR..ADDR + page),
-            MemoryChange::Map(run(&second, 0, 1, ADDR)),
+            map_rw(run(&second, 0, 1, ADDR)),
         ],
     ));
     assert_eq!(Arc::strong_count(&first), 1);
@@ -618,7 +627,7 @@ fn overlapping_changes_of_one_bind_retain_memory_in_operation_order() {
         &mut session,
         vm,
         vec![
-            MemoryChange::Map(run(&first, 0, 1, ADDR)),
+            map_rw(run(&first, 0, 1, ADDR)),
             MemoryChange::Unmap(ADDR..ADDR + page),
         ],
     ));
@@ -726,7 +735,7 @@ fn bind_call_on_queue_deferred(
     let operations: Vec<DrmXeVmBindOp> = changes
         .iter()
         .map(|change| match change {
-            MemoryChange::Map(run) => {
+            MemoryChange::Map { run, .. } => {
                 let mut op = DrmXeVmBindOp {
                     op: DRM_XE_VM_BIND_OP_MAP_USERPTR,
                     addr: run.addr,
@@ -773,13 +782,10 @@ fn async_guest_ram_unmap_retains_region_until_fence_signalled() {
     let region = memory(1, READ_WRITE);
     let page = page_size().get();
 
-    let CallOutcome::Ready(mapped) = bind_call_on_queue_deferred(
-        &mut session,
-        vm,
-        0,
-        vec![MemoryChange::Map(run(&region, 0, 1, ADDR))],
-    )
-    .unwrap() else {
+    let CallOutcome::Ready(mapped) =
+        bind_call_on_queue_deferred(&mut session, vm, 0, vec![map_rw(run(&region, 0, 1, ADDR))])
+            .unwrap()
+    else {
         panic!("Syncobj bind_call_deferred must return Ready");
     };
     assert!(mapped.called.result.is_ok());
@@ -910,7 +916,7 @@ fn queue_destroy_waits_on_retained_async_unmaps() {
         &mut session,
         vm,
         queue,
-        vec![MemoryChange::Map(run(&region, 0, 1, ADDR))],
+        vec![map_rw(run(&region, 0, 1, ADDR))],
     )
     .unwrap() else {
         panic!("expected Ready");
@@ -1025,13 +1031,10 @@ fn async_syncobj_mixed_binds_retain_added_and_removed_in_timeline_order() {
     let first = memory(1, READ_WRITE);
     let second = memory(1, READ_WRITE);
 
-    let CallOutcome::Ready(p1) = bind_call_on_queue_deferred(
-        &mut session,
-        vm,
-        0,
-        vec![MemoryChange::Map(run(&first, 0, 1, ADDR))],
-    )
-    .unwrap() else {
+    let CallOutcome::Ready(p1) =
+        bind_call_on_queue_deferred(&mut session, vm, 0, vec![map_rw(run(&first, 0, 1, ADDR))])
+            .unwrap()
+    else {
         panic!("expected Ready");
     };
     let fence1 = p1.fence.unwrap();
@@ -1042,7 +1045,7 @@ fn async_syncobj_mixed_binds_retain_added_and_removed_in_timeline_order() {
         0,
         vec![
             MemoryChange::Unmap(ADDR..ADDR + page),
-            MemoryChange::Map(run(&second, 0, 1, ADDR)),
+            map_rw(run(&second, 0, 1, ADDR)),
         ],
     )
     .unwrap() else {
@@ -1055,7 +1058,7 @@ fn async_syncobj_mixed_binds_retain_added_and_removed_in_timeline_order() {
         vm,
         0,
         vec![
-            MemoryChange::Map(run(&first, 0, 1, ADDR)),
+            map_rw(run(&first, 0, 1, ADDR)),
             MemoryChange::Unmap(ADDR..ADDR + page),
         ],
     )
@@ -1101,7 +1104,7 @@ fn vm_destroy_drains_user_bind_queue_map_before_releasing_vm() {
         &mut session,
         vm,
         user_queue,
-        vec![MemoryChange::Map(run(&region, 0, 1, ADDR))],
+        vec![map_rw(run(&region, 0, 1, ADDR))],
     )
     .unwrap() else {
         panic!("expected Ready");
@@ -1150,7 +1153,7 @@ fn banned_user_bind_queue_with_retained_regions_leaks_and_loses_session() {
             &mut session,
             vm,
             queue,
-            vec![MemoryChange::Map(run(&region, 0, 1, ADDR))],
+            vec![map_rw(run(&region, 0, 1, ADDR))],
         )
         .unwrap() else {
             panic!("expected Ready");
@@ -1181,7 +1184,7 @@ fn banned_user_bind_queue_with_retained_regions_leaks_and_loses_session() {
             &mut session,
             vm,
             queue,
-            vec![MemoryChange::Map(run(&region, 0, 1, ADDR))],
+            vec![map_rw(run(&region, 0, 1, ADDR))],
         )
         .unwrap() else {
             panic!("expected Ready");
@@ -1237,7 +1240,7 @@ fn register_eventfd_failure_leaks_both_added_and_removed_regions_and_loses_sessi
         vm,
         vec![
             MemoryChange::Unmap(ADDR..ADDR + page),
-            MemoryChange::Map(run(&new, 0, 1, ADDR)),
+            map_rw(run(&new, 0, 1, ADDR)),
         ],
     );
     assert!(matches!(failed, Err(CallError::Lost)));

@@ -15,7 +15,7 @@ use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
 use ftlproxy_core::rewrite::Malformed;
 use ftlproxy_core::walk::Feature;
 use ftlproxy_host_driver::bind::{
-    BindError, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryMap,
+    BindError, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryMap, RewrittenBind,
 };
 use ftlproxy_host_driver::copy::CopyFailure;
 use ftlproxy_host_driver::region::RegionSizeError;
@@ -35,7 +35,9 @@ use ftlproxy_uapi_amdgpu::{
     AMDGPU_INFO_ACCEL_WORKING, AMDGPU_INFO_CRTC_FROM_ID, AMDGPU_INFO_DEV_INFO,
     AMDGPU_INFO_FW_VERSION, AMDGPU_INFO_HW_IP_COUNT, AMDGPU_INFO_HW_IP_INFO, AMDGPU_INFO_MEMORY,
     AMDGPU_INFO_UQ_FW_AREAS, AMDGPU_INFO_VIDEO_CAPS, AMDGPU_INFO_VRAM_GTT, AMDGPU_VA_OP_CLEAR,
-    AMDGPU_VA_OP_MAP, AMDGPU_VM_OP_RESERVE_VMID, AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_WRITEABLE,
+    AMDGPU_VA_OP_MAP, AMDGPU_VA_OP_REPLACE, AMDGPU_VA_OP_UNMAP, AMDGPU_VM_MTYPE_UC,
+    AMDGPU_VM_OP_RESERVE_VMID, AMDGPU_VM_PAGE_EXECUTABLE, AMDGPU_VM_PAGE_NOALLOC,
+    AMDGPU_VM_PAGE_PRT, AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_WRITEABLE,
     DRM_IOCTL_AMDGPU_GEM_MMAP, DRM_IOCTL_AMDGPU_GEM_USERPTR, DRM_IOCTL_AMDGPU_GEM_VA,
     DrmAmdgpuGemMmap, DrmAmdgpuGemMmapIn, DrmAmdgpuGemMmapOut, DrmAmdgpuGemUserptr, DrmAmdgpuGemVa,
     DrmAmdgpuHeapInfo, DrmAmdgpuInfo, DrmAmdgpuInfoDevice, DrmAmdgpuInfoVramGtt,
@@ -300,8 +302,8 @@ fn userptr_binder_binds_unbinds_and_closes_handle() {
 
     // SAFETY: fake node never dereferences host addresses.
     let maps = [
-        unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x2000, false) },
-        unsafe { MemoryMap::new(0x2_0000, 0x20_0000, 0x1000, true) },
+        unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x2000, false, true) },
+        unsafe { MemoryMap::new(0x2_0000, 0x20_0000, 0x1000, true, false) },
     ];
     binder.bind(SessionVm::OfFile, &maps).unwrap();
     let issued = node.issued();
@@ -327,7 +329,7 @@ fn userptr_binder_binds_unbinds_and_closes_handle() {
         (
             100,
             AMDGPU_VA_OP_MAP,
-            AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE,
+            AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE,
             0x10_0000,
             0x2000
         )
@@ -367,8 +369,8 @@ fn userptr_binder_binds_unbinds_and_closes_handle() {
 fn userptr_binder_rolls_back_on_batch_failure() {
     // SAFETY: fake node never dereferences host addresses.
     let maps = [
-        unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x2000, false) },
-        unsafe { MemoryMap::new(0x2_0000, 0x20_0000, 0x1000, true) },
+        unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x2000, false, false) },
+        unsafe { MemoryMap::new(0x2_0000, 0x20_0000, 0x1000, true, false) },
     ];
     let mut call_count = 0usize;
     let failing = FakeNode::new(move |cmd, bytes| {
@@ -579,15 +581,15 @@ fn userptr_binder_unbind_closes_remaining_handles_after_close_error() {
     let mut binder = AmdgpuHost.memory_binder(&shared).unwrap();
     // SAFETY: fake node never dereferences host addresses.
     let maps = [
-        unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x1000, false) },
-        unsafe { MemoryMap::new(0x2_0000, 0x10_1000, 0x1000, false) },
+        unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x1000, false, false) },
+        unsafe { MemoryMap::new(0x2_0000, 0x10_1000, 0x1000, false, false) },
     ];
     binder.bind(SessionVm::OfFile, &maps).unwrap();
 
     let combined = 0x10_0000..0x10_2000;
     assert_eq!(
         binder.unbind(SessionVm::OfFile, core::slice::from_ref(&combined)),
-        Err(BindError::Refused(Errno::EIO))
+        Err(BindError::Unfinished(Errno::EIO))
     );
     let closed: Vec<u32> = node
         .issued()
@@ -599,91 +601,436 @@ fn userptr_binder_unbind_closes_remaining_handles_after_close_error() {
 }
 
 #[test]
-fn rewrite_guest_bind_passes_through_host_bos_and_refuses_guest_ram_bos() {
-    struct FakeObjects {
-        guest_ram: BTreeSet<ObjectId>,
-        unmapped: Vec<Span<u64>>,
-        finished: usize,
-    }
-
-    impl GuestRamObjects for FakeObjects {
-        fn is_in_guest_ram(&mut self, object: ObjectId) -> bool {
-            self.guest_ram.contains(&object)
-        }
-
-        fn map_pages(
-            &mut self,
-            _: ObjectId,
-            _: u64,
-            _: u64,
-            _: u64,
-            _: bool,
-        ) -> Result<Vec<MemoryMap>, Errno> {
-            unreachable!()
-        }
-
-        fn mapped_spans(&mut self, _: ObjectId) -> Vec<Span<u64>> {
-            unreachable!()
-        }
-
-        fn unmap(&mut self, span: Span<u64>) {
-            self.unmapped.push(span);
-        }
-
-        fn finish_operation(&mut self) -> Result<(), Errno> {
-            self.finished += 1;
+fn userptr_binder_on_unmapped_closes_orphaned_handles_without_clearing_va() {
+    let mut next_handle = 300u32;
+    let node = FakeNode::new(move |cmd, bytes| match cmd {
+        DRM_IOCTL_AMDGPU_GEM_USERPTR => {
+            let mut u = DrmAmdgpuGemUserptr::read_from_bytes(bytes).unwrap();
+            u.handle = next_handle;
+            next_handle += 1;
+            bytes.copy_from_slice(u.as_bytes());
             Ok(())
         }
+        DRM_IOCTL_AMDGPU_GEM_VA | DRM_IOCTL_GEM_CLOSE => Ok(()),
+        other => panic!("unexpected ioctl {other:#x}"),
+    });
+    let shared: Arc<dyn Node> = node.clone();
+    let mut binder = AmdgpuHost.memory_binder(&shared).unwrap();
+    // SAFETY: fake node never dereferences host addresses.
+    let maps = [unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x2000, false, false) }];
+    binder.bind(SessionVm::OfFile, &maps).unwrap();
+    assert_eq!(node.issued().len(), 2);
+
+    let created = SessionVm::Created(VmId::new(1).unwrap());
+    let full = 0x10_0000..0x10_2000;
+    assert_eq!(
+        binder.on_unmapped(created, core::slice::from_ref(&full)),
+        Err(BindError::Refused(Errno::EINVAL))
+    );
+    assert_eq!(node.issued().len(), 2);
+
+    let first_half = 0x10_0000..0x10_1000;
+    let second_half = 0x10_1000..0x10_2000;
+    assert_eq!(
+        binder.on_unmapped(SessionVm::OfFile, core::slice::from_ref(&first_half)),
+        Ok(())
+    );
+    assert_eq!(node.issued().len(), 2);
+
+    assert_eq!(
+        binder.on_unmapped(SessionVm::OfFile, core::slice::from_ref(&second_half)),
+        Ok(())
+    );
+    let issued = node.issued();
+    assert_eq!(issued.len(), 3);
+    assert_eq!(issued[2].cmd, DRM_IOCTL_GEM_CLOSE);
+    assert_eq!(
+        GemCloseArgs::read_from_bytes(&issued[2].arg)
+            .unwrap()
+            .handle,
+        300
+    );
+}
+
+#[test]
+fn userptr_binder_on_unmapped_reports_close_failure_as_unfinished() {
+    let node = FakeNode::new(move |cmd, bytes| match cmd {
+        DRM_IOCTL_AMDGPU_GEM_USERPTR => {
+            let mut u = DrmAmdgpuGemUserptr::read_from_bytes(bytes).unwrap();
+            u.handle = 310;
+            bytes.copy_from_slice(u.as_bytes());
+            Ok(())
+        }
+        DRM_IOCTL_AMDGPU_GEM_VA => Ok(()),
+        DRM_IOCTL_GEM_CLOSE => Err(Errno::EIO),
+        other => panic!("unexpected ioctl {other:#x}"),
+    });
+    let shared: Arc<dyn Node> = node.clone();
+    let mut binder = AmdgpuHost.memory_binder(&shared).unwrap();
+    // SAFETY: fake node never dereferences host addresses.
+    let maps = [unsafe { MemoryMap::new(0x1_0000, 0x10_0000, 0x1000, false, false) }];
+    binder.bind(SessionVm::OfFile, &maps).unwrap();
+    let span = 0x10_0000..0x10_1000;
+    assert_eq!(
+        binder.on_unmapped(SessionVm::OfFile, core::slice::from_ref(&span)),
+        Err(BindError::Unfinished(Errno::EIO))
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GuestBindEvent {
+    Unmap(Span<u64>),
+    Map {
+        object: ObjectId,
+        offset: u64,
+        range: u64,
+        addr: u64,
+        read_only: bool,
+        executable: bool,
+    },
+    Finish,
+}
+
+struct FakeGuestRamObjects {
+    guest_ram: BTreeSet<ObjectId>,
+    events: Vec<GuestBindEvent>,
+}
+
+impl FakeGuestRamObjects {
+    fn new(guest_id: ObjectId) -> Self {
+        Self {
+            guest_ram: BTreeSet::from([guest_id]),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl GuestRamObjects for FakeGuestRamObjects {
+    fn is_in_guest_ram(&mut self, object: ObjectId) -> bool {
+        self.guest_ram.contains(&object)
     }
 
-    let guest_id = ObjectId::new(7).unwrap();
-    let mut objects = FakeObjects {
-        guest_ram: BTreeSet::from([guest_id]),
-        unmapped: Vec::new(),
-        finished: 0,
-    };
+    fn map_pages(
+        &mut self,
+        object: ObjectId,
+        offset: u64,
+        range: u64,
+        addr: u64,
+        read_only: bool,
+        executable: bool,
+    ) -> Result<Vec<MemoryMap>, Errno> {
+        self.events.push(GuestBindEvent::Map {
+            object,
+            offset,
+            range,
+            addr,
+            read_only,
+            executable,
+        });
+        // SAFETY: test never issues an ioctl or dereferences host addresses.
+        Ok(vec![unsafe {
+            MemoryMap::new(0x1_0000, addr, range, read_only, executable)
+        }])
+    }
 
-    let host_va = DrmAmdgpuGemVa {
-        handle: 9,
+    fn mapped_spans(&mut self, _: ObjectId) -> Vec<Span<u64>> {
+        unreachable!()
+    }
+
+    fn unmap(&mut self, span: Span<u64>) {
+        self.events.push(GuestBindEvent::Unmap(span));
+    }
+
+    fn finish_operation(&mut self) -> Result<(), Errno> {
+        self.events.push(GuestBindEvent::Finish);
+        Ok(())
+    }
+}
+
+#[test]
+fn rewrite_guest_bind_maps_and_replaces_guest_ram_as_memory_only() {
+    let guest_id = ObjectId::new(7).unwrap();
+    let mut objects = FakeGuestRamObjects::new(guest_id);
+
+    let read_only_map = DrmAmdgpuGemVa {
+        handle: guest_id.get(),
         operation: AMDGPU_VA_OP_MAP,
         flags: AMDGPU_VM_PAGE_READABLE,
-        va_address: 0x40_0000,
-        offset_in_bo: 0,
+        va_address: 0x10_0000,
+        offset_in_bo: 0x1000,
         map_size: 0x2000,
         ..Default::default()
     };
-    let rewritten = AmdgpuHost
-        .rewrite_guest_bind(host_va.as_bytes(), &[1, 2, 3], &mut objects)
-        .unwrap();
-    assert_eq!(rewritten.args, host_va.as_bytes());
-    assert_eq!(rewritten.segments, [1, 2, 3]);
-    assert_eq!(objects.unmapped.len(), 1);
-    assert_eq!(objects.unmapped[0], 0x40_0000..0x40_2000);
-    assert_eq!(objects.finished, 1);
+    let RewrittenBind::MemoryOnly { args } = AmdgpuHost
+        .rewrite_guest_bind(read_only_map.as_bytes(), &[], &mut objects)
+        .unwrap()
+    else {
+        panic!("expected MemoryOnly for GuestRam MAP");
+    };
+    assert_eq!(args, read_only_map.as_bytes());
+    assert_eq!(
+        objects.events,
+        [
+            GuestBindEvent::Map {
+                object: guest_id,
+                offset: 0x1000,
+                range: 0x2000,
+                addr: 0x10_0000,
+                read_only: true,
+                executable: false,
+            },
+            GuestBindEvent::Finish,
+        ]
+    );
+    objects.events.clear();
 
-    let guest_va = DrmAmdgpuGemVa {
+    let writable_exec_map = DrmAmdgpuGemVa {
+        flags: AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE,
+        ..read_only_map
+    };
+    assert!(matches!(
+        AmdgpuHost
+            .rewrite_guest_bind(writable_exec_map.as_bytes(), &[], &mut objects)
+            .unwrap(),
+        RewrittenBind::MemoryOnly { .. }
+    ));
+    assert_eq!(
+        objects.events,
+        [
+            GuestBindEvent::Map {
+                object: guest_id,
+                offset: 0x1000,
+                range: 0x2000,
+                addr: 0x10_0000,
+                read_only: false,
+                executable: true,
+            },
+            GuestBindEvent::Finish,
+        ]
+    );
+    objects.events.clear();
+
+    let replace_guest = DrmAmdgpuGemVa {
+        operation: AMDGPU_VA_OP_REPLACE,
+        flags: AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE,
+        ..read_only_map
+    };
+    assert!(matches!(
+        AmdgpuHost
+            .rewrite_guest_bind(replace_guest.as_bytes(), &[], &mut objects)
+            .unwrap(),
+        RewrittenBind::MemoryOnly { .. }
+    ));
+    assert_eq!(
+        objects.events,
+        [
+            GuestBindEvent::Unmap(0x10_0000..0x10_2000),
+            GuestBindEvent::Map {
+                object: guest_id,
+                offset: 0x1000,
+                range: 0x2000,
+                addr: 0x10_0000,
+                read_only: true,
+                executable: true,
+            },
+            GuestBindEvent::Finish,
+        ]
+    );
+}
+
+#[test]
+fn rewrite_guest_bind_unmaps_and_clears_guest_ram_as_memory_only() {
+    let guest_id = ObjectId::new(7).unwrap();
+    let mut objects = FakeGuestRamObjects::new(guest_id);
+
+    for op in [AMDGPU_VA_OP_UNMAP, AMDGPU_VA_OP_CLEAR] {
+        let va = DrmAmdgpuGemVa {
+            handle: guest_id.get(),
+            operation: op,
+            flags: 0,
+            va_address: 0x10_0000,
+            offset_in_bo: 0x1000,
+            map_size: 0x2000,
+            ..Default::default()
+        };
+        let RewrittenBind::MemoryOnly { args } = AmdgpuHost
+            .rewrite_guest_bind(va.as_bytes(), &[], &mut objects)
+            .unwrap()
+        else {
+            panic!("expected MemoryOnly for GuestRam op {op}");
+        };
+        assert_eq!(args, va.as_bytes());
+        assert_eq!(
+            objects.events,
+            [
+                GuestBindEvent::Unmap(0x10_0000..0x10_2000),
+                GuestBindEvent::Finish,
+            ]
+        );
+        objects.events.clear();
+    }
+}
+
+#[test]
+fn rewrite_guest_bind_passes_through_host_and_zero_handle_va_ops() {
+    let guest_id = ObjectId::new(7).unwrap();
+    let mut objects = FakeGuestRamObjects::new(guest_id);
+
+    for (handle, op, flags, unmaps_range) in [
+        (9, AMDGPU_VA_OP_MAP, AMDGPU_VM_PAGE_READABLE, false),
+        (9, AMDGPU_VA_OP_REPLACE, AMDGPU_VM_PAGE_READABLE, true),
+        (9, AMDGPU_VA_OP_UNMAP, 0, false),
+        (0, AMDGPU_VA_OP_CLEAR, 0, true),
+        (0, AMDGPU_VA_OP_MAP, AMDGPU_VM_PAGE_PRT, false),
+    ] {
+        let va = DrmAmdgpuGemVa {
+            handle,
+            operation: op,
+            flags,
+            va_address: 0x40_0000,
+            offset_in_bo: 0,
+            map_size: 0x2000,
+            ..Default::default()
+        };
+        let RewrittenBind::Ioctl { args, segments } = AmdgpuHost
+            .rewrite_guest_bind(va.as_bytes(), &[1, 2, 3], &mut objects)
+            .unwrap()
+        else {
+            panic!("expected Ioctl for host/zero handle op {op}");
+        };
+        assert_eq!(args, va.as_bytes());
+        assert_eq!(segments, [1, 2, 3]);
+        let expected = if unmaps_range {
+            vec![
+                GuestBindEvent::Unmap(0x40_0000..0x40_2000),
+                GuestBindEvent::Finish,
+            ]
+        } else {
+            vec![GuestBindEvent::Finish]
+        };
+        assert_eq!(objects.events, expected);
+        objects.events.clear();
+    }
+}
+
+#[test]
+fn rewrite_guest_bind_rejects_invalid_flags_sizes_and_ops() {
+    let guest_id = ObjectId::new(7).unwrap();
+    let mut objects = FakeGuestRamObjects::new(guest_id);
+    let base_guest = DrmAmdgpuGemVa {
         handle: guest_id.get(),
-        ..host_va
+        operation: AMDGPU_VA_OP_MAP,
+        flags: AMDGPU_VM_PAGE_READABLE,
+        va_address: 0x10_0000,
+        offset_in_bo: 0x1000,
+        map_size: 0x2000,
+        ..Default::default()
     };
-    assert_eq!(
-        AmdgpuHost
-            .rewrite_guest_bind(guest_va.as_bytes(), &[], &mut objects)
-            .err(),
-        Some(Errno::EOPNOTSUPP)
-    );
-    assert_eq!(objects.finished, 1);
+    for (va, expected) in [
+        (
+            DrmAmdgpuGemVa {
+                flags: AMDGPU_VM_PAGE_WRITEABLE,
+                ..base_guest
+            },
+            Errno::EOPNOTSUPP,
+        ),
+        (
+            DrmAmdgpuGemVa {
+                flags: AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_MTYPE_UC,
+                ..base_guest
+            },
+            Errno::EOPNOTSUPP,
+        ),
+        (
+            DrmAmdgpuGemVa {
+                operation: AMDGPU_VA_OP_REPLACE,
+                flags: AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_MTYPE_UC,
+                ..base_guest
+            },
+            Errno::EOPNOTSUPP,
+        ),
+        (
+            DrmAmdgpuGemVa {
+                flags: AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_NOALLOC,
+                ..base_guest
+            },
+            Errno::EINVAL,
+        ),
+        (
+            DrmAmdgpuGemVa {
+                flags: AMDGPU_VM_PAGE_PRT,
+                ..base_guest
+            },
+            Errno::EINVAL,
+        ),
+        (
+            DrmAmdgpuGemVa {
+                map_size: 0,
+                ..base_guest
+            },
+            Errno::EINVAL,
+        ),
+        (
+            DrmAmdgpuGemVa {
+                va_address: u64::MAX,
+                map_size: 0x1000,
+                ..base_guest
+            },
+            Errno::EINVAL,
+        ),
+        (
+            DrmAmdgpuGemVa {
+                operation: 99,
+                ..base_guest
+            },
+            Errno::EINVAL,
+        ),
+    ] {
+        assert_eq!(
+            AmdgpuHost
+                .rewrite_guest_bind(va.as_bytes(), &[], &mut objects)
+                .err(),
+            Some(expected)
+        );
+        assert_eq!(objects.events, []);
+    }
+}
 
-    let overflow_va = DrmAmdgpuGemVa {
-        va_address: u64::MAX,
-        map_size: 0x1000,
-        ..host_va
+#[test]
+fn rewrite_guest_bind_rejects_unaligned_guest_ram_replace_before_unmap() {
+    let guest_id = ObjectId::new(7).unwrap();
+    let mut objects = FakeGuestRamObjects::new(guest_id);
+    let base_replace = DrmAmdgpuGemVa {
+        handle: guest_id.get(),
+        operation: AMDGPU_VA_OP_REPLACE,
+        flags: AMDGPU_VM_PAGE_READABLE,
+        va_address: 0x10_0000,
+        offset_in_bo: 0x1000,
+        map_size: 0x2000,
+        ..Default::default()
     };
-    assert_eq!(
-        AmdgpuHost
-            .rewrite_guest_bind(overflow_va.as_bytes(), &[], &mut objects)
-            .err(),
-        Some(Errno::EINVAL)
-    );
+    for unaligned in [
+        DrmAmdgpuGemVa {
+            offset_in_bo: 0x100,
+            ..base_replace
+        },
+        DrmAmdgpuGemVa {
+            va_address: 0x10_0100,
+            ..base_replace
+        },
+        DrmAmdgpuGemVa {
+            map_size: 0x1100,
+            ..base_replace
+        },
+    ] {
+        assert_eq!(
+            AmdgpuHost
+                .rewrite_guest_bind(unaligned.as_bytes(), &[], &mut objects)
+                .err(),
+            Some(Errno::EINVAL)
+        );
+        assert_eq!(objects.events, []);
+    }
 }
 
 #[test]

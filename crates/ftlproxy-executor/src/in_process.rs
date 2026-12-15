@@ -76,7 +76,7 @@ pub struct BindCall<'a> {
 
 #[derive(Clone, Debug)]
 pub enum MemoryChange {
-    Map(MemoryRun),
+    Map { run: MemoryRun, access: GpuAccess },
     Unmap(std::ops::Range<u64>),
 }
 
@@ -122,7 +122,7 @@ impl MemoryRun {
         if memory.prot() & libc::PROT_READ == 0 {
             return Err(RunFault::NotReadable);
         }
-        if access == GpuAccess::ReadWrite && memory.prot() & libc::PROT_WRITE == 0 {
+        if access.writable() && memory.prot() & libc::PROT_WRITE == 0 {
             return Err(RunFault::NotWritable);
         }
         Ok(())
@@ -141,6 +141,30 @@ pub fn whole_pages(start: u64, len: u64, page: NonZeroU64) -> Option<std::ops::R
 pub enum GpuAccess {
     Read,
     ReadWrite,
+    ReadExecute,
+    ReadWriteExecute,
+}
+
+impl GpuAccess {
+    #[must_use]
+    pub fn new(read_only: bool, executable: bool) -> GpuAccess {
+        match (read_only, executable) {
+            (true, false) => GpuAccess::Read,
+            (false, false) => GpuAccess::ReadWrite,
+            (true, true) => GpuAccess::ReadExecute,
+            (false, true) => GpuAccess::ReadWriteExecute,
+        }
+    }
+
+    #[must_use]
+    pub fn writable(self) -> bool {
+        matches!(self, GpuAccess::ReadWrite | GpuAccess::ReadWriteExecute)
+    }
+
+    #[must_use]
+    pub fn executable(self) -> bool {
+        matches!(self, GpuAccess::ReadExecute | GpuAccess::ReadWriteExecute)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +175,29 @@ pub enum MemoryError {
     UnbindRange,
     Bind(MemoryBindError),
     Unbind(BindError),
+}
+
+impl MemoryError {
+    #[must_use]
+    pub fn refused_errno(&self) -> Option<Errno> {
+        match self {
+            MemoryError::Lost
+            | MemoryError::Bind(MemoryBindError::Bind(BindError::Unfinished(_)))
+            | MemoryError::Unbind(BindError::Unfinished(_)) => None,
+            MemoryError::UnknownVm(_) => Some(Errno::ENOENT),
+            MemoryError::UnbindRange | MemoryError::Run { .. } => Some(Errno::EINVAL),
+            MemoryError::Bind(MemoryBindError::Unreachable) => Some(Errno::EFAULT),
+            MemoryError::Bind(MemoryBindError::NoCoherentMapping) => Some(Errno::EOPNOTSUPP),
+            MemoryError::Bind(MemoryBindError::UnknownDevice(_)) => Some(Errno::ENODEV),
+            MemoryError::Bind(
+                MemoryBindError::DeviceQuery(errno)
+                | MemoryBindError::Bind(BindError::Refused(errno)),
+            )
+            | MemoryError::Unbind(BindError::Refused(errno)) => Some(*errno),
+            MemoryError::Bind(MemoryBindError::Bind(BindError::TooManyOperations))
+            | MemoryError::Unbind(BindError::TooManyOperations) => Some(Errno::ENOMEM),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

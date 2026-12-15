@@ -128,7 +128,7 @@ impl GuestBindRewrite for StandIn {
         if !rewritten.is_empty() {
             segment::append(&mut segments, rewritten.as_bytes()).map_err(|_| Errno::ENOMEM)?;
         }
-        Ok(RewrittenBind {
+        Ok(RewrittenBind::Ioctl {
             args: va.as_bytes().to_vec(),
             segments,
         })
@@ -170,8 +170,10 @@ fn rewrite_operation(op: VaOp, objects: &mut dyn GuestRamObjects) -> Result<Vec<
             range: map.range(),
         })
     };
+    let read_only = false;
+    let executable = false;
     objects
-        .map_pages(id, op.offset, op.range, op.addr, false)?
+        .map_pages(id, op.offset, op.range, op.addr, read_only, executable)?
         .into_iter()
         .map(memory)
         .collect()

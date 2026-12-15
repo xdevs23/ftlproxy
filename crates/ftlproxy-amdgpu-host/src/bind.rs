@@ -8,8 +8,9 @@ use ftlproxy_host_driver::{Node, call};
 use ftlproxy_uapi::drm::{DRM_IOCTL_GEM_CLOSE, DrmGemClose};
 use ftlproxy_uapi_amdgpu::{
     AMDGPU_GEM_USERPTR_READONLY, AMDGPU_GEM_USERPTR_REGISTER, AMDGPU_GEM_USERPTR_VALIDATE,
-    AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP, AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_WRITEABLE,
-    DRM_IOCTL_AMDGPU_GEM_USERPTR, DRM_IOCTL_AMDGPU_GEM_VA, DrmAmdgpuGemUserptr, DrmAmdgpuGemVa,
+    AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP, AMDGPU_VM_PAGE_EXECUTABLE, AMDGPU_VM_PAGE_READABLE,
+    AMDGPU_VM_PAGE_WRITEABLE, DRM_IOCTL_AMDGPU_GEM_USERPTR, DRM_IOCTL_AMDGPU_GEM_VA,
+    DrmAmdgpuGemUserptr, DrmAmdgpuGemVa,
 };
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::SessionVm;
@@ -30,6 +31,26 @@ impl UserptrBinder {
             node: node.clone(),
             mapped: Vec::new(),
         }
+    }
+
+    fn release_mapped_span(&mut self, span: &Span<u64>) -> Result<(), Errno> {
+        let mut first_error = None;
+        self.mapped.retain_mut(|entry| {
+            subtract_span(&mut entry.remaining, span);
+            if !entry.remaining.is_empty() {
+                return true;
+            }
+            match close_handle(&*self.node, entry.handle) {
+                Ok(()) => false,
+                Err(errno) => {
+                    if first_error.is_none() {
+                        first_error = Some(errno);
+                    }
+                    true
+                }
+            }
+        });
+        first_error.map_or(Ok(()), Err)
     }
 
     fn rollback(&mut self, added: Vec<MappedUserptr>) {
@@ -90,6 +111,11 @@ fn map_va(node: &dyn Node, handle: u32, map: &MemoryMap) -> Result<(), Errno> {
                 0
             } else {
                 AMDGPU_VM_PAGE_WRITEABLE
+            }
+            | if map.executable() {
+                AMDGPU_VM_PAGE_EXECUTABLE
+            } else {
+                0
             },
         va_address: map.addr(),
         offset_in_bo: 0,
@@ -186,25 +212,17 @@ impl MemoryBinder for UserptrBinder {
         require_file_vm(vm)?;
         for span in spans {
             clear_va(&*self.node, span).map_err(BindError::Refused)?;
-            let mut first_error = None;
-            self.mapped.retain_mut(|entry| {
-                subtract_span(&mut entry.remaining, span);
-                if !entry.remaining.is_empty() {
-                    return true;
-                }
-                match close_handle(&*self.node, entry.handle) {
-                    Ok(()) => false,
-                    Err(errno) => {
-                        if first_error.is_none() {
-                            first_error = Some(errno);
-                        }
-                        true
-                    }
-                }
-            });
-            if let Some(errno) = first_error {
-                return Err(BindError::Refused(errno));
-            }
+            self.release_mapped_span(span)
+                .map_err(BindError::Unfinished)?;
+        }
+        Ok(())
+    }
+
+    fn on_unmapped(&mut self, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError> {
+        require_file_vm(vm)?;
+        for span in spans {
+            self.release_mapped_span(span)
+                .map_err(BindError::Unfinished)?;
         }
         Ok(())
     }

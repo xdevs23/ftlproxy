@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use ftlproxy_core::walk::Completion;
 use ftlproxy_exec_local::{LocalSession, SessionTables};
 use ftlproxy_executor::{
-    BindCall, CallError, InProcess, MemoryChange, MemoryError, MemoryRun, Session,
+    BindCall, CallError, GpuAccess, InProcess, MemoryChange, MemoryError, MemoryRun, Session,
 };
 use ftlproxy_file_vm_stand_in::StandIn;
 use ftlproxy_file_vm_stand_in::uapi::{
@@ -143,7 +143,10 @@ fn map_guest_memory(session: &mut StandInSession, memory: &Arc<MmapRegion>) -> R
     let bind = BindCall {
         nr: ioc_nr(IOCTL_VA),
         vm: SessionVm::OfFile,
-        changes: vec![MemoryChange::Map(run)],
+        changes: vec![MemoryChange::Map {
+            run,
+            access: GpuAccess::ReadWrite,
+        }],
         args: va.as_bytes(),
         segments: &segments,
     };

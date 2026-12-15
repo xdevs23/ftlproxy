@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::hash_map::Entry;
+use std::mem;
 
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::walk::{Backing, Binding};
-use ftlproxy_executor::{BindCall, CallError, CallOutcome, DeferredBind, PendingCall};
+use ftlproxy_executor::{
+    BindCall, CallError, CallOutcome, DeferredBind, GpuAccess, InProcess, MemoryBind, MemoryChange,
+    MemoryError, MemoryRun, PendingCall,
+};
 use ftlproxy_log::RecordedId;
 use ftlproxy_residency::{ExecutorForm, Resident};
-use ftlproxy_wire::session::{Executed, ObjectId, QueueId, SessionEvent, VmId};
+use ftlproxy_wire::session::{Executed, ObjectId, QueueId, SessionEvent, SessionVm, VmId};
 use ftlproxy_wire::{Called, Errno};
 use vm_memory::GuestMemoryMmap;
 
 use super::call::{Call, CallFailure, CallRefs, NewObjectId, Returned, Sent, write_new_object_id};
 use super::completions::cancel_ended;
-use super::{BindContext, Failure, Objects, SessionOps};
+use super::usage::Usage;
+use super::{BindContext, Failure, Objects, Rewritten, SessionOps};
 
 pub struct CallArgs<'a> {
     pub nr: u32,
@@ -238,20 +243,43 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         let rewritten = bind
             .rewrite(args, segments, vm, context)
             .map_err(CallFailure::Refused)?;
-        self.usage
-            .reserve(vm, call.binds.len())
-            .map_err(|_| CallFailure::Refused(Errno::ENOMEM))?;
-        let bind = BindCall {
-            nr,
-            vm,
-            changes: rewritten.changes,
-            args: &rewritten.args,
-            segments: &rewritten.segments,
+        let reserved = match &rewritten {
+            Rewritten::Ioctl { .. } => call.binds.len(),
+            Rewritten::MemoryOnly { changes, .. } => {
+                let unmaps = changes
+                    .iter()
+                    .filter(|change| matches!(change, MemoryChange::Unmap(_)))
+                    .count();
+                call.binds
+                    .len()
+                    .checked_add(unmaps)
+                    .ok_or(CallFailure::Refused(Errno::ENOMEM))?
+            }
         };
+        self.usage
+            .reserve(vm, reserved)
+            .map_err(|_| CallFailure::Refused(Errno::ENOMEM))?;
         let in_process = session.in_process();
         let in_process = in_process.ok_or(CallFailure::Refused(Errno::EINVAL))?;
-        let outcome = in_process.bind_call_deferred(bind)?;
-        Ok(outcome)
+        match rewritten {
+            Rewritten::Ioctl {
+                args,
+                segments,
+                changes,
+            } => {
+                let bind = BindCall {
+                    nr,
+                    vm,
+                    changes,
+                    args: &args,
+                    segments: &segments,
+                };
+                Ok(in_process.bind_call_deferred(bind)?)
+            }
+            Rewritten::MemoryOnly { args, changes } => {
+                apply_memory_changes(in_process, &mut self.usage, vm, args, changes)
+            }
+        }
     }
 
     fn close_guest_object(
@@ -400,4 +428,84 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         let ended = self.watches.end_completions_in(object);
         cancel_ended(session.as_session(), ended)
     }
+}
+
+fn apply_memory_changes(
+    in_process: &mut dyn InProcess,
+    usage: &mut Usage,
+    vm: SessionVm,
+    args: Vec<u8>,
+    changes: Vec<MemoryChange>,
+) -> Result<CallOutcome, CallFailure> {
+    let mut pending: Option<(GpuAccess, Vec<MemoryRun>)> = None;
+    for change in changes {
+        match change {
+            MemoryChange::Map { run, access } => match &mut pending {
+                Some((pending_access, runs)) if *pending_access == access => runs.push(run),
+                Some(slot) => {
+                    let (pending_access, runs) = mem::replace(slot, (access, vec![run]));
+                    if let Err(error) = in_process.bind_memory(MemoryBind {
+                        vm,
+                        runs,
+                        access: pending_access,
+                    }) {
+                        return memory_error_outcome(error, args);
+                    }
+                }
+                None => pending = Some((access, vec![run])),
+            },
+            MemoryChange::Unmap(span) => {
+                if let Some((access, runs)) = pending.take()
+                    && let Err(error) = in_process.bind_memory(MemoryBind { vm, runs, access })
+                {
+                    return memory_error_outcome(error, args);
+                }
+                let Some(len) = span.end.checked_sub(span.start) else {
+                    return memory_error_outcome(MemoryError::UnbindRange, args);
+                };
+                if let Err(error) = in_process.unbind(vm, span.start, len) {
+                    return memory_error_outcome(error, args);
+                }
+                usage.bound(
+                    vm,
+                    vec![(
+                        None,
+                        Binding::Unmap {
+                            addr: span.start,
+                            range: len,
+                        },
+                    )],
+                );
+            }
+        }
+    }
+    if let Some((access, runs)) = pending
+        && let Err(error) = in_process.bind_memory(MemoryBind { vm, runs, access })
+    {
+        return memory_error_outcome(error, args);
+    }
+    Ok(CallOutcome::Ready(Executed {
+        called: Called {
+            result: Ok(Vec::new()),
+            args,
+        },
+        fence: None,
+        banned_queue: None,
+        bind_queue: None,
+    }))
+}
+
+fn memory_error_outcome(error: MemoryError, args: Vec<u8>) -> Result<CallOutcome, CallFailure> {
+    let Some(errno) = error.refused_errno() else {
+        return Err(CallFailure::from(CallError::Lost));
+    };
+    Ok(CallOutcome::Ready(Executed {
+        called: Called {
+            result: Err(errno),
+            args,
+        },
+        fence: None,
+        banned_queue: None,
+        bind_queue: None,
+    }))
 }

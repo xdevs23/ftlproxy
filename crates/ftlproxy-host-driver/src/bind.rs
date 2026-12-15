@@ -27,6 +27,7 @@ pub struct MemoryMap {
     addr: u64,
     range: u64,
     read_only: bool,
+    executable: bool,
 }
 
 impl MemoryMap {
@@ -36,12 +37,19 @@ impl MemoryMap {
     /// VM maps them through a bind of the map, so that the GPU accesses no other memory through
     /// that range.
     #[must_use]
-    pub unsafe fn new(start: usize, addr: u64, range: u64, read_only: bool) -> MemoryMap {
+    pub unsafe fn new(
+        start: usize,
+        addr: u64,
+        range: u64,
+        read_only: bool,
+        executable: bool,
+    ) -> MemoryMap {
         MemoryMap {
             start,
             addr,
             range,
             read_only,
+            executable,
         }
     }
 
@@ -63,6 +71,11 @@ impl MemoryMap {
     #[must_use]
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    #[must_use]
+    pub fn executable(&self) -> bool {
+        self.executable
     }
 }
 
@@ -107,6 +120,13 @@ pub trait MemoryBinder: Send {
     /// Fails with [`BindError`], refused with `EOPNOTSUPP` for a driver without binds of the host,
     /// and with `EINVAL` for a VM that the files of the driver do not have.
     fn unbind(&mut self, vm: SessionVm, spans: &[Span<u64>]) -> Result<(), BindError>;
+
+    /// # Errors
+    ///
+    /// Fails with [`BindError`] when releasing driver-side handles fails.
+    fn on_unmapped(&mut self, _: SessionVm, _: &[Span<u64>]) -> Result<(), BindError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +213,7 @@ pub trait GuestRamObjects {
         range: u64,
         addr: u64,
         read_only: bool,
+        executable: bool,
     ) -> Result<Vec<MemoryMap>, Errno>;
 
     fn mapped_spans(&mut self, object: ObjectId) -> Vec<Span<u64>>;
@@ -205,7 +226,7 @@ pub trait GuestRamObjects {
     fn finish_operation(&mut self) -> Result<(), Errno>;
 }
 
-pub struct RewrittenBind {
-    pub args: Vec<u8>,
-    pub segments: Vec<u8>,
+pub enum RewrittenBind {
+    Ioctl { args: Vec<u8>, segments: Vec<u8> },
+    MemoryOnly { args: Vec<u8> },
 }

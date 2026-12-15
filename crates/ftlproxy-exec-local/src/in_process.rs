@@ -112,11 +112,17 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
         let id = self.vm(vm)?;
         let span = whole_pages(addr, len, self.state.page).ok_or(MemoryError::UnbindRange)?;
         let state = &mut self.state;
-        let unbound = state.memory.unbind(id, slice::from_ref(&span));
-        if unbound.is_ok() {
-            drop(state.memory.release(id, &span));
+        match state.memory.unbind(id, slice::from_ref(&span)) {
+            Ok(()) => {
+                drop(state.memory.release(id, &span));
+                Ok(())
+            }
+            Err(error @ BindError::Unfinished(_)) => {
+                state.mark_lost();
+                Err(MemoryError::Unbind(error))
+            }
+            Err(error) => Err(MemoryError::Unbind(error)),
         }
-        unbound.map_err(MemoryError::Unbind)
     }
 
     fn object_file(&mut self, object: ObjectId) -> Result<ObjectFile, ObjectFileError> {
@@ -140,7 +146,7 @@ fn memory_request(vm: SessionVm, changes: Vec<MemoryChange>) -> MemoryRequest {
     let runs = changes
         .iter()
         .filter_map(|change| match change {
-            MemoryChange::Map(run) => Some(run.clone()),
+            MemoryChange::Map { run, .. } => Some(run.clone()),
             MemoryChange::Unmap(_) => None,
         })
         .collect();
@@ -169,11 +175,12 @@ unsafe fn memory_map(
 ) -> Result<MemoryMap, RunFault> {
     run.check(access, page)?;
     let start = run.memory.as_ptr().addr() + run.offset;
-    let read_only = access == GpuAccess::Read;
+    let read_only = !access.writable();
+    let executable = access.executable();
     // SAFETY: a bind of the driver is the only way to map memory of this process into a VM. The
     // run lies within its mapping, which its region owns and which is readable and, for a bind
     // that the GPU may write, writable, and the caller vouches for the region.
-    Ok(unsafe { MemoryMap::new(start, run.addr, run.len as u64, read_only) })
+    Ok(unsafe { MemoryMap::new(start, run.addr, run.len as u64, read_only, executable) })
 }
 
 struct ProcessMapping {
@@ -270,15 +277,24 @@ impl BoundMemory {
         &mut self,
         vm: SessionVm,
         changes: Vec<MemoryChange>,
-    ) -> Vec<Arc<MmapRegion>> {
+    ) -> (Vec<Arc<MmapRegion>>, Result<(), BindError>) {
         let mut removed = Vec::new();
+        let mut first_error = None;
         for change in changes {
             match change {
-                MemoryChange::Map(run) => removed.extend(self.record(vm, vec![run])),
-                MemoryChange::Unmap(range) => removed.extend(self.release(vm, &range)),
+                MemoryChange::Map { run, .. } => removed.extend(self.record(vm, vec![run])),
+                MemoryChange::Unmap(range) => {
+                    removed.extend(self.release(vm, &range));
+                    if let Some(binder) = &mut self.binder
+                        && let Err(error) = binder.on_unmapped(vm, slice::from_ref(&range))
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                }
             }
         }
-        removed
+        (removed, first_error.map_or(Ok(()), Err))
     }
 
     pub(super) fn release(&mut self, vm: SessionVm, unmapped: &Span<u64>) -> Vec<Arc<MmapRegion>> {

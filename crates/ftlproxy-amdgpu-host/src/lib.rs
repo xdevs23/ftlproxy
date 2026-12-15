@@ -16,17 +16,15 @@ use ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait, call};
 use ftlproxy_log::{CountedClass, CountedEngine};
 use ftlproxy_uapi_amdgpu::{
     DRM_IOCTL_AMDGPU_GEM_MMAP, DrmAmdgpuGemMmap, DrmAmdgpuGemMmapIn, DrmAmdgpuGemMmapOut,
-    DrmAmdgpuGemVa,
 };
 use ftlproxy_wire::Errno;
-use ftlproxy_wire::session::ObjectId;
 use serde_json::Value;
-use zerocopy::FromBytes;
 
 use bind::UserptrBinder;
 
 mod bind;
 mod copy;
+mod guest_bind;
 pub mod policy;
 mod region;
 pub mod register;
@@ -115,20 +113,7 @@ impl GuestBindRewrite for AmdgpuHost {
         segments: &[u8],
         objects: &mut dyn GuestRamObjects,
     ) -> Result<RewrittenBind, Errno> {
-        let va = DrmAmdgpuGemVa::read_from_bytes(args).map_err(|_| Errno::EINVAL)?;
-        if ObjectId::new(va.handle).is_some_and(|id| objects.is_in_guest_ram(id)) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let end = va
-            .va_address
-            .checked_add(va.map_size)
-            .ok_or(Errno::EINVAL)?;
-        objects.unmap(va.va_address..end);
-        objects.finish_operation()?;
-        Ok(RewrittenBind {
-            args: args.to_vec(),
-            segments: segments.to_vec(),
-        })
+        guest_bind::rewrite(args, segments, objects)
     }
 }
 

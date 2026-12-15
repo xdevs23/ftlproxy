@@ -63,7 +63,7 @@ pub(crate) fn rewrite(
     }
     segments_out.extend_from_slice(rest);
     bind.num_binds = count;
-    Ok(RewrittenBind {
+    Ok(RewrittenBind::Ioctl {
         args,
         segments: segments_out,
     })
@@ -102,8 +102,9 @@ fn rewrite_map(
         Ok(userptr)
     };
     let read_only = op.flags & DRM_XE_VM_BIND_FLAG_READONLY != 0;
+    let executable = false;
     objects
-        .map_pages(id, offset, op.range, op.addr, read_only)?
+        .map_pages(id, offset, op.range, op.addr, read_only, executable)?
         .into_iter()
         .map(userptr)
         .collect()

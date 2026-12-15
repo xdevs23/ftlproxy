@@ -37,6 +37,7 @@ impl Staging {
     /// The memory must go after every VM that the operation maps it into.
     pub(super) unsafe fn map(&self, pat_index: u16) -> BindOp {
         let read_only = false;
+        let executable = false;
         // SAFETY: the memory is readable and writable for as long as the value lives, and the
         // caller vouches that it lives as long as the VM.
         let map = unsafe {
@@ -45,6 +46,7 @@ impl Staging {
                 STAGING_VA,
                 self.len as u64,
                 read_only,
+                executable,
             )
         };
         BindOp::map_memory(&map, pat_index)

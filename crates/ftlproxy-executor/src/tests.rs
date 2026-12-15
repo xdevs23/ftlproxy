@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use ftlproxy_host_driver::bind::MemoryBindError;
+use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
 use ftlproxy_host_driver::unknown_device::UnknownDevice;
 use ftlproxy_wire::session::{SessionVm, VmId};
 
@@ -55,4 +55,68 @@ fn an_unknown_vm_error_names_the_missing_vm_as_a_complete_phrase() {
     assert_eq!(created.to_string(), "the session has no vm 9");
     let file = MemoryError::UnknownVm(SessionVm::OfFile);
     assert_eq!(file.to_string(), "the session has no file vm");
+}
+
+#[test]
+fn memory_error_maps_refusals_to_errnos_and_unfinished_or_lost_to_none() {
+    assert_eq!(MemoryError::Lost.refused_errno(), None);
+    assert_eq!(
+        MemoryError::Bind(MemoryBindError::Bind(BindError::Unfinished(Errno::EIO))).refused_errno(),
+        None
+    );
+    assert_eq!(
+        MemoryError::Unbind(BindError::Unfinished(Errno::EIO)).refused_errno(),
+        None
+    );
+    assert_eq!(
+        MemoryError::UnknownVm(SessionVm::OfFile).refused_errno(),
+        Some(Errno::ENOENT)
+    );
+    assert_eq!(
+        MemoryError::UnbindRange.refused_errno(),
+        Some(Errno::EINVAL)
+    );
+    assert_eq!(
+        MemoryError::Run {
+            run: 0,
+            fault: RunFault::NotPages,
+        }
+        .refused_errno(),
+        Some(Errno::EINVAL)
+    );
+    assert_eq!(
+        MemoryError::Bind(MemoryBindError::Unreachable).refused_errno(),
+        Some(Errno::EFAULT)
+    );
+    assert_eq!(
+        MemoryError::Bind(MemoryBindError::NoCoherentMapping).refused_errno(),
+        Some(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        MemoryError::Bind(MemoryBindError::UnknownDevice(
+            UnknownDevice::GenerationUnreported
+        ))
+        .refused_errno(),
+        Some(Errno::ENODEV)
+    );
+    assert_eq!(
+        MemoryError::Bind(MemoryBindError::DeviceQuery(Errno::EBUSY)).refused_errno(),
+        Some(Errno::EBUSY)
+    );
+    assert_eq!(
+        MemoryError::Bind(MemoryBindError::Bind(BindError::Refused(Errno::ENOMEM))).refused_errno(),
+        Some(Errno::ENOMEM)
+    );
+    assert_eq!(
+        MemoryError::Unbind(BindError::Refused(Errno::EINVAL)).refused_errno(),
+        Some(Errno::EINVAL)
+    );
+    assert_eq!(
+        MemoryError::Bind(MemoryBindError::Bind(BindError::TooManyOperations)).refused_errno(),
+        Some(Errno::ENOMEM)
+    );
+    assert_eq!(
+        MemoryError::Unbind(BindError::TooManyOperations).refused_errno(),
+        Some(Errno::ENOMEM)
+    );
 }

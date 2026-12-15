@@ -16,7 +16,7 @@ use ftlproxy_core::walk::{
     SubmittedWork, Syncs, Visitor, Walk,
 };
 use ftlproxy_executor::{
-    BindCall, CallError, InProcess, MemoryChange, MemoryRun, Session, discard_events,
+    BindCall, CallError, GpuAccess, InProcess, MemoryChange, MemoryRun, Session, discard_events,
 };
 use ftlproxy_host_driver::bind::{
     BindCompletion, BindError, MemoryBindError, MemoryBinder, MemoryMap,
@@ -333,7 +333,10 @@ fn map_deferred(
         .bind_call_deferred(BindCall {
             nr: BIND_NR,
             vm: SessionVm::OfFile,
-            changes: vec![MemoryChange::Map(run)],
+            changes: vec![MemoryChange::Map {
+                run,
+                access: GpuAccess::ReadWrite,
+            }],
             args: args.as_bytes(),
             segments: &[],
         })

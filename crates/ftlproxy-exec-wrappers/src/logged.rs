@@ -8,9 +8,9 @@ use ftlproxy_core::walk::{
     Dir, Field, Link, Name, Queue, RecordList, Registry, Rule, SubmittedWork, Syncs, Visitor, Walk,
 };
 use ftlproxy_executor::{
-    BindCall, CallError, CallOutcome, DeferredBind, DisplayFiles, Events, Executor, GpuAccess,
-    InProcess, InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch,
-    ObjectFile, ObjectFileError, Session,
+    BindCall, CallError, CallOutcome, DeferredBind, DisplayFiles, Events, Executor, InProcess,
+    InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile,
+    ObjectFileError, Session,
 };
 use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, ObjectBytes, Requested};
 use ftlproxy_walk::Counterpart;
@@ -134,7 +134,7 @@ impl<S: Session + ?Sized, R: Registry + Send> Session for LoggedSession<S, R> {
 
 impl<S: InProcessSession + ?Sized, R: Registry> InProcess for LoggedSession<S, R> {
     fn bind_memory(&mut self, bind: MemoryBind) -> Result<(), MemoryError> {
-        let (vm, writable) = (bind.vm, bind.access == GpuAccess::ReadWrite);
+        let (vm, writable) = (bind.vm, bind.access.writable());
         let runs = bind.runs.iter().map(|run| GpuBytes {
             addr: run.addr,
             len: run.len as u64,

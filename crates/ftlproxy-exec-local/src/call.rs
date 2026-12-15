@@ -543,24 +543,36 @@ struct Settled {
     deferred_bind: Option<DeferredBind>,
 }
 
+fn apply_memory(state: &mut SessionState, memory: MemoryRequest) -> Result<(), Stop> {
+    let (removed, applied) = state.memory.apply(memory.vm, memory.changes);
+    drop(removed);
+    if applied.is_err() {
+        state.mark_lost();
+        return Err(Stop::Lost);
+    }
+    Ok(())
+}
+
 fn settle_async_bind(
     fence: Fence,
     memory: Option<MemoryRequest>,
     state: &mut SessionState,
 ) -> Result<(), Stop> {
-    let retained = match memory {
+    let (retained, applied) = match memory {
         Some(memory) => {
             let mut retained: Vec<Arc<MmapRegion>> =
                 memory.runs.into_iter().map(|run| run.memory).collect();
-            retained.extend(state.memory.apply(memory.vm, memory.changes));
-            retained
+            let (removed, applied) = state.memory.apply(memory.vm, memory.changes);
+            retained.extend(removed);
+            (retained, applied)
         }
-        None => Vec::new(),
+        None => (Vec::new(), Ok(())),
     };
     if state
         .fences
         .submitted_with_retained(fence, retained)
         .is_err()
+        || applied.is_err()
     {
         state.mark_lost();
         return Err(Stop::Lost);
@@ -587,7 +599,7 @@ fn settle_issued_sync(
             let result = completion.wait(&*state.node);
             if let Some(memory) = memory {
                 if result.is_ok() {
-                    drop(state.memory.apply(memory.vm, memory.changes));
+                    apply_memory(state, memory)?;
                 } else {
                     state.memory.retain_unknown(memory.vm, memory.runs);
                     state.mark_lost();
@@ -600,7 +612,7 @@ fn settle_issued_sync(
             if let Some(memory) = memory
                 && issued.is_ok()
             {
-                drop(state.memory.apply(memory.vm, memory.changes));
+                apply_memory(state, memory)?;
             }
             Ok((issued, None))
         }
@@ -632,15 +644,19 @@ fn settle_issued_deferred(
         }
         (Ok(()), Some(Pending::Bind(completion))) => {
             let node = state.node.clone();
-            let (added, removed) = match memory {
+            let (added, removed, applied) = match memory {
                 Some(memory) => {
                     let added = memory.runs.into_iter().map(|run| run.memory).collect();
-                    let removed = state.memory.apply(memory.vm, memory.changes);
-                    (added, removed)
+                    let (removed, applied) = state.memory.apply(memory.vm, memory.changes);
+                    (added, removed, applied)
                 }
-                None => (Vec::new(), Vec::new()),
+                None => (Vec::new(), Vec::new(), Ok(())),
             };
             let guard = PendingBindGuard::new(state.lost.clone(), added, removed);
+            if applied.is_err() {
+                state.mark_lost();
+                return Err(Stop::Lost);
+            }
             let deferred = DeferredBind::new(move || {
                 let guard = guard;
                 completion.wait(&*node)?;
@@ -657,7 +673,7 @@ fn settle_issued_deferred(
             if let Some(memory) = memory
                 && issued.is_ok()
             {
-                drop(state.memory.apply(memory.vm, memory.changes));
+                apply_memory(state, memory)?;
             }
             Ok(Settled {
                 result: issued,

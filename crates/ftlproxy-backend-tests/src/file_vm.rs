@@ -161,7 +161,7 @@ impl InProcess for StandInSession {
 
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
         let changes = call.changes.into_iter().map(|change| match change {
-            MemoryChange::Map(run) => {
+            MemoryChange::Map { run, .. } => {
                 Change::Map(run.addr, run.memory.as_ptr().addr() + run.offset)
             }
             MemoryChange::Unmap(range) => Change::Unmap(range),

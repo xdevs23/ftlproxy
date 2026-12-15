@@ -244,7 +244,7 @@ impl<const ID: u8> GuestBindRewrite for Fake<ID> {
         objects: &mut dyn GuestRamObjects,
     ) -> Result<RewrittenBind, Errno> {
         objects.unmap(0..u64::from(ID));
-        Ok(RewrittenBind {
+        Ok(RewrittenBind::Ioctl {
             args: vec![ID],
             segments: segments.to_vec(),
         })
@@ -354,11 +354,12 @@ impl GuestRamObjects for Unmaps {
 
     fn map_pages(
         &mut self,
-        _object: ObjectId,
-        _offset: u64,
-        _range: u64,
-        _addr: u64,
-        _read_only: bool,
+        _: ObjectId,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: bool,
+        _: bool,
     ) -> Result<Vec<MemoryMap>, Errno> {
         Err(Errno::EINVAL)
     }
@@ -380,9 +381,13 @@ impl GuestRamObjects for Unmaps {
 fn the_rewrite_of_a_bind_of_the_guest_goes_to_its_vendor() {
     for (fake, vendor) in vendors() {
         let mut objects = Unmaps::default();
-        let rewritten = vendor.rewrite_guest_bind(&[], &[7], &mut objects).unwrap();
-        assert_eq!(rewritten.args, [fake]);
-        assert_eq!(rewritten.segments, [7]);
+        let RewrittenBind::Ioctl { args, segments } =
+            vendor.rewrite_guest_bind(&[], &[7], &mut objects).unwrap()
+        else {
+            panic!("expected Ioctl rewrite");
+        };
+        assert_eq!(args, [fake]);
+        assert_eq!(segments, [7]);
         assert_eq!(objects.0, [(0, u64::from(fake))]);
     }
 }

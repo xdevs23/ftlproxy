@@ -148,7 +148,7 @@ impl InProcess for RecordingSession {
         let mut unmaps = Vec::new();
         for change in call.changes {
             match change {
-                MemoryChange::Map(run) => runs.push((run.addr, run.offset, run.len)),
+                MemoryChange::Map { run, .. } => runs.push((run.addr, run.offset, run.len)),
                 MemoryChange::Unmap(range) => unmaps.push(range),
             }
         }

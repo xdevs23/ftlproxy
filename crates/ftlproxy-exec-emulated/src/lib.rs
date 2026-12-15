@@ -16,7 +16,7 @@ use ftlproxy_core::walk::{
 use ftlproxy_exec_objects::Objects;
 use ftlproxy_exec_snapshot::{Replay, Snapshot};
 use ftlproxy_executor::{
-    BindCall, CallError, DisplayFiles, Events, Executor, GpuAccess, InProcess, InProcessExecutor,
+    BindCall, CallError, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
     InProcessSession, MemoryBind, MemoryChange, MemoryError, MemoryWatch, ObjectFile,
     ObjectFileError, Session, errno,
 };
@@ -201,11 +201,11 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
     }
 
     fn bind_call(&mut self, call: BindCall<'_>) -> Result<Executed<Vec<u8>>, CallError> {
-        for run in call.changes.iter().filter_map(|change| match change {
-            MemoryChange::Map(run) => Some(run),
+        for (run, access) in call.changes.iter().filter_map(|change| match change {
+            MemoryChange::Map { run, access } => Some((run, *access)),
             MemoryChange::Unmap(_) => None,
         }) {
-            run.check(GpuAccess::ReadWrite, self.page)
+            run.check(access, self.page)
                 .map_err(|_| CallError::Refused(Errno::EINVAL))?;
         }
         let called = self

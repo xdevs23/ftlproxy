@@ -11,10 +11,16 @@ use vm_memory::GuestMemoryMmap;
 
 use crate::Usage;
 
-pub struct Rewritten {
-    pub args: Vec<u8>,
-    pub segments: Vec<u8>,
-    pub changes: Vec<MemoryChange>,
+pub enum Rewritten {
+    Ioctl {
+        args: Vec<u8>,
+        segments: Vec<u8>,
+        changes: Vec<MemoryChange>,
+    },
+    MemoryOnly {
+        args: Vec<u8>,
+        changes: Vec<MemoryChange>,
+    },
 }
 
 pub struct BindContext<'a> {

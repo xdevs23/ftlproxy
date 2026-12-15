@@ -5,8 +5,8 @@ use std::ops::Range as Span;
 
 use ftlproxy_backend_objects::{Bind, BindContext, Rewritten};
 use ftlproxy_core::walk::Binding;
-use ftlproxy_executor::{MemoryChange, MemoryRun};
-use ftlproxy_host_driver::bind::{GuestBindRewrite, GuestRamObjects, MemoryMap};
+use ftlproxy_executor::{GpuAccess, MemoryChange, MemoryRun};
+use ftlproxy_host_driver::bind::{GuestBindRewrite, GuestRamObjects, MemoryMap, RewrittenBind};
 use ftlproxy_residency::pages::{self, guest_mapping};
 use ftlproxy_residency::{ExecutorForm, New, Residency, Resident, Runs};
 use ftlproxy_vm::{Bindings, Mapping};
@@ -108,10 +108,16 @@ impl<V: GuestBindRewrite + Send + Sync> Bind for Direct<V> {
         if !finished_every_recorded_operation {
             return Err(Errno::EIO);
         }
-        Ok(Rewritten {
-            args: rewritten.args,
-            segments: rewritten.segments,
-            changes: objects.changes,
+        Ok(match rewritten {
+            RewrittenBind::Ioctl { args, segments } => Rewritten::Ioctl {
+                args,
+                segments,
+                changes: objects.changes,
+            },
+            RewrittenBind::MemoryOnly { args } => Rewritten::MemoryOnly {
+                args,
+                changes: objects.changes,
+            },
         })
     }
 }
@@ -137,6 +143,7 @@ impl GuestRamObjects for BindOfGuestRam<'_> {
         range: u64,
         addr: u64,
         read_only: bool,
+        executable: bool,
     ) -> Result<Vec<MemoryMap>, Errno> {
         let pages = guest_runs(self.residents, object).ok_or(Errno::EINVAL)?;
         let runs = memory_runs(pages, self.memory, offset, range, addr)?;
@@ -151,10 +158,14 @@ impl GuestRamObjects for BindOfGuestRam<'_> {
                 // the changes of the rewritten bind, and the in-process session that runs the bind
                 // checks each run for the access of its operation and retains its region for as
                 // long as the VM maps a part of the range of the run, as `BindCall` requires.
-                Ok(unsafe { MemoryMap::new(start, run.addr, len, read_only) })
+                Ok(unsafe { MemoryMap::new(start, run.addr, len, read_only, executable) })
             })
             .collect::<Result<_, Errno>>()?;
-        self.changes.extend(runs.into_iter().map(MemoryChange::Map));
+        let access = GpuAccess::new(read_only, executable);
+        self.changes.extend(
+            runs.into_iter()
+                .map(|run| MemoryChange::Map { run, access }),
+        );
         Ok(maps)
     }
 
