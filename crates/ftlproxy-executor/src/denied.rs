@@ -23,12 +23,12 @@ impl Denied {
     pub fn errno(&self) -> Errno {
         match self {
             Denied::Walk(WalkError::Visitor(rule)) => rule.errno(),
+            Denied::Use(denied) => denied.errno(),
             Denied::Unregistered(_)
             | Denied::Walk(WalkError::Size { .. })
             | Denied::MustBeZero
             | Denied::Reserved
-            | Denied::Segments
-            | Denied::Use(_) => Errno::EINVAL,
+            | Denied::Segments => Errno::EINVAL,
         }
     }
 
@@ -92,6 +92,14 @@ impl DeniedUse {
         DeniedUse {
             used: Box::new(used),
             denied,
+        }
+    }
+
+    #[must_use]
+    pub fn errno(&self) -> Errno {
+        match self.denied {
+            UseDenied::Use => self.used.errno(),
+            UseDenied::ForeignUse(_) => Errno::EINVAL,
         }
     }
 }

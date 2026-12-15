@@ -87,7 +87,12 @@ impl Walk for QueueDestroyWalk {
     type Struct = QueueDestroy;
 
     fn walk<V: Visitor>(s: &mut QueueDestroy, v: &mut V) -> Result<(), V::Error> {
-        v.names(&mut s.queue, Name::ClosedQueue)?;
+        v.names(
+            &mut s.queue,
+            Name::ClosedQueue {
+                unknown: Errno::ENOENT,
+            },
+        )?;
         v.reserved(&s.pad)
     }
 }
@@ -169,13 +174,18 @@ impl Walk for SubmitWalk {
     type Struct = Submit;
 
     fn walk<V: Visitor>(s: &mut Submit, v: &mut V) -> Result<(), V::Error> {
-        let queue = v.queue(s.queue)?;
+        let queue = v.queue(s.queue, Errno::ENOENT)?;
         let submitted = SubmittedWork::Exec {
             queue: s.queue,
             completion: queue.map(|queue| queue.completion),
             writes_user_fences: Some(true),
         };
-        v.names(&mut s.queue, Name::Queue)?;
+        v.names(
+            &mut s.queue,
+            Name::Queue {
+                unknown: Errno::ENOENT,
+            },
+        )?;
         v.syncs::<SyncWalk>(&mut s.syncs, &mut s.num_syncs, submitted)?;
         v.scalar(&mut s.address)
     }
@@ -339,13 +349,18 @@ impl Walk for RecordSubmitWalk {
         let out: &mut RecordSubmitOut = zerocopy::transmute_mut!(&mut s.bytes[0]);
         v.returned::<RecordSubmitOutWalk>(out)?;
         let input: &mut RecordSubmitIn = zerocopy::transmute_mut!(s);
-        let queue = v.queue(input.queue)?;
+        let queue = v.queue(input.queue, Errno::ENOENT)?;
         let submitted = SubmittedWork::Exec {
             queue: input.queue,
             completion: queue.map(|queue| queue.completion),
             writes_user_fences: Some(false),
         };
-        v.names(&mut input.queue, Name::Queue)?;
+        v.names(
+            &mut input.queue,
+            Name::Queue {
+                unknown: Errno::ENOENT,
+            },
+        )?;
         v.record_list::<SubmitRecords>(&mut input.records, &mut input.num_records, submitted)
     }
 }

@@ -523,7 +523,7 @@ impl Visitor for QueueWalk<'_> {
         sent::record_list::<R, _>(self, *count, work)
     }
 
-    fn queue(&mut self, queue: u32) -> Result<Option<Queue>, WireError> {
+    fn queue(&mut self, queue: u32, _: Errno) -> Result<Option<Queue>, WireError> {
         self.names_queue = true;
         self.submitted = Some(queue);
         Ok(None)

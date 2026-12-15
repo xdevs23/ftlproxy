@@ -13,7 +13,6 @@ use ftlproxy_uapi_xe::{
     DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION, DRM_XE_GEM_CREATE_FLAG_SCANOUT,
     DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE, DrmXeExtSetProperty, DrmXeGemCreate,
 };
-
 use ftlproxy_wire::Errno;
 
 use crate::{Refusal, Use, flags, set_property};
@@ -95,6 +94,7 @@ impl Walk for GemCreateExtension {
             v,
             DRM_XE_GEM_CREATE_EXTENSION_SET_PROPERTY,
             DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE,
+            DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE,
             Use::GemCreateProperty,
         )
     }
@@ -105,5 +105,44 @@ impl Link for GemCreateExtension {
 
     fn next(s: &mut DrmXeExtSetProperty) -> &mut u64 {
         &mut s.base.next_extension
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ftlproxy_core::walk::Feature;
+    use ftlproxy_uapi_xe::{DRM_XE_PXP_TYPE_HWDRM, DRM_XE_PXP_TYPE_NONE, DrmXeUserExtension};
+    use ftlproxy_wire::Errno;
+
+    use super::*;
+    use crate::tests::{Seen, refuses, walked};
+
+    #[test]
+    fn gem_create_pxp_extension_allows_none_reports_hwdrm_and_refuses_unknown() {
+        let ext = |value| {
+            let mut ext = DrmXeExtSetProperty {
+                base: DrmXeUserExtension {
+                    name: DRM_XE_GEM_CREATE_EXTENSION_SET_PROPERTY,
+                    ..Default::default()
+                },
+                property: DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE,
+                ..Default::default()
+            };
+            ext.anon_1.bindgen_union_field = [value];
+            ext
+        };
+        let none = walked::<GemCreateExtension>(ext(u64::from(DRM_XE_PXP_TYPE_NONE)));
+        assert!(!none.iter().any(|seen| matches!(seen, Seen::Uses(_))));
+        assert!(!none.iter().any(|seen| matches!(seen, Seen::Denied(_))));
+
+        let hwdrm = walked::<GemCreateExtension>(ext(u64::from(DRM_XE_PXP_TYPE_HWDRM)));
+        let used = Use::GemCreateProperty(DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE);
+        assert!(hwdrm.contains(&Seen::Uses(Some(used))));
+        assert_eq!(used.errno(), Errno::ENODEV);
+
+        assert!(refuses::<GemCreateExtension>(
+            ext(99),
+            Refusal::UnknownValue
+        ));
     }
 }

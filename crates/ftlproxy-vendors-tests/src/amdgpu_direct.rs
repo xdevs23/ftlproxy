@@ -33,12 +33,17 @@ use ftlproxy_residency_direct::Direct;
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi::{ioc_nr, ioc_size};
 use ftlproxy_uapi_amdgpu::{
-    AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_USERPTR_READONLY,
-    AMDGPU_GEM_USERPTR_REGISTER, AMDGPU_GEM_USERPTR_VALIDATE, AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP,
-    AMDGPU_VA_OP_REPLACE, AMDGPU_VA_OP_UNMAP, AMDGPU_VM_MTYPE_UC, AMDGPU_VM_PAGE_EXECUTABLE,
-    AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_WRITEABLE, DRM_IOCTL_AMDGPU_GEM_CREATE,
-    DRM_IOCTL_AMDGPU_GEM_USERPTR, DRM_IOCTL_AMDGPU_GEM_VA, DrmAmdgpuGemCreate,
+    AMDGPU_BO_LIST_OP_UPDATE, AMDGPU_CTX_OP_ALLOC_CTX, AMDGPU_CTX_OP_FREE_CTX,
+    AMDGPU_CTX_OP_QUERY_STATE, AMDGPU_CTX_PRIORITY_HIGH, AMDGPU_CTX_PRIORITY_NORMAL,
+    AMDGPU_CTX_PRIORITY_VERY_HIGH, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_DOMAIN_VRAM,
+    AMDGPU_GEM_USERPTR_READONLY, AMDGPU_GEM_USERPTR_REGISTER, AMDGPU_GEM_USERPTR_VALIDATE,
+    AMDGPU_INFO_UQ_FW_AREAS, AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP, AMDGPU_VA_OP_REPLACE,
+    AMDGPU_VA_OP_UNMAP, AMDGPU_VM_MTYPE_UC, AMDGPU_VM_PAGE_EXECUTABLE, AMDGPU_VM_PAGE_READABLE,
+    AMDGPU_VM_PAGE_WRITEABLE, DRM_IOCTL_AMDGPU_CTX, DRM_IOCTL_AMDGPU_GEM_CREATE,
+    DRM_IOCTL_AMDGPU_GEM_USERPTR, DRM_IOCTL_AMDGPU_GEM_VA, DrmAmdgpuBoList, DrmAmdgpuBoListIn,
+    DrmAmdgpuCtx, DrmAmdgpuCtxIn, DrmAmdgpuCtxOutBindgenTy1, DrmAmdgpuGemCreate,
     DrmAmdgpuGemCreateIn, DrmAmdgpuGemCreateOut, DrmAmdgpuGemUserptr, DrmAmdgpuGemVa,
+    DrmAmdgpuInfo,
 };
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::pages::{self, PageRun};
@@ -96,6 +101,7 @@ impl Op {
 struct FakeState {
     next_host_bo: u32,
     next_userptr_bo: u32,
+    next_ctx: u32,
     open_handles: BTreeSet<u32>,
     userptr_errors: VecDeque<Errno>,
     close_errors: VecDeque<Errno>,
@@ -112,6 +118,7 @@ impl FakeAmdgpuNode {
             state: Mutex::new(FakeState {
                 next_host_bo: 500,
                 next_userptr_bo: 1000,
+                next_ctx: 800,
                 open_handles: BTreeSet::new(),
                 userptr_errors: VecDeque::new(),
                 close_errors: VecDeque::new(),
@@ -188,6 +195,15 @@ impl DeviceFile for FakeAmdgpuNode {
                     va: va.va_address,
                     size: va.map_size,
                 });
+                Ok(())
+            }
+            DRM_IOCTL_AMDGPU_CTX => {
+                let input = DrmAmdgpuCtxIn::read_from_bytes(bytes).unwrap();
+                assert_eq!(input.op, AMDGPU_CTX_OP_ALLOC_CTX);
+                let ctx_id = state.next_ctx;
+                state.next_ctx += 1;
+                let out = DrmAmdgpuCtxOutBindgenTy1 { ctx_id, pad: 0 };
+                bytes[..size_of::<DrmAmdgpuCtxOutBindgenTy1>()].copy_from_slice(out.as_bytes());
                 Ok(())
             }
             DRM_IOCTL_GEM_CLOSE => {
@@ -1210,4 +1226,93 @@ fn amdgpu_direct_close_handle_failure_in_unbind_and_on_unmapped_loses_session() 
             Err(Failure::Call(CallError::Lost))
         ));
     }
+}
+
+#[test]
+fn amdgpu_direct_denials_and_refusals_preserve_driver_errnos() {
+    let mut h = DirectHarness::new();
+    let page = h.page;
+
+    let ctx_args = |op, ctx_id, priority| {
+        let mut args = DrmAmdgpuCtx::default();
+        let input: &mut DrmAmdgpuCtxIn = zerocopy::transmute_mut!(&mut args);
+        *input = DrmAmdgpuCtxIn {
+            op,
+            flags: 0,
+            ctx_id,
+            priority,
+        };
+        args
+    };
+
+    for priority in [
+        AMDGPU_CTX_PRIORITY_HIGH.cast_signed(),
+        AMDGPU_CTX_PRIORITY_VERY_HIGH.cast_signed(),
+    ] {
+        let alloc = ctx_args(AMDGPU_CTX_OP_ALLOC_CTX, 0, priority);
+        let failed = h.call(nr::CTX, &alloc, None).unwrap_err();
+        assert_eq!(failed.errno(), Errno::EACCES);
+    }
+    let bad_priority = ctx_args(AMDGPU_CTX_OP_ALLOC_CTX, 0, 123);
+    assert_eq!(
+        h.call(nr::CTX, &bad_priority, None).unwrap_err().errno(),
+        Errno::EINVAL
+    );
+
+    let normal = ctx_args(
+        AMDGPU_CTX_OP_ALLOC_CTX,
+        0,
+        AMDGPU_CTX_PRIORITY_NORMAL.cast_signed(),
+    );
+    let created = h.call(nr::CTX, &normal, None).unwrap().unwrap();
+    let out: &DrmAmdgpuCtxOutBindgenTy1 =
+        DrmAmdgpuCtxOutBindgenTy1::ref_from_prefix(created.as_bytes())
+            .unwrap()
+            .0;
+    assert_ne!(out.ctx_id, 0);
+
+    let uq_info = DrmAmdgpuInfo {
+        return_pointer: 0,
+        return_size: 16,
+        query: AMDGPU_INFO_UQ_FW_AREAS,
+        ..Default::default()
+    };
+    assert_eq!(
+        h.call(nr::INFO, &uq_info, None).unwrap_err().errno(),
+        Errno::EOPNOTSUPP
+    );
+
+    let va_no_bo = gem_va(
+        0,
+        AMDGPU_VA_OP_MAP,
+        AMDGPU_VM_PAGE_READABLE,
+        0x40_0000,
+        page,
+    );
+    assert_eq!(h.gem_va(va_no_bo).unwrap_err().errno(), Errno::ENOENT);
+
+    let mut bo_list_update = DrmAmdgpuBoList::default();
+    let bo_list_in: &mut DrmAmdgpuBoListIn = zerocopy::transmute_mut!(&mut bo_list_update);
+    *bo_list_in = DrmAmdgpuBoListIn {
+        operation: AMDGPU_BO_LIST_OP_UPDATE,
+        list_handle: 0,
+        bo_number: 0,
+        bo_info_size: 8,
+        bo_info_ptr: 0,
+    };
+    assert_eq!(
+        h.call(nr::BO_LIST, &bo_list_update, None)
+            .unwrap_err()
+            .errno(),
+        Errno::ENOENT
+    );
+
+    for op in [AMDGPU_CTX_OP_FREE_CTX, AMDGPU_CTX_OP_QUERY_STATE] {
+        let unknown = ctx_args(op, 999, 0);
+        assert_eq!(
+            h.call(nr::CTX, &unknown, None).unwrap_err().errno(),
+            Errno::EINVAL
+        );
+    }
+    assert_eq!(h.node.take_ops(), []);
 }

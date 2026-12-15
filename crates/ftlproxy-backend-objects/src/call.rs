@@ -5,6 +5,7 @@ use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
     Binding, BoundObject, Completion, Dir, DriverQueueState, Feature, Field, Ioctl, Link, Name,
     PartialVisitor, Queue, RecordList, Residence, Rule, SubmittedWork, Syncs, Visitor, VmRef, Walk,
+    WalkError,
 };
 use ftlproxy_executor::{CallError, Denied, DeniedUse};
 use ftlproxy_walk::sent::{self, SentSegments};
@@ -13,6 +14,7 @@ use ftlproxy_wire::pages::{Entries, PageRun};
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_wire::{Errno, WireError};
+use zerocopy::FromBytes;
 
 use super::{Failure, New};
 use crate::usage::Usage;
@@ -54,7 +56,7 @@ pub(super) struct UserFence {
 pub(super) enum Rejected {
     Malformed,
     Refused(Errno),
-    Denied(DeniedUse),
+    Denied(Denied),
 }
 
 impl From<WireError> for Rejected {
@@ -65,7 +67,7 @@ impl From<WireError> for Rejected {
 
 pub(super) enum CallFailure {
     Refused(Errno),
-    Denied(DeniedUse),
+    Denied(Denied),
     Failed(Failure),
 }
 
@@ -103,7 +105,7 @@ impl CallFailure {
             CallFailure::Denied(denied) => Failure::Denied {
                 nr,
                 selector: selector(),
-                denied: Denied::Use(denied),
+                denied,
             },
             CallFailure::Failed(failure) => failure,
         }
@@ -204,11 +206,13 @@ impl Visitor for Sent<'_> {
     fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), Rejected> {
         (!self.check || field.is_zero())
             .then_some(())
-            .ok_or(Rejected::Malformed)
+            .ok_or(Rejected::Denied(Denied::MustBeZero))
     }
 
     fn reserved<T: Field>(&mut self, field: &T) -> Result<(), Rejected> {
-        self.must_be_zero(field)
+        (!self.check || field.is_zero())
+            .then_some(())
+            .ok_or(Rejected::Denied(Denied::Reserved))
     }
 
     fn blob(&mut self, _: &mut u64, len: u32, dir: Dir) -> Result<(), Rejected> {
@@ -224,7 +228,18 @@ impl Visitor for Sent<'_> {
     }
 
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Rejected> {
-        sent::chain(self)
+        let links = self.next_segment()?;
+        if self.check {
+            let link_size = size_of::<L::Struct>();
+            if link_size == 0 || !links.len().is_multiple_of(link_size) {
+                return Err(Rejected::Malformed);
+            }
+            if links.len() / link_size > L::MAX_LINKS {
+                return Err(Rejected::Refused(Errno::E2BIG));
+            }
+            walk_each::<L, _>(links, self).map_err(|error| error.or_size(Rejected::Malformed))?;
+        }
+        Ok(())
     }
 
     fn syncs<S: Syncs>(
@@ -235,9 +250,22 @@ impl Visitor for Sent<'_> {
     ) -> Result<(), Rejected> {
         self.record_exec(work);
         if let Some(entries) = sent::syncs(self, *count)?
-            && self.call.exec.is_some()
+            && (self.check || self.call.exec.is_some())
         {
-            walk_each::<S, _>(entries, self).map_err(|error| error.or_size(Rejected::Malformed))?;
+            let entry_size = size_of::<S::Struct>();
+            if entry_size == 0 || !entries.len().is_multiple_of(entry_size) {
+                return Err(Rejected::Malformed);
+            }
+            for chunk in entries.chunks_exact(entry_size) {
+                let mut entry =
+                    S::Struct::read_from_bytes(chunk).map_err(|_| Rejected::Malformed)?;
+                if self.check
+                    && let Err(rule) = S::check(&entry, work)
+                {
+                    self.deny(rule)?;
+                }
+                self.inline::<S>(&mut entry)?;
+            }
         }
         Ok(())
     }
@@ -262,7 +290,12 @@ impl Visitor for Sent<'_> {
         Ok(())
     }
 
-    fn queue(&mut self, queue: u32) -> Result<Option<Queue>, Rejected> {
+    fn completion(&mut self, vm: VmRef, unknown: Errno) -> Result<Option<Completion>, Rejected> {
+        let vm = self.known_vm(vm, unknown)?;
+        Ok(self.usage.vm_completion(vm))
+    }
+
+    fn queue(&mut self, queue: u32, _: Errno) -> Result<Option<Queue>, Rejected> {
         Ok(QueueId::new(queue).and_then(|queue| self.usage.queue(queue)))
     }
 
@@ -299,14 +332,14 @@ impl Visitor for Sent<'_> {
                 let vm = self.known_vm(vm, unknown)?;
                 self.call.new_queue = Some((vm, state));
             }
-            Name::ClosedQueue => self.call.closed_queue = QueueId::new(*field),
+            Name::ClosedQueue { .. } => self.call.closed_queue = QueueId::new(*field),
             Name::ClosedVm { .. } => self.call.closed_vm = VmId::new(*field),
             Name::Object => {
                 if let Some(id) = ObjectId::new(*field) {
                     self.call.refs.objects.push(id);
                 }
             }
-            Name::Queue => {
+            Name::Queue { .. } => {
                 if let Some(id) = QueueId::new(*field) {
                     self.call.refs.queues.push(id);
                 }
@@ -343,14 +376,14 @@ impl Visitor for Sent<'_> {
         if self.check {
             self.policy
                 .check_use(&used)
-                .map_err(|denied| Rejected::Denied(DeniedUse::new(used, denied)))?;
+                .map_err(|denied| Rejected::Denied(Denied::Use(DeniedUse::new(used, denied))))?;
         }
         Ok(())
     }
 
-    fn deny(&mut self, _: &'static dyn Rule) -> Result<(), Rejected> {
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Rejected> {
         if self.check {
-            Err(Rejected::Malformed)
+            Err(Rejected::Denied(Denied::Walk(WalkError::Visitor(rule))))
         } else {
             Ok(())
         }

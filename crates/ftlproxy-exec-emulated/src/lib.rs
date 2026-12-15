@@ -499,7 +499,9 @@ impl Visitor for Emulate<'_, '_> {
             }
             Name::Object => self.check_object(*field)?,
             Name::ClosedObject => {
-                let object = self.object(*field)?;
+                // `drm_gem_handle_delete` in drivers/gpu/drm/drm_gem.c of Linux 7.4-rc7 fails an
+                // unknown handle with EINVAL, checked 2026-12-15.
+                let object = self.object(*field).map_err(|_| Errno::EINVAL)?;
                 if commit {
                     self.state.objects.remove(object);
                     drop(self.state.files.remove(&object));
@@ -519,7 +521,7 @@ impl Visitor for Emulate<'_, '_> {
                 }
             }
             Name::NewObject { .. } | Name::NewVm { .. } | Name::VmAttributes { .. } => {}
-            Name::Queue | Name::NewQueue { .. } | Name::ClosedQueue => {
+            Name::Queue { .. } | Name::NewQueue { .. } | Name::ClosedQueue { .. } => {
                 return Err(Errno::EOPNOTSUPP);
             }
         }

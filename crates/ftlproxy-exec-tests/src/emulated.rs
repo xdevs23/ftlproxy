@@ -177,7 +177,7 @@ fn objects_hold_what_was_written_to_them_until_they_close() {
         session.read(range),
         Err(CallError::Refused(Errno::ENOENT))
     ));
-    assert_eq!(close(&mut *session, object), Err(Errno::ENOENT));
+    assert_eq!(close(&mut *session, object), Err(Errno::EINVAL));
 }
 
 #[test]

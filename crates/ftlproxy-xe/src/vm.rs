@@ -90,7 +90,12 @@ impl Walk for VmBind {
         if s.exec_queue_id == 0 {
             v.scalar(&mut s.exec_queue_id)?;
         } else {
-            v.names(&mut s.exec_queue_id, Name::Queue)?;
+            v.names(
+                &mut s.exec_queue_id,
+                Name::Queue {
+                    unknown: Errno::ENOENT,
+                },
+            )?;
         }
         v.reserved(&s.pad)?;
         match s.num_binds {

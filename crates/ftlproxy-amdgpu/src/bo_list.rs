@@ -82,7 +82,7 @@ impl Walk for BoList {
                 v.returned::<BoListOut>(out)?;
                 let input: &mut DrmAmdgpuBoListIn = zerocopy::transmute_mut!(s);
                 if input.list_handle == 0 {
-                    return v.deny(&Refusal::UnknownValue);
+                    return v.deny(&Refusal::NoBoList);
                 }
                 v.scalar(&mut input.operation)?;
                 v.scalar(&mut input.list_handle)?;

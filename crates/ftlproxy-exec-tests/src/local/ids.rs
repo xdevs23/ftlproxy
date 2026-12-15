@@ -41,15 +41,21 @@ fn the_id_of_a_closed_object_names_nothing() {
     assert_eq!(closed.handle, object);
     assert_eq!(node.state().closed, [FIRST_HANDLE]);
     let vm = create_vm(&mut session, 0);
-    for cmd in [DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_XE_VM_BIND] {
-        let args = if cmd == DRM_IOCTL_GEM_CLOSE {
-            close.as_bytes().to_vec()
-        } else {
-            bind(vm, object).as_bytes().to_vec()
-        };
+    for (cmd, args, expected) in [
+        (
+            DRM_IOCTL_GEM_CLOSE,
+            close.as_bytes().to_vec(),
+            Errno::EINVAL,
+        ),
+        (
+            DRM_IOCTL_XE_VM_BIND,
+            bind(vm, object).as_bytes().to_vec(),
+            Errno::ENOENT,
+        ),
+    ] {
         assert!(matches!(
             session.call(ftlproxy_uapi::ioc_nr(cmd), &args, &[]),
-            Err(CallError::Refused(Errno::ENOENT))
+            Err(CallError::Refused(errno)) if errno == expected
         ));
     }
     assert_eq!(

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use ftlproxy_uapi_xe::DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP;
+use ftlproxy_wire::Errno;
 use zerocopy::IntoBytes;
 
 use super::*;
@@ -23,6 +25,14 @@ fn a_use_is_checked_against_the_allowed_ones() {
         XeHost.check_use(&Use::VmCreateFlag(fault)),
         Err(UseDenied::Use)
     );
+    for used in [
+        Use::GemCreateProperty(DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE),
+        Use::ExecQueueProperty(DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE),
+        Use::ExecQueueProperty(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP),
+    ] {
+        assert_eq!(XeHost.check_use(&used), Err(UseDenied::Use), "{used:?}");
+        assert_eq!(used.errno(), Errno::ENODEV, "{used:?}");
+    }
 }
 
 #[test]

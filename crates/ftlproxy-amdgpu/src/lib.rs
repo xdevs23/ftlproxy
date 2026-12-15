@@ -14,13 +14,13 @@ use ftlproxy_core::walk::{Completion, Feature, Ioctl, Operation, Registry, Rule,
 use ftlproxy_core::{DrmName, EngineClass};
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi_amdgpu::{
-    AMDGPU_HW_IP_COMPUTE, AMDGPU_HW_IP_DMA, AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_NUM, AMDGPU_HW_IP_UVD,
-    AMDGPU_HW_IP_UVD_ENC, AMDGPU_HW_IP_VCE, AMDGPU_HW_IP_VCN_DEC, AMDGPU_HW_IP_VCN_ENC,
-    AMDGPU_HW_IP_VCN_JPEG, AMDGPU_HW_IP_VPE, DRM_IOCTL_AMDGPU_BO_LIST, DRM_IOCTL_AMDGPU_CS,
-    DRM_IOCTL_AMDGPU_CTX, DRM_IOCTL_AMDGPU_GEM_CREATE, DRM_IOCTL_AMDGPU_GEM_METADATA,
-    DRM_IOCTL_AMDGPU_GEM_OP, DRM_IOCTL_AMDGPU_GEM_VA, DRM_IOCTL_AMDGPU_GEM_WAIT_IDLE,
-    DRM_IOCTL_AMDGPU_INFO, DRM_IOCTL_AMDGPU_VM, DRM_IOCTL_AMDGPU_WAIT_CS,
-    DRM_IOCTL_AMDGPU_WAIT_FENCES,
+    AMDGPU_CTX_PRIORITY_NORMAL, AMDGPU_HW_IP_COMPUTE, AMDGPU_HW_IP_DMA, AMDGPU_HW_IP_GFX,
+    AMDGPU_HW_IP_NUM, AMDGPU_HW_IP_UVD, AMDGPU_HW_IP_UVD_ENC, AMDGPU_HW_IP_VCE,
+    AMDGPU_HW_IP_VCN_DEC, AMDGPU_HW_IP_VCN_ENC, AMDGPU_HW_IP_VCN_JPEG, AMDGPU_HW_IP_VPE,
+    AMDGPU_INFO_UQ_FW_AREAS, DRM_IOCTL_AMDGPU_BO_LIST, DRM_IOCTL_AMDGPU_CS, DRM_IOCTL_AMDGPU_CTX,
+    DRM_IOCTL_AMDGPU_GEM_CREATE, DRM_IOCTL_AMDGPU_GEM_METADATA, DRM_IOCTL_AMDGPU_GEM_OP,
+    DRM_IOCTL_AMDGPU_GEM_VA, DRM_IOCTL_AMDGPU_GEM_WAIT_IDLE, DRM_IOCTL_AMDGPU_INFO,
+    DRM_IOCTL_AMDGPU_VM, DRM_IOCTL_AMDGPU_WAIT_CS, DRM_IOCTL_AMDGPU_WAIT_FENCES,
 };
 use ftlproxy_wire::Errno;
 
@@ -56,11 +56,18 @@ pub(crate) enum Refusal {
     MapSize,
     PrtHandle,
     NoObject,
+    NoBoList,
 }
 
 impl Rule for Refusal {
     fn errno(&self) -> Errno {
-        Errno::EINVAL
+        match self {
+            // `amdgpu_gem_va_ioctl` in drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c and
+            // `amdgpu_bo_list_ioctl` in drivers/gpu/drm/amd/amdgpu/amdgpu_bo_list.c of
+            // Linux 7.4-rc7 fail a missing BO or BO list handle with ENOENT, checked 2026-12-15.
+            Refusal::NoObject | Refusal::NoBoList => Errno::ENOENT,
+            _ => Errno::EINVAL,
+        }
     }
 }
 
@@ -91,7 +98,23 @@ pub enum Use {
     GemOp(u32),
 }
 
-impl Feature for Use {}
+impl Feature for Use {
+    fn errno(&self) -> Errno {
+        match self {
+            // `amdgpu_ctx_priority_permit` in drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c of
+            // Linux 7.4-rc7 fails an unpermitted high context priority with EACCES, checked
+            // 2026-12-15.
+            Use::CtxPriority(priority) if *priority > AMDGPU_CTX_PRIORITY_NORMAL.cast_signed() => {
+                Errno::EACCES
+            }
+            // `amdgpu_userq_metadata_info_*` in drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c of
+            // Linux 7.4-rc7 fails `AMDGPU_INFO_UQ_FW_AREAS` with EOPNOTSUPP when user queues are
+            // unavailable, checked 2026-12-15.
+            Use::InfoQuery(AMDGPU_INFO_UQ_FW_AREAS) => Errno::EOPNOTSUPP,
+            _ => Errno::EINVAL,
+        }
+    }
+}
 
 /// The registry of the amdgpu ioctls that cross to the host, and of `DRM_IOCTL_GEM_CLOSE` of the
 /// DRM core for the objects that amdgpu creates.

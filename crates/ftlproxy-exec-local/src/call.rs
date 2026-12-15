@@ -785,29 +785,29 @@ enum Handles<'a> {
 }
 
 impl Handles<'_> {
-    fn object_handle(&mut self, id: ObjectId) -> Result<u32, Errno> {
+    fn object_handle(&mut self, id: ObjectId, unknown: Errno) -> Result<u32, Errno> {
         match self {
             Handles::Live { state, resolved } => {
-                let handle = state.objects.handle(id)?;
+                let handle = state.objects.handle(id).map_err(|_| unknown)?;
                 if let Some(previous) = resolved.objects.insert(id, handle) {
                     debug_assert_eq!(previous, handle);
                 }
                 Ok(handle)
             }
-            Handles::Resolved(resolved) => resolved.objects.get(&id).copied().ok_or(Errno::ENOENT),
+            Handles::Resolved(resolved) => resolved.objects.get(&id).copied().ok_or(unknown),
         }
     }
 
-    fn queue_handle(&mut self, id: QueueId) -> Result<u32, Errno> {
+    fn queue_handle(&mut self, id: QueueId, unknown: Errno) -> Result<u32, Errno> {
         match self {
             Handles::Live { state, resolved } => {
-                let handle = state.queue_handle(id)?;
+                let handle = state.queue_handle(id).map_err(|_| unknown)?;
                 if let Some(previous) = resolved.queues.insert(id, handle) {
                     debug_assert_eq!(previous, handle);
                 }
                 Ok(handle)
             }
-            Handles::Resolved(resolved) => resolved.queues.get(&id).copied().ok_or(Errno::ENOENT),
+            Handles::Resolved(resolved) => resolved.queues.get(&id).copied().ok_or(unknown),
         }
     }
 
@@ -1317,7 +1317,7 @@ impl Visitor for Rebuild<'_> {
             Name::NewObject { .. }
                 | Name::ClosedObject
                 | Name::NewQueue { .. }
-                | Name::ClosedQueue
+                | Name::ClosedQueue { .. }
                 | Name::NewVm { .. }
                 | Name::ClosedVm { .. }
         ) {
@@ -1334,13 +1334,21 @@ impl Visitor for Rebuild<'_> {
             }
             Name::NewQueue { vm, unknown, .. } => Some((vm, unknown)),
             Name::NewObject { vm, unknown, .. } => vm.map(|vm| (vm, unknown)),
-            Name::Object | Name::ClosedObject => {
+            Name::Object => {
                 let id = ObjectId::new(*field).ok_or(Errno::ENOENT)?;
-                *field = self.handles.object_handle(id)?;
+                *field = self.handles.object_handle(id, Errno::ENOENT)?;
                 None
             }
-            Name::Queue | Name::ClosedQueue => {
-                *field = self.handles.queue_handle(queue_id(*field)?)?;
+            Name::ClosedObject => {
+                // `drm_gem_handle_delete` in drivers/gpu/drm/drm_gem.c of Linux 7.4-rc7 fails an
+                // unknown handle with EINVAL, checked 2026-12-15.
+                let id = ObjectId::new(*field).ok_or(Errno::EINVAL)?;
+                *field = self.handles.object_handle(id, Errno::EINVAL)?;
+                None
+            }
+            Name::Queue { unknown } | Name::ClosedQueue { unknown } => {
+                let id = QueueId::new(*field).ok_or(unknown)?;
+                *field = self.handles.queue_handle(id, unknown)?;
                 None
             }
             Name::NewVm { .. } => None,
@@ -1623,7 +1631,7 @@ impl Visitor for Collect<'_> {
                 let handle = self.returned_args.get(field).ok_or(Errno::EIO)?;
                 *field = state.add_queue(handle, vm)?.0.get();
             }
-            Name::ClosedQueue if succeeded => {
+            Name::ClosedQueue { .. } if succeeded => {
                 let state = self.state.as_deref_mut().ok_or(Errno::EIO)?;
                 state.close_queue(queue_id(*field)?)?;
             }

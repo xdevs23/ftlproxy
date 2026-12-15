@@ -26,12 +26,12 @@ use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi::ioc_size;
 use ftlproxy_uapi_amdgpu::{
     AMDGPU_CHUNK_ID_IB, AMDGPU_CTX_OP_ALLOC_CTX, AMDGPU_CTX_PRIORITY_HIGH,
-    AMDGPU_CTX_PRIORITY_NORMAL, AMDGPU_GEM_CREATE_CP_MQD_GFX9, AMDGPU_GEM_CREATE_DISCARDABLE,
-    AMDGPU_GEM_CREATE_ENCRYPTED, AMDGPU_GEM_CREATE_PREEMPTIBLE, AMDGPU_GEM_CREATE_VM_ALWAYS_VALID,
-    AMDGPU_GEM_DOMAIN_GDS, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_DOMAIN_VRAM,
-    AMDGPU_GEM_OP_GET_GEM_CREATE_INFO, AMDGPU_GEM_USERPTR_READONLY, AMDGPU_GEM_USERPTR_REGISTER,
-    AMDGPU_GEM_USERPTR_VALIDATE, AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_NUM, AMDGPU_IB_FLAG_CE,
-    AMDGPU_IB_FLAGS_SECURE, AMDGPU_IDS_FLAGS_FUSION, AMDGPU_IDS_FLAGS_TMZ,
+    AMDGPU_CTX_PRIORITY_NORMAL, AMDGPU_CTX_PRIORITY_VERY_HIGH, AMDGPU_GEM_CREATE_CP_MQD_GFX9,
+    AMDGPU_GEM_CREATE_DISCARDABLE, AMDGPU_GEM_CREATE_ENCRYPTED, AMDGPU_GEM_CREATE_PREEMPTIBLE,
+    AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, AMDGPU_GEM_DOMAIN_GDS, AMDGPU_GEM_DOMAIN_GTT,
+    AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_OP_GET_GEM_CREATE_INFO, AMDGPU_GEM_USERPTR_READONLY,
+    AMDGPU_GEM_USERPTR_REGISTER, AMDGPU_GEM_USERPTR_VALIDATE, AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_NUM,
+    AMDGPU_IB_FLAG_CE, AMDGPU_IB_FLAGS_SECURE, AMDGPU_IDS_FLAGS_FUSION, AMDGPU_IDS_FLAGS_TMZ,
     AMDGPU_INFO_ACCEL_WORKING, AMDGPU_INFO_CRTC_FROM_ID, AMDGPU_INFO_DEV_INFO,
     AMDGPU_INFO_FW_VERSION, AMDGPU_INFO_HW_IP_COUNT, AMDGPU_INFO_HW_IP_INFO, AMDGPU_INFO_MEMORY,
     AMDGPU_INFO_UQ_FW_AREAS, AMDGPU_INFO_VIDEO_CAPS, AMDGPU_INFO_VRAM_GTT, AMDGPU_VA_OP_CLEAR,
@@ -152,21 +152,41 @@ fn policy_allows_safe_uses_denies_unsafe_and_rewrites_dev_info() {
         assert_eq!(AmdgpuHost.check_use(&ok), Ok(()), "{ok:?}");
     }
 
-    for denied in [
-        Use::GemDomain(u64::from(AMDGPU_GEM_DOMAIN_GDS)),
-        Use::GemCreateFlag(u64::from(AMDGPU_GEM_CREATE_ENCRYPTED)),
-        Use::GemCreateFlag(u64::from(AMDGPU_GEM_CREATE_CP_MQD_GFX9)),
-        Use::GemCreateFlag(u64::from(AMDGPU_GEM_CREATE_PREEMPTIBLE)),
-        Use::CtxPriority(AMDGPU_CTX_PRIORITY_HIGH.cast_signed()),
-        Use::IbFlag(AMDGPU_IB_FLAGS_SECURE),
-        Use::InfoQuery(AMDGPU_INFO_CRTC_FROM_ID),
-        Use::InfoQuery(AMDGPU_INFO_UQ_FW_AREAS),
+    for (denied, expected_errno) in [
+        (
+            Use::GemDomain(u64::from(AMDGPU_GEM_DOMAIN_GDS)),
+            Errno::EINVAL,
+        ),
+        (
+            Use::GemCreateFlag(u64::from(AMDGPU_GEM_CREATE_ENCRYPTED)),
+            Errno::EINVAL,
+        ),
+        (
+            Use::GemCreateFlag(u64::from(AMDGPU_GEM_CREATE_CP_MQD_GFX9)),
+            Errno::EINVAL,
+        ),
+        (
+            Use::GemCreateFlag(u64::from(AMDGPU_GEM_CREATE_PREEMPTIBLE)),
+            Errno::EINVAL,
+        ),
+        (
+            Use::CtxPriority(AMDGPU_CTX_PRIORITY_HIGH.cast_signed()),
+            Errno::EACCES,
+        ),
+        (
+            Use::CtxPriority(AMDGPU_CTX_PRIORITY_VERY_HIGH.cast_signed()),
+            Errno::EACCES,
+        ),
+        (Use::IbFlag(AMDGPU_IB_FLAGS_SECURE), Errno::EINVAL),
+        (Use::InfoQuery(AMDGPU_INFO_CRTC_FROM_ID), Errno::EINVAL),
+        (Use::InfoQuery(AMDGPU_INFO_UQ_FW_AREAS), Errno::EOPNOTSUPP),
     ] {
         assert_eq!(
             AmdgpuHost.check_use(&denied),
             Err(UseDenied::Use),
             "{denied:?}"
         );
+        assert_eq!(denied.errno(), expected_errno, "{denied:?}");
     }
 
     assert!(matches!(

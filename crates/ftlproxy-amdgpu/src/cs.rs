@@ -21,8 +21,10 @@ use ftlproxy_uapi_amdgpu::{
     DrmAmdgpuWaitCs, DrmAmdgpuWaitCsIn, DrmAmdgpuWaitCsOut, DrmAmdgpuWaitFences,
     DrmAmdgpuWaitFencesIn, DrmAmdgpuWaitFencesOut,
 };
+use ftlproxy_wire::Errno;
 
 use crate::bo_list::BoListInChunk;
+use crate::ctx::CTX_QUEUE;
 use crate::{Refusal, Use, engine_class, flags_u32, is_valid_ip_type};
 
 const KNOWN_IB_FLAGS: u32 = AMDGPU_IB_FLAG_CE
@@ -74,8 +76,8 @@ impl Walk for Cs {
         let input: &mut DrmAmdgpuCsIn = zerocopy::transmute_mut!(s);
         v.must_be_zero(&input.flags)?;
         let ctx_id = input.ctx_id;
-        let queue = v.queue(ctx_id)?;
-        v.names(&mut input.ctx_id, Name::Queue)?;
+        let queue = v.queue(ctx_id, Errno::EINVAL)?;
+        v.names(&mut input.ctx_id, CTX_QUEUE)?;
         v.scalar(&mut input.bo_list_handle)?;
         let submitted = SubmittedWork::Exec {
             queue: ctx_id,
@@ -118,7 +120,7 @@ impl Walk for CsChunkDep {
         v.scalar(&mut s.ip_type)?;
         v.scalar(&mut s.ip_instance)?;
         v.scalar(&mut s.ring)?;
-        v.names(&mut s.ctx_id, Name::Queue)?;
+        v.names(&mut s.ctx_id, CTX_QUEUE)?;
         v.scalar(&mut s.handle)
     }
 }
@@ -363,7 +365,7 @@ impl Walk for WaitCs {
         v.scalar(&mut input.ip_type)?;
         v.scalar(&mut input.ip_instance)?;
         v.scalar(&mut input.ring)?;
-        v.names(&mut input.ctx_id, Name::Queue)
+        v.names(&mut input.ctx_id, CTX_QUEUE)
     }
 }
 
@@ -376,7 +378,7 @@ impl Walk for AmdgpuFence {
         if !is_valid_ip_type(s.ip_type) {
             return v.deny(&Refusal::UnknownIpType);
         }
-        v.names(&mut s.ctx_id, Name::Queue)?;
+        v.names(&mut s.ctx_id, CTX_QUEUE)?;
         v.scalar(&mut s.ip_type)?;
         v.scalar(&mut s.ip_instance)?;
         v.scalar(&mut s.ring)?;

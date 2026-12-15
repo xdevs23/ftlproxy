@@ -26,13 +26,15 @@ use ftlproxy_uapi::drm::{
 };
 use ftlproxy_uapi::ioc_size;
 use ftlproxy_uapi_amdgpu::{
-    AMDGPU_CHUNK_ID_BO_HANDLES, AMDGPU_CHUNK_ID_IB, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL,
-    AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT, AMDGPU_CTX_OP_ALLOC_CTX, AMDGPU_CTX_OP_FREE_CTX,
-    AMDGPU_CTX_PRIORITY_NORMAL, AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, AMDGPU_GEM_DOMAIN_GTT,
-    AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_HW_IP_GFX, AMDGPU_IDS_FLAGS_FUSION, AMDGPU_IDS_FLAGS_TMZ,
-    AMDGPU_INFO_DEV_INFO, AMDGPU_INFO_MEMORY, AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP,
+    AMDGPU_BO_LIST_OP_UPDATE, AMDGPU_CHUNK_ID_BO_HANDLES, AMDGPU_CHUNK_ID_IB,
+    AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT,
+    AMDGPU_CTX_OP_ALLOC_CTX, AMDGPU_CTX_OP_FREE_CTX, AMDGPU_CTX_OP_QUERY_STATE,
+    AMDGPU_CTX_PRIORITY_HIGH, AMDGPU_CTX_PRIORITY_NORMAL, AMDGPU_CTX_PRIORITY_VERY_HIGH,
+    AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_DOMAIN_VRAM,
+    AMDGPU_HW_IP_GFX, AMDGPU_IDS_FLAGS_FUSION, AMDGPU_IDS_FLAGS_TMZ, AMDGPU_INFO_DEV_INFO,
+    AMDGPU_INFO_MEMORY, AMDGPU_INFO_UQ_FW_AREAS, AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP,
     AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_WRITEABLE, DRM_IOCTL_AMDGPU_CS, DRM_IOCTL_AMDGPU_CTX,
-    DRM_IOCTL_AMDGPU_GEM_CREATE, DRM_IOCTL_AMDGPU_GEM_VA, DRM_IOCTL_AMDGPU_INFO,
+    DRM_IOCTL_AMDGPU_GEM_CREATE, DRM_IOCTL_AMDGPU_GEM_VA, DRM_IOCTL_AMDGPU_INFO, DrmAmdgpuBoList,
     DrmAmdgpuBoListEntry, DrmAmdgpuBoListIn, DrmAmdgpuCs, DrmAmdgpuCsChunk, DrmAmdgpuCsChunkIb,
     DrmAmdgpuCsChunkSyncobj, DrmAmdgpuCsIn, DrmAmdgpuCsOut, DrmAmdgpuCtx, DrmAmdgpuCtxIn,
     DrmAmdgpuCtxOutBindgenTy1, DrmAmdgpuGemCreate, DrmAmdgpuGemCreateIn, DrmAmdgpuGemCreateOut,
@@ -426,6 +428,34 @@ impl Harness {
         self.call_with_pages(ioctl_nr, args, segments, &mut [])
     }
 
+    fn call_errno(&mut self, ioctl_nr: u32, args: &[u8], segments: &[u8]) -> Errno {
+        let forwarded = match self.objects.call(
+            &mut *self.session,
+            &self.memory,
+            ftlproxy_backend_objects::CallArgs {
+                nr: ioctl_nr,
+                args,
+                segments,
+                pages: &mut [],
+            },
+            |_| Ok(()),
+        ) {
+            Ok(forwarded) => forwarded,
+            Err(failure) => return failure.errno(),
+        };
+        let executed = match forwarded {
+            ftlproxy_backend_objects::Forwarded::Ready { executed, .. }
+            | ftlproxy_backend_objects::Forwarded::DeferredBind { executed, .. } => executed,
+            ftlproxy_backend_objects::Forwarded::Concurrent { call, .. } => {
+                match call.run(&ftlproxy_executor::CancelFlag::new()) {
+                    Ok(executed) => executed,
+                    Err(error) => return error.errno(),
+                }
+            }
+        };
+        executed.called.result.unwrap_err()
+    }
+
     fn create_bo(&mut self, domains: u64, domain_flags: u64, with_guest_page: bool) -> u32 {
         let page = page_size().get();
         let mut args = DrmAmdgpuGemCreate::default();
@@ -690,4 +720,96 @@ fn amdgpu_end_to_end_forward_exec_and_rewrites() {
     drop(state);
     drop(h.session);
     assert!(h.events.try_recv().is_err());
+}
+
+#[test]
+fn amdgpu_e2e_denials_and_refusals_preserve_driver_errnos() {
+    let mut h = Harness::new();
+    let page = page_size().get();
+
+    let ctx_args = |op, ctx_id, priority| {
+        let mut args = DrmAmdgpuCtx::default();
+        let input: &mut DrmAmdgpuCtxIn = zerocopy::transmute_mut!(&mut args);
+        *input = DrmAmdgpuCtxIn {
+            op,
+            flags: 0,
+            ctx_id,
+            priority,
+        };
+        args
+    };
+
+    for priority in [
+        AMDGPU_CTX_PRIORITY_HIGH.cast_signed(),
+        AMDGPU_CTX_PRIORITY_VERY_HIGH.cast_signed(),
+    ] {
+        let alloc = ctx_args(AMDGPU_CTX_OP_ALLOC_CTX, 0, priority);
+        assert_eq!(h.call_errno(nr::CTX, alloc.as_bytes(), &[]), Errno::EACCES);
+    }
+    let bad_priority = ctx_args(AMDGPU_CTX_OP_ALLOC_CTX, 0, 123);
+    assert_eq!(
+        h.call_errno(nr::CTX, bad_priority.as_bytes(), &[]),
+        Errno::EINVAL
+    );
+    assert_ne!(h.alloc_ctx(), 0);
+
+    let uq_info = DrmAmdgpuInfo {
+        return_pointer: 0,
+        return_size: 16,
+        query: AMDGPU_INFO_UQ_FW_AREAS,
+        ..Default::default()
+    };
+    assert_eq!(
+        h.call_errno(nr::INFO, uq_info.as_bytes(), &[]),
+        Errno::EOPNOTSUPP
+    );
+
+    for op in [AMDGPU_CTX_OP_FREE_CTX, AMDGPU_CTX_OP_QUERY_STATE] {
+        let unknown = ctx_args(op, 999, 0);
+        assert_eq!(
+            h.call_errno(nr::CTX, unknown.as_bytes(), &[]),
+            Errno::EINVAL
+        );
+    }
+    let mut cs_unknown = DrmAmdgpuCs::default();
+    let cs_in: &mut DrmAmdgpuCsIn = zerocopy::transmute_mut!(&mut cs_unknown);
+    *cs_in = DrmAmdgpuCsIn {
+        ctx_id: 999,
+        bo_list_handle: 0,
+        num_chunks: 0,
+        flags: 0,
+        chunks: 0,
+    };
+    assert_eq!(
+        h.call_errno(nr::CS, cs_unknown.as_bytes(), &[]),
+        Errno::EINVAL
+    );
+
+    let va_no_bo = DrmAmdgpuGemVa {
+        handle: 0,
+        operation: AMDGPU_VA_OP_MAP,
+        flags: AMDGPU_VM_PAGE_READABLE,
+        va_address: 0x40_0000,
+        offset_in_bo: 0,
+        map_size: page,
+        ..Default::default()
+    };
+    assert_eq!(
+        h.call_errno(nr::GEM_VA, va_no_bo.as_bytes(), &[]),
+        Errno::ENOENT
+    );
+
+    let mut bo_list_update = DrmAmdgpuBoList::default();
+    let bo_list_in: &mut DrmAmdgpuBoListIn = zerocopy::transmute_mut!(&mut bo_list_update);
+    *bo_list_in = DrmAmdgpuBoListIn {
+        operation: AMDGPU_BO_LIST_OP_UPDATE,
+        list_handle: 0,
+        bo_number: 0,
+        bo_info_size: 8,
+        bo_info_ptr: 0,
+    };
+    assert_eq!(
+        h.call_errno(nr::BO_LIST, bo_list_update.as_bytes(), &[]),
+        Errno::ENOENT
+    );
 }

@@ -64,6 +64,10 @@ impl Usage {
         self.vms.contains_key(&vm)
     }
 
+    pub(crate) fn vm_completion(&self, vm: SessionVm) -> Option<Completion> {
+        self.vms.get(&vm).map(|vm| vm.completion)
+    }
+
     pub(crate) fn remove_vm(&mut self, vm: VmId) {
         let _destroyed = self.vms.remove(&SessionVm::Created(vm));
     }

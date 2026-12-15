@@ -13,6 +13,15 @@ struct Flag;
 impl Feature for Flag {}
 
 #[derive(Debug)]
+struct Privileged;
+
+impl Feature for Privileged {
+    fn errno(&self) -> Errno {
+        Errno::EACCES
+    }
+}
+
+#[derive(Debug)]
 struct Unsupported;
 
 impl Rule for Unsupported {
@@ -27,6 +36,26 @@ fn a_call_that_breaks_a_rule_fails_with_the_errno_of_the_rule() {
     assert_eq!(unsupported.errno(), Errno::EOPNOTSUPP);
     assert_eq!(
         Denied::Walk(WalkError::Visitor(&LengthOverflow)).errno(),
+        Errno::EINVAL
+    );
+}
+
+#[test]
+fn a_denied_use_fails_with_the_errno_of_the_feature_or_einval_for_a_foreign_use() {
+    assert_eq!(
+        Denied::Use(DeniedUse::new(Privileged, UseDenied::Use)).errno(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        Denied::Use(DeniedUse::new(Flag, UseDenied::Use)).errno(),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        Denied::Use(DeniedUse::new(
+            Privileged,
+            UseDenied::ForeignUse("made_up::Privileged"),
+        ))
+        .errno(),
         Errno::EINVAL
     );
 }

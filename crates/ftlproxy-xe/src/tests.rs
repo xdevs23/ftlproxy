@@ -9,6 +9,7 @@ use ftlproxy_core::walk::{
     Binding, BoundObject, CallerSpan, Dir, Feature, Field, Link, MemoryObject, Name, Queue,
     RecordList, Report, Rule, SubmittedWork, SyncUse, Syncs, Visitor, Walk,
 };
+use ftlproxy_wire::Errno;
 
 use crate::{Refusal, Use};
 
@@ -24,7 +25,7 @@ mod vm;
 mod wait;
 
 #[derive(Debug, PartialEq)]
-enum Seen {
+pub(crate) enum Seen {
     MustBeZero,
     Scalar,
     Blob(u32),
@@ -135,7 +136,7 @@ impl Visitor for Recorder {
         Ok(())
     }
 
-    fn queue(&mut self, _: u32) -> Result<Option<Queue>, ()> {
+    fn queue(&mut self, _: u32, _: Errno) -> Result<Option<Queue>, ()> {
         Ok(self.queue)
     }
 
@@ -169,12 +170,12 @@ impl Visitor for Recorder {
     }
 }
 
-fn walked<W: Walk>(mut s: W::Struct) -> Vec<Seen> {
+pub(crate) fn walked<W: Walk>(mut s: W::Struct) -> Vec<Seen> {
     let mut recorder = Recorder::default();
     let _walked = W::walk(&mut s, &mut recorder);
     recorder.seen
 }
 
-fn refuses<W: Walk>(s: W::Struct, refusal: Refusal) -> bool {
+pub(crate) fn refuses<W: Walk>(s: W::Struct, refusal: Refusal) -> bool {
     walked::<W>(s).last() == Some(&Seen::Denied(Some(refusal)))
 }

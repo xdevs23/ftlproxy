@@ -91,6 +91,9 @@ impl Walk for GemVa {
                     writable: s.flags & AMDGPU_VM_PAGE_WRITEABLE != 0,
                 }
             }
+            AMDGPU_VA_OP_UNMAP if s.flags & AMDGPU_VM_PAGE_PRT == 0 && s.handle == 0 => {
+                return v.deny(&Refusal::NoObject);
+            }
             AMDGPU_VA_OP_CLEAR | AMDGPU_VA_OP_UNMAP => Binding::Unmap {
                 addr: s.va_address,
                 range: s.map_size,

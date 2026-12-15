@@ -160,10 +160,12 @@ pub trait Visitor: Sized {
         Ok(())
     }
 
+    /// What the visitor tracks for the queue `queue`, if it tracks the queues of the file.
+    ///
     /// # Errors
     ///
-    /// Fails with the error of the visitor.
-    fn queue(&mut self, _queue: u32) -> Result<Option<Queue>, Self::Error> {
+    /// Fails with the error of the visitor, such as `unknown` for a queue that the file lacks.
+    fn queue(&mut self, _queue: u32, _unknown: Errno) -> Result<Option<Queue>, Self::Error> {
         Ok(None)
     }
 

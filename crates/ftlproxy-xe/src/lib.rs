@@ -22,6 +22,8 @@ use ftlproxy_uapi_xe::{
     DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_GEM_CREATE,
     DRM_IOCTL_XE_MADVISE, DRM_IOCTL_XE_VM_BIND, DRM_IOCTL_XE_VM_CREATE, DRM_IOCTL_XE_VM_DESTROY,
     DRM_IOCTL_XE_VM_GET_PROPERTY, DRM_IOCTL_XE_VM_QUERY_MEM_RANGE_ATTRS,
+    DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP, DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE,
+    DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE, DRM_XE_PXP_TYPE_HWDRM, DRM_XE_PXP_TYPE_NONE,
     DRM_XE_VM_BIND_OP_MAP_USERPTR, DrmXeExtSetProperty,
 };
 use ftlproxy_wire::Errno;
@@ -99,6 +101,20 @@ impl Feature for Use {
     fn maps_process_memory(&self) -> bool {
         matches!(self, Use::VmBindOperation(DRM_XE_VM_BIND_OP_MAP_USERPTR))
     }
+
+    fn errno(&self) -> Errno {
+        match self {
+            // `xe_pxp_key_assign` in drivers/gpu/drm/xe/xe_pxp.c and `exec_queue_set_pxp_type` and
+            // `exec_queue_set_multi_group` in drivers/gpu/drm/xe/xe_exec_queue.c of Linux 7.4-rc7
+            // fail with ENODEV when PXP or multi-queue is unavailable, checked 2026-12-15.
+            Use::GemCreateProperty(DRM_XE_GEM_CREATE_SET_PROPERTY_PXP_TYPE)
+            | Use::ExecQueueProperty(
+                DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE
+                | DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP,
+            ) => Errno::ENODEV,
+            _ => Errno::EINVAL,
+        }
+    }
 }
 
 /// The registry of the xe ioctls that cross to the host, and of `DRM_IOCTL_GEM_CLOSE` of the
@@ -165,6 +181,7 @@ fn set_property<V: Visitor>(
     v: &mut V,
     name: u32,
     last: u32,
+    pxp_property: u32,
     used: fn(u32) -> Use,
 ) -> Result<(), V::Error> {
     if s.base.name != name || s.property > last {
@@ -172,12 +189,26 @@ fn set_property<V: Visitor>(
     }
     v.scalar(&mut s.base.name)?;
     v.reserved(&s.base.pad)?;
-    v.uses(used(s.property))?;
     v.scalar(&mut s.property)?;
     v.reserved(&s.pad)?;
     let [value] = &mut s.anon_1.bindgen_union_field;
     v.scalar(value)?;
-    v.reserved(&s.reserved)
+    v.reserved(&s.reserved)?;
+    let raw_value = *value;
+    if s.property == pxp_property {
+        // `gem_create_set_pxp_type` in drivers/gpu/drm/xe/xe_bo.c and `exec_queue_set_pxp_type` in
+        // drivers/gpu/drm/xe/xe_exec_queue.c of Linux 7.4-rc7 accept `DRM_XE_PXP_TYPE_NONE` as a
+        // no-op and fail any value other than `DRM_XE_PXP_TYPE_HWDRM` with EINVAL, checked
+        // 2026-12-15.
+        if raw_value == u64::from(DRM_XE_PXP_TYPE_HWDRM) {
+            v.uses(used(s.property))?;
+        } else if raw_value != u64::from(DRM_XE_PXP_TYPE_NONE) {
+            return v.deny(&Refusal::UnknownValue);
+        }
+    } else {
+        v.uses(used(s.property))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

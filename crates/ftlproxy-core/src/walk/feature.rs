@@ -3,6 +3,8 @@
 use core::any::Any;
 use core::fmt::Debug;
 
+use ftlproxy_wire::Errno;
+
 #[cfg(doc)]
 use super::Visitor;
 
@@ -22,6 +24,12 @@ pub trait Feature: Debug + Any + Send + Sync {
     /// overrides this method.
     fn maps_process_memory(&self) -> bool {
         false
+    }
+
+    /// The error number with which a call fails when the host policy denies the use, matching the
+    /// driver when the feature is unavailable or not permitted.
+    fn errno(&self) -> Errno {
+        Errno::EINVAL
     }
 }
 

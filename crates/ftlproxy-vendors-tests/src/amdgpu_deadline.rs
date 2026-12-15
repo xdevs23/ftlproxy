@@ -14,23 +14,24 @@ use ftlproxy_core::rewrite::ClockId;
 use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Registry};
 use ftlproxy_exec_local::{LocalSession, NodeFile, SessionTables};
 use ftlproxy_executor::Session;
+use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{
-    CallerObject, Facts, Fault, File as GuestFile, Marshal, NewObject, Object, Pass, Submitted,
-    Unmarshal, UserMemory, Vm, VmMap,
+    Backend, CallerObject, Facts, Fault, File as GuestFile, Marshal, NewObject, Object, Pass,
+    Submitted, Unmarshal, UserMemory, Vm, VmMap, Wait, Waits, forward,
 };
 use ftlproxy_host_driver::{DeviceFile, Mapped, Node, page_size};
 use ftlproxy_uapi::ioc_size;
 use ftlproxy_uapi_amdgpu::{
     AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_METADATA_OP_GET_METADATA, DRM_IOCTL_AMDGPU_GEM_CREATE,
-    DRM_IOCTL_AMDGPU_GEM_METADATA, DRM_IOCTL_AMDGPU_GEM_WAIT_IDLE, DrmAmdgpuGemCreate,
-    DrmAmdgpuGemCreateIn, DrmAmdgpuGemCreateOut, DrmAmdgpuGemMetadata, DrmAmdgpuGemWaitIdle,
-    DrmAmdgpuGemWaitIdleIn, DrmAmdgpuGemWaitIdleOut,
+    DRM_IOCTL_AMDGPU_GEM_METADATA, DRM_IOCTL_AMDGPU_GEM_WAIT_IDLE, DrmAmdgpuCs, DrmAmdgpuCsIn,
+    DrmAmdgpuGemCreate, DrmAmdgpuGemCreateIn, DrmAmdgpuGemCreateOut, DrmAmdgpuGemMetadata,
+    DrmAmdgpuGemWaitIdle, DrmAmdgpuGemWaitIdleIn, DrmAmdgpuGemWaitIdleOut,
 };
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_vm::Mapping;
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionEvent, SessionVm};
-use ftlproxy_wire::{Buffer, Errno, OutOfMemory, SessionId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionEvent, SessionVm, WatchId};
+use ftlproxy_wire::{Buffer, Errno, OutOfMemory, Reply, Request, SessionId, SessionObject};
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 struct FakeNode {
@@ -170,7 +171,7 @@ impl GuestFile for StubFile {
         unreachable!()
     }
     fn queue(&mut self, _: QueueId) -> Result<Queue, Errno> {
-        unreachable!()
+        Err(Errno::ENOENT)
     }
     fn queue_banned(&mut self, _: QueueId) -> Result<bool, Errno> {
         unreachable!()
@@ -411,4 +412,92 @@ fn get_metadata_preserves_kernel_returned_data_flags_through_marshal_and_unmarsh
     assert_eq!(meta.handle, 1);
     assert_eq!(meta.data.flags, 0x1234_5678);
     assert_eq!(meta.data.tiling_info, 0xabcd_ef01);
+}
+
+struct NoBackend;
+
+impl Backend for NoBackend {
+    fn session(&mut self) -> Result<SessionId, Errno> {
+        unreachable!("unknown ctx_id should fail in Marshal::queue before reaching backend")
+    }
+
+    fn call(&mut self, _: &Request<&[u8]>, _: usize, _: Wait) -> Result<Reply<&mut [u8]>, Errno> {
+        unreachable!("unknown ctx_id should fail in Marshal::queue before reaching backend")
+    }
+
+    fn wake(&mut self) {
+        unreachable!()
+    }
+}
+
+impl Waits for NoBackend {
+    fn opened(&mut self) -> Result<Option<SessionId>, Errno> {
+        unreachable!()
+    }
+
+    fn woken(&mut self) -> u64 {
+        unreachable!()
+    }
+
+    fn sleep(&mut self, _: u64, _: u64) -> Slept {
+        unreachable!()
+    }
+
+    fn ticks(&mut self, _: i64, _: bool) -> u64 {
+        unreachable!()
+    }
+
+    fn mapped(&mut self, _: u64) -> Option<(SessionObject, u64)> {
+        unreachable!()
+    }
+
+    fn watch(&mut self, _: Target) -> Result<WatchId, Errno> {
+        unreachable!()
+    }
+
+    fn state(&mut self, _: SessionId, _: WatchId) -> Option<WatchState> {
+        unreachable!()
+    }
+
+    fn cancel(&mut self, _: SessionId, _: WatchId) {
+        unreachable!()
+    }
+}
+
+#[test]
+fn guest_forward_amdgpu_cs_unknown_ctx_returns_einval() {
+    let mut file = StubFile {
+        guest_handle: 1,
+        session_object: ObjectId::new(1).unwrap(),
+    };
+    let mut facts = FakeFacts {
+        guest_monotonic_ns: 1_000_000,
+    };
+    let mut memory = NoMemory;
+    let mut backend = NoBackend;
+
+    for ctx_id in [0, 999] {
+        let mut cs = DrmAmdgpuCs::default();
+        let input: &mut DrmAmdgpuCsIn = zerocopy::transmute_mut!(&mut cs);
+        *input = DrmAmdgpuCsIn {
+            ctx_id,
+            bo_list_handle: 0,
+            num_chunks: 0,
+            flags: 0,
+            chunks: 0,
+        };
+        assert_eq!(
+            forward::<_, _, _, _, Vec<u8>>(
+                &Amdgpu,
+                &mut backend,
+                &mut file,
+                &mut memory,
+                &mut facts,
+                nr::CS,
+                cs.as_mut_bytes(),
+            ),
+            Err(Errno::EINVAL),
+            "ctx_id {ctx_id}"
+        );
+    }
 }

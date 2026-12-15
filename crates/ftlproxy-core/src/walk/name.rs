@@ -7,9 +7,9 @@ use super::{Completion, DriverQueueState};
 
 /// What a field refers to: an object that the callee has for the caller.
 ///
-/// A name of a VM contains the error number with which the driver fails the call for a VM that
-/// the caller lacks, since drivers differ in it. A field that refers to an object or a queue that
-/// the caller lacks fails the call with `ENOENT`.
+/// A name of a VM or a queue contains the error number with which the driver fails the call for
+/// one that the caller lacks, since drivers differ in it. A field that refers to an open object
+/// that the caller lacks fails the call with `ENOENT`, and closing one fails with `EINVAL`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Name {
     /// A new buffer object of `size` bytes, whose handle the callee writes.
@@ -61,9 +61,15 @@ pub enum Name {
         state: DriverQueueState,
     },
     /// A queue that the call leaves in place.
-    Queue,
+    Queue {
+        /// The error number for a queue that the caller lacks.
+        unknown: Errno,
+    },
     /// A queue that the call destroys.
-    ClosedQueue,
+    ClosedQueue {
+        /// The error number for a queue that the caller lacks.
+        unknown: Errno,
+    },
 }
 
 /// Where the forwarder stores the pages of a buffer object.

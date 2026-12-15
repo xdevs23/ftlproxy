@@ -15,15 +15,24 @@ use ftlproxy_uapi_xe::{
     DRM_XE_ENGINE_CLASS_VIDEO_DECODE, DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE,
     DRM_XE_ENGINE_CLASS_VM_BIND, DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
     DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN, DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT,
-    DRM_XE_EXEC_QUEUE_SET_DISABLE_STATE_CACHE_PERF_FIX, DRM_XE_MAX_SYNCS, DrmXeEngineClassInstance,
-    DrmXeExec, DrmXeExecQueueCreate, DrmXeExecQueueDestroy, DrmXeExecQueueGetProperty,
-    DrmXeExtSetProperty,
+    DRM_XE_EXEC_QUEUE_SET_DISABLE_STATE_CACHE_PERF_FIX, DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE,
+    DRM_XE_MAX_SYNCS, DrmXeEngineClassInstance, DrmXeExec, DrmXeExecQueueCreate,
+    DrmXeExecQueueDestroy, DrmXeExecQueueGetProperty, DrmXeExtSetProperty,
 };
-
 use ftlproxy_wire::Errno;
 
 use crate::sync::Sync;
 use crate::{Refusal, Use, flags, set_property};
+
+// `xe_exec_queue_destroy_ioctl` and `xe_exec_queue_get_property_ioctl` in
+// drivers/gpu/drm/xe/xe_exec_queue.c and `xe_exec_ioctl` in drivers/gpu/drm/xe/xe_exec.c of
+// Linux 7.4-rc7 fail an unknown exec_queue_id with ENOENT, checked 2026-12-15.
+const XE_QUEUE: Name = Name::Queue {
+    unknown: Errno::ENOENT,
+};
+const CLOSED_XE_QUEUE: Name = Name::ClosedQueue {
+    unknown: Errno::ENOENT,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QueueWidth(u16);
@@ -81,6 +90,7 @@ impl Walk for ExecQueueExtension {
             v,
             DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
             DRM_XE_EXEC_QUEUE_SET_DISABLE_STATE_CACHE_PERF_FIX,
+            DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE,
             Use::ExecQueueProperty,
         )
     }
@@ -128,7 +138,7 @@ impl Walk for ExecQueueDestroy {
     type Struct = DrmXeExecQueueDestroy;
 
     fn walk<V: Visitor>(s: &mut DrmXeExecQueueDestroy, v: &mut V) -> Result<(), V::Error> {
-        v.names(&mut s.exec_queue_id, Name::ClosedQueue)?;
+        v.names(&mut s.exec_queue_id, CLOSED_XE_QUEUE)?;
         v.reserved(&s.pad)?;
         v.reserved(&s.reserved)
     }
@@ -141,7 +151,7 @@ impl Walk for ExecQueueGetProperty {
 
     fn walk<V: Visitor>(s: &mut DrmXeExecQueueGetProperty, v: &mut V) -> Result<(), V::Error> {
         v.must_be_zero(&s.extensions)?;
-        v.names(&mut s.exec_queue_id, Name::Queue)?;
+        v.names(&mut s.exec_queue_id, XE_QUEUE)?;
         if s.property != DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN {
             return v.deny(&Refusal::UnknownValue);
         }
@@ -158,7 +168,7 @@ impl Walk for Exec {
 
     fn walk<V: Visitor>(s: &mut DrmXeExec, v: &mut V) -> Result<(), V::Error> {
         v.must_be_zero(&s.extensions)?;
-        let queue = v.queue(s.exec_queue_id)?;
+        let queue = v.queue(s.exec_queue_id, Errno::ENOENT)?;
         let batches = s.num_batch_buffer;
         if let Some(queue) = queue
             && batches != 0
@@ -177,7 +187,7 @@ impl Walk for Exec {
             completion,
             writes_user_fences,
         };
-        v.names(&mut s.exec_queue_id, Name::Queue)?;
+        v.names(&mut s.exec_queue_id, XE_QUEUE)?;
         if s.num_syncs > DRM_XE_MAX_SYNCS {
             return v.deny(&Refusal::TooManySyncs);
         }
@@ -191,5 +201,59 @@ impl Walk for Exec {
         v.scalar(&mut s.num_batch_buffer)?;
         v.reserved(&s.pad)?;
         v.reserved(&s.reserved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ftlproxy_core::walk::Feature;
+    use ftlproxy_uapi_xe::{
+        DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP, DRM_XE_PXP_TYPE_HWDRM, DRM_XE_PXP_TYPE_NONE,
+        DrmXeUserExtension,
+    };
+    use ftlproxy_wire::Errno;
+
+    use super::*;
+    use crate::tests::{Seen, refuses, walked};
+
+    #[test]
+    fn exec_queue_pxp_and_multi_group_extensions_report_uses_and_errnos() {
+        let ext = |property, value| {
+            let mut ext = DrmXeExtSetProperty {
+                base: DrmXeUserExtension {
+                    name: DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
+                    ..Default::default()
+                },
+                property,
+                ..Default::default()
+            };
+            ext.anon_1.bindgen_union_field = [value];
+            ext
+        };
+        let none = walked::<ExecQueueExtension>(ext(
+            DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE,
+            u64::from(DRM_XE_PXP_TYPE_NONE),
+        ));
+        assert!(!none.iter().any(|seen| matches!(seen, Seen::Uses(_))));
+        assert!(!none.iter().any(|seen| matches!(seen, Seen::Denied(_))));
+
+        let hwdrm = walked::<ExecQueueExtension>(ext(
+            DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE,
+            u64::from(DRM_XE_PXP_TYPE_HWDRM),
+        ));
+        let pxp_use = Use::ExecQueueProperty(DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE);
+        assert!(hwdrm.contains(&Seen::Uses(Some(pxp_use))));
+        assert_eq!(pxp_use.errno(), Errno::ENODEV);
+
+        assert!(refuses::<ExecQueueExtension>(
+            ext(DRM_XE_EXEC_QUEUE_SET_PROPERTY_PXP_TYPE, 99),
+            Refusal::UnknownValue
+        ));
+
+        let multi =
+            walked::<ExecQueueExtension>(ext(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP, 1));
+        let multi_use = Use::ExecQueueProperty(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP);
+        assert!(multi.contains(&Seen::Uses(Some(multi_use))));
+        assert_eq!(multi_use.errno(), Errno::ENODEV);
     }
 }

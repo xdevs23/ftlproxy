@@ -24,8 +24,9 @@ use ftlproxy_uapi_amdgpu::{
     AMDGPU_CS_CHUNK_CP_GFX_SHADOW_FLAGS_INIT_SHADOW, AMDGPU_CTX_OP_ALLOC_CTX,
     AMDGPU_CTX_OP_FREE_CTX, AMDGPU_CTX_OP_GET_STABLE_PSTATE, AMDGPU_CTX_OP_QUERY_STATE,
     AMDGPU_CTX_OP_QUERY_STATE2, AMDGPU_CTX_OP_SET_STABLE_PSTATE, AMDGPU_CTX_PRIORITY_HIGH,
-    AMDGPU_CTX_PRIORITY_NORMAL, AMDGPU_CTX_PRIORITY_UNSET, AMDGPU_CTX_STABLE_PSTATE_PEAK,
-    AMDGPU_GEM_CREATE_CPU_GTT_USWC, AMDGPU_GEM_CREATE_ENCRYPTED, AMDGPU_GEM_CREATE_NO_CPU_ACCESS,
+    AMDGPU_CTX_PRIORITY_LOW, AMDGPU_CTX_PRIORITY_NORMAL, AMDGPU_CTX_PRIORITY_UNSET,
+    AMDGPU_CTX_PRIORITY_VERY_HIGH, AMDGPU_CTX_STABLE_PSTATE_PEAK, AMDGPU_GEM_CREATE_CPU_GTT_USWC,
+    AMDGPU_GEM_CREATE_ENCRYPTED, AMDGPU_GEM_CREATE_NO_CPU_ACCESS,
     AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_DOMAIN_VRAM,
     AMDGPU_GEM_METADATA_OP_GET_METADATA, AMDGPU_GEM_METADATA_OP_SET_METADATA,
     AMDGPU_GEM_OP_GET_GEM_CREATE_INFO, AMDGPU_GEM_OP_SET_PLACEMENT, AMDGPU_HW_IP_COMPUTE,
@@ -33,19 +34,19 @@ use ftlproxy_uapi_amdgpu::{
     AMDGPU_IB_FLAG_CE, AMDGPU_IB_FLAGS_SECURE, AMDGPU_INFO_ACCEL_WORKING, AMDGPU_INFO_DEV_INFO,
     AMDGPU_INFO_FW_GFX_ME, AMDGPU_INFO_FW_VERSION, AMDGPU_INFO_HW_IP_COUNT, AMDGPU_INFO_HW_IP_INFO,
     AMDGPU_INFO_MEMORY, AMDGPU_INFO_READ_MMR_REG, AMDGPU_INFO_SENSOR, AMDGPU_INFO_SENSOR_GPU_TEMP,
-    AMDGPU_INFO_VBIOS, AMDGPU_INFO_VBIOS_IMAGE, AMDGPU_INFO_VBIOS_INFO, AMDGPU_INFO_VBIOS_SIZE,
-    AMDGPU_INFO_VIDEO_CAPS, AMDGPU_INFO_VIDEO_CAPS_DECODE, AMDGPU_INFO_VRAM_GTT,
-    AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP, AMDGPU_VA_OP_REPLACE, AMDGPU_VA_OP_UNMAP,
-    AMDGPU_VM_MTYPE_CC, AMDGPU_VM_OP_RESERVE_VMID, AMDGPU_VM_OP_UNRESERVE_VMID, AMDGPU_VM_PAGE_PRT,
-    AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_WRITEABLE, DRM_IOCTL_AMDGPU_GEM_USERPTR,
-    DrmAmdgpuBoList, DrmAmdgpuBoListIn, DrmAmdgpuCs, DrmAmdgpuCsChunk, DrmAmdgpuCsChunkCpGfxShadow,
-    DrmAmdgpuCsChunkDep, DrmAmdgpuCsChunkFence, DrmAmdgpuCsChunkIb, DrmAmdgpuCsChunkSem,
-    DrmAmdgpuCsChunkSyncobj, DrmAmdgpuCsIn, DrmAmdgpuCtx, DrmAmdgpuCtxIn, DrmAmdgpuGemCreate,
-    DrmAmdgpuGemCreateIn, DrmAmdgpuGemCreateOut, DrmAmdgpuGemMetadata, DrmAmdgpuGemMmap,
-    DrmAmdgpuGemMmapIn, DrmAmdgpuGemMmapOut, DrmAmdgpuGemOp, DrmAmdgpuGemVa, DrmAmdgpuGemWaitIdle,
-    DrmAmdgpuGemWaitIdleIn, DrmAmdgpuHeapInfo, DrmAmdgpuInfo, DrmAmdgpuInfoVramGtt,
-    DrmAmdgpuMemoryInfo, DrmAmdgpuVm, DrmAmdgpuVmIn, DrmAmdgpuWaitCs, DrmAmdgpuWaitCsIn,
-    DrmAmdgpuWaitFences, DrmAmdgpuWaitFencesIn,
+    AMDGPU_INFO_UQ_FW_AREAS, AMDGPU_INFO_VBIOS, AMDGPU_INFO_VBIOS_IMAGE, AMDGPU_INFO_VBIOS_INFO,
+    AMDGPU_INFO_VBIOS_SIZE, AMDGPU_INFO_VIDEO_CAPS, AMDGPU_INFO_VIDEO_CAPS_DECODE,
+    AMDGPU_INFO_VRAM_GTT, AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP, AMDGPU_VA_OP_REPLACE,
+    AMDGPU_VA_OP_UNMAP, AMDGPU_VM_MTYPE_CC, AMDGPU_VM_OP_RESERVE_VMID, AMDGPU_VM_OP_UNRESERVE_VMID,
+    AMDGPU_VM_PAGE_PRT, AMDGPU_VM_PAGE_READABLE, AMDGPU_VM_PAGE_WRITEABLE,
+    DRM_IOCTL_AMDGPU_GEM_USERPTR, DrmAmdgpuBoList, DrmAmdgpuBoListIn, DrmAmdgpuCs,
+    DrmAmdgpuCsChunk, DrmAmdgpuCsChunkCpGfxShadow, DrmAmdgpuCsChunkDep, DrmAmdgpuCsChunkFence,
+    DrmAmdgpuCsChunkIb, DrmAmdgpuCsChunkSem, DrmAmdgpuCsChunkSyncobj, DrmAmdgpuCsIn, DrmAmdgpuCtx,
+    DrmAmdgpuCtxIn, DrmAmdgpuGemCreate, DrmAmdgpuGemCreateIn, DrmAmdgpuGemCreateOut,
+    DrmAmdgpuGemMetadata, DrmAmdgpuGemMmap, DrmAmdgpuGemMmapIn, DrmAmdgpuGemMmapOut,
+    DrmAmdgpuGemOp, DrmAmdgpuGemVa, DrmAmdgpuGemWaitIdle, DrmAmdgpuGemWaitIdleIn,
+    DrmAmdgpuHeapInfo, DrmAmdgpuInfo, DrmAmdgpuInfoVramGtt, DrmAmdgpuMemoryInfo, DrmAmdgpuVm,
+    DrmAmdgpuVmIn, DrmAmdgpuWaitCs, DrmAmdgpuWaitCsIn, DrmAmdgpuWaitFences, DrmAmdgpuWaitFencesIn,
 };
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{ObjectId, QueueId};
@@ -149,7 +150,7 @@ impl Visitor for Trace {
         Ok(())
     }
 
-    fn queue(&mut self, _: u32) -> Result<Option<Queue>, Stop> {
+    fn queue(&mut self, _: u32, _: Errno) -> Result<Option<Queue>, Stop> {
         Ok(self.queue)
     }
 
@@ -438,13 +439,29 @@ fn ctx_alloc_free_and_query_walks() {
     let mut free = make_ctx(AMDGPU_CTX_OP_FREE_CTX, 0, 7, 0);
     let trace = walk_ioctl(nr::CTX, free.as_mut_bytes()).unwrap();
     assert_eq!(trace.returned_sizes, [0usize; 0]);
-    assert_eq!(trace.names, [(7, Name::ClosedQueue)]);
+    assert_eq!(
+        trace.names,
+        [(
+            7,
+            Name::ClosedQueue {
+                unknown: Errno::EINVAL
+            }
+        )]
+    );
 
     for op in [AMDGPU_CTX_OP_QUERY_STATE, AMDGPU_CTX_OP_QUERY_STATE2] {
         let mut query = make_ctx(op, 0, 9, 0);
         let trace = walk_ioctl(nr::CTX, query.as_mut_bytes()).unwrap();
         assert_eq!(trace.returned_sizes, [16]);
-        assert_eq!(trace.names, [(9, Name::Queue)]);
+        assert_eq!(
+            trace.names,
+            [(
+                9,
+                Name::Queue {
+                    unknown: Errno::EINVAL
+                }
+            )]
+        );
     }
 }
 
@@ -453,7 +470,15 @@ fn ctx_pstate_and_refusals() {
     let mut get_pstate = make_ctx(AMDGPU_CTX_OP_GET_STABLE_PSTATE, 0, 4, 0);
     let trace = walk_ioctl(nr::CTX, get_pstate.as_mut_bytes()).unwrap();
     assert_eq!(trace.returned_sizes, [8]);
-    assert_eq!(trace.names, [(4, Name::Queue)]);
+    assert_eq!(
+        trace.names,
+        [(
+            4,
+            Name::Queue {
+                unknown: Errno::EINVAL
+            }
+        )]
+    );
 
     let mut set_pstate = make_ctx(
         AMDGPU_CTX_OP_SET_STABLE_PSTATE,
@@ -463,7 +488,15 @@ fn ctx_pstate_and_refusals() {
     );
     let trace = walk_ioctl(nr::CTX, set_pstate.as_mut_bytes()).unwrap();
     assert_eq!(trace.returned_sizes, [0usize; 0]);
-    assert_eq!(trace.names, [(4, Name::Queue)]);
+    assert_eq!(
+        trace.names,
+        [(
+            4,
+            Name::Queue {
+                unknown: Errno::EINVAL
+            }
+        )]
+    );
 
     assert_eq!(
         walk_ioctl(nr::CTX, make_ctx(99, 0, 0, 0).as_mut_bytes()).err(),
@@ -534,6 +567,14 @@ fn bo_list_walks_create_update_destroy_and_rejects_bad_sizes() {
     assert_eq!(
         walk_ioctl(
             nr::BO_LIST,
+            make(AMDGPU_BO_LIST_OP_UPDATE, 0, 1, 8, 0x3000).as_mut_bytes()
+        )
+        .err(),
+        Some(Stop::Denied(Errno::ENOENT))
+    );
+    assert_eq!(
+        walk_ioctl(
+            nr::BO_LIST,
             make(AMDGPU_BO_LIST_OP_DESTROY, 0, 0, 0, 0).as_mut_bytes()
         )
         .err(),
@@ -573,7 +614,15 @@ fn cs_and_chunk_headers_walk_every_chunk_type() {
     )
     .unwrap();
     assert_eq!(trace.returned_sizes, [8]);
-    assert_eq!(trace.names, [(11, Name::Queue)]);
+    assert_eq!(
+        trace.names,
+        [(
+            11,
+            Name::Queue {
+                unknown: Errno::EINVAL
+            }
+        )]
+    );
     assert_eq!(
         trace.record_lists,
         [(
@@ -843,7 +892,15 @@ fn cs_sync_dependency_and_fence_payloads_walk_names_and_syncobjs() {
         handle: 99,
     };
     let trace = walk_chunk_payload(AMDGPU_CHUNK_ID_DEPENDENCIES, dep.as_mut_bytes()).unwrap();
-    assert_eq!(trace.names, [(22, Name::Queue)]);
+    assert_eq!(
+        trace.names,
+        [(
+            22,
+            Name::Queue {
+                unknown: Errno::EINVAL
+            }
+        )]
+    );
 
     let mut fence = DrmAmdgpuCsChunkFence {
         handle: 33,
@@ -950,6 +1007,36 @@ fn info_walks_queries_and_caps_return_size() {
         walk_ioctl(nr::INFO, non_zero_tail.as_mut_bytes()).err(),
         Some(Stop::NonZero)
     );
+}
+
+#[test]
+fn info_uq_fw_areas_checks_ip_type_before_reporting_use() {
+    let mut uq_gfx = DrmAmdgpuInfo {
+        return_pointer: 0x5000,
+        return_size: 16,
+        query: AMDGPU_INFO_UQ_FW_AREAS,
+        ..Default::default()
+    };
+    uq_gfx.anon_1.bindgen_union_field = [AMDGPU_HW_IP_GFX, 0, 0, 0];
+    let trace = walk_ioctl(nr::INFO, uq_gfx.as_mut_bytes()).unwrap();
+    assert_eq!(trace.uses, [Use::InfoQuery(AMDGPU_INFO_UQ_FW_AREAS)]);
+
+    let mut uq_vcn = DrmAmdgpuInfo {
+        return_pointer: 0x5000,
+        return_size: 16,
+        query: AMDGPU_INFO_UQ_FW_AREAS,
+        ..Default::default()
+    };
+    uq_vcn.anon_1.bindgen_union_field = [AMDGPU_HW_IP_VCN_DEC, 0, 0, 0];
+    let mut trace = Trace::default();
+    let ioctl = ftlproxy_core::walk::Registry::ioctl::<Trace>(&Amdgpu, nr::INFO).unwrap();
+    assert!(matches!(
+        ioctl.walk(uq_vcn.as_mut_bytes(), &mut trace),
+        Err(ftlproxy_core::walk::WalkError::Visitor(Stop::Denied(
+            Errno::EINVAL
+        )))
+    ));
+    assert_eq!(trace.uses, [] as [Use; 0]);
 }
 
 #[test]
@@ -1074,8 +1161,25 @@ fn gem_va_refuses_invalid_handles_flags_and_syncobjs() {
     let mut map_no_handle = DrmAmdgpuGemVa { handle: 0, ..map };
     assert_eq!(
         walk_ioctl(nr::GEM_VA, map_no_handle.as_mut_bytes()).err(),
-        Some(Stop::Denied(Errno::EINVAL))
+        Some(Stop::Denied(Errno::ENOENT))
     );
+    let mut unmap_no_handle = DrmAmdgpuGemVa {
+        handle: 0,
+        operation: AMDGPU_VA_OP_UNMAP,
+        flags: 0,
+        ..map
+    };
+    assert_eq!(
+        walk_ioctl(nr::GEM_VA, unmap_no_handle.as_mut_bytes()).err(),
+        Some(Stop::Denied(Errno::ENOENT))
+    );
+    let mut unmap_prt = DrmAmdgpuGemVa {
+        handle: 0,
+        operation: AMDGPU_VA_OP_UNMAP,
+        flags: AMDGPU_VM_PAGE_PRT,
+        ..map
+    };
+    assert!(walk_ioctl(nr::GEM_VA, unmap_prt.as_mut_bytes()).is_ok());
     let mut bad_mtype = DrmAmdgpuGemVa {
         flags: 7 << 5,
         ..map
@@ -1139,7 +1243,10 @@ fn metadata_wait_idle_wait_cs_gem_op_wait_fences_and_vm_walks() {
     };
     let trace = walk_ioctl(nr::WAIT_CS, wait_cs.as_mut_bytes()).unwrap();
     assert_eq!(trace.returned_sizes, [8]);
-    assert_eq!(trace.names, [(9, Name::Queue)]);
+    let ctx_queue = Name::Queue {
+        unknown: Errno::EINVAL,
+    };
+    assert_eq!(trace.names, [(9, ctx_queue)]);
     assert_eq!(trace.deadlines, [500]);
 
     let mut gem_op = DrmAmdgpuGemOp {
@@ -1350,4 +1457,34 @@ fn local_gem_mmap_and_create_memory_object_work() {
         }),
         Err(Errno::EIO)
     );
+}
+
+#[test]
+fn use_errno_matches_driver_denials() {
+    assert_eq!(
+        Use::CtxPriority(AMDGPU_CTX_PRIORITY_UNSET).errno(),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        Use::CtxPriority(AMDGPU_CTX_PRIORITY_LOW).errno(),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        Use::CtxPriority(AMDGPU_CTX_PRIORITY_NORMAL.cast_signed()).errno(),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        Use::CtxPriority(AMDGPU_CTX_PRIORITY_HIGH.cast_signed()).errno(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        Use::CtxPriority(AMDGPU_CTX_PRIORITY_VERY_HIGH.cast_signed()).errno(),
+        Errno::EACCES
+    );
+    assert_eq!(
+        Use::InfoQuery(AMDGPU_INFO_UQ_FW_AREAS).errno(),
+        Errno::EOPNOTSUPP
+    );
+    assert_eq!(Use::InfoQuery(AMDGPU_INFO_DEV_INFO).errno(), Errno::EINVAL);
+    assert_eq!(Use::IbFlag(AMDGPU_IB_FLAGS_SECURE).errno(), Errno::EINVAL);
 }

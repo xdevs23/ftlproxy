@@ -497,9 +497,15 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
         Ok(())
     }
 
-    fn queue(&mut self, queue: u32) -> Result<Option<Queue>, Errno> {
-        let queue = QueueId::new(queue).ok_or(Errno::ENOENT)?;
-        self.file.queue(queue).map(Some)
+    fn queue(&mut self, queue: u32, unknown: Errno) -> Result<Option<Queue>, Errno> {
+        let queue = QueueId::new(queue).ok_or(unknown)?;
+        self.file
+            .queue(queue)
+            .map(Some)
+            .map_err(|errno| match errno {
+                Errno::ENOENT => unknown,
+                other => other,
+            })
     }
 
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Errno> {
@@ -548,12 +554,12 @@ impl<M: UserMemory, B: Buffer + Default, F: File> Visitor for Marshal<'_, '_, M,
                 intents.changes = true;
                 intents.new = Some(New::Queue);
             }
-            Name::ClosedQueue => {
+            Name::ClosedQueue { .. } => {
                 let intents = &mut self.intents;
                 intents.changes = true;
                 intents.closed_queue = QueueId::new(*field);
             }
-            Name::VmAttributes { .. } | Name::Queue => {}
+            Name::VmAttributes { .. } | Name::Queue { .. } => {}
         }
         Ok(())
     }
@@ -1175,7 +1181,7 @@ impl<M: UserMemory, F: File> Visitor for Unmarshal<'_, M, F> {
                 let queue = Queue { state, completion };
                 self.file.add_queue(id, queue)
             }
-            Name::ClosedQueue if succeeded => {
+            Name::ClosedQueue { .. } if succeeded => {
                 if let Some(queue) = QueueId::new(*field) {
                     self.file.remove_queue(queue);
                 }

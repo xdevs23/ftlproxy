@@ -21,6 +21,18 @@ const PRIORITY_NORMAL: i32 = AMDGPU_CTX_PRIORITY_NORMAL.cast_signed();
 const PRIORITY_HIGH: i32 = AMDGPU_CTX_PRIORITY_HIGH.cast_signed();
 const PRIORITY_VERY_HIGH: i32 = AMDGPU_CTX_PRIORITY_VERY_HIGH.cast_signed();
 
+// `amdgpu_ctx_free`, `amdgpu_ctx_query`, `amdgpu_ctx_query2`,
+// `amdgpu_ctx_get_stable_pstate`/`amdgpu_ctx_set_stable_pstate` in
+// drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c and `amdgpu_cs_parser_init`, `amdgpu_cs_dependencies`,
+// `amdgpu_cs_wait_ioctl`, and `amdgpu_cs_get_fence` in drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c of
+// Linux 7.4-rc7 fail an unknown ctx_id with EINVAL, checked 2026-12-15.
+pub(crate) const CTX_QUEUE: Name = Name::Queue {
+    unknown: Errno::EINVAL,
+};
+pub(crate) const CLOSED_CTX_QUEUE: Name = Name::ClosedQueue {
+    unknown: Errno::EINVAL,
+};
+
 struct CtxAllocOut;
 
 impl Walk for CtxAllocOut {
@@ -107,7 +119,7 @@ impl Walk for Ctx {
                 let input_mut: &mut DrmAmdgpuCtxIn = zerocopy::transmute_mut!(s);
                 v.scalar(&mut input_mut.op)?;
                 v.must_be_zero(&input_mut.flags)?;
-                v.names(&mut input_mut.ctx_id, Name::ClosedQueue)?;
+                v.names(&mut input_mut.ctx_id, CLOSED_CTX_QUEUE)?;
                 v.must_be_zero(&input_mut.priority)
             }
             AMDGPU_CTX_OP_QUERY_STATE | AMDGPU_CTX_OP_QUERY_STATE2 => {
@@ -116,7 +128,7 @@ impl Walk for Ctx {
                 let input_mut: &mut DrmAmdgpuCtxIn = zerocopy::transmute_mut!(s);
                 v.scalar(&mut input_mut.op)?;
                 v.must_be_zero(&input_mut.flags)?;
-                v.names(&mut input_mut.ctx_id, Name::Queue)?;
+                v.names(&mut input_mut.ctx_id, CTX_QUEUE)?;
                 v.must_be_zero(&input_mut.priority)
             }
             AMDGPU_CTX_OP_GET_STABLE_PSTATE => {
@@ -126,7 +138,7 @@ impl Walk for Ctx {
                 let input_mut: &mut DrmAmdgpuCtxIn = zerocopy::transmute_mut!(s);
                 v.scalar(&mut input_mut.op)?;
                 v.must_be_zero(&input_mut.flags)?;
-                v.names(&mut input_mut.ctx_id, Name::Queue)?;
+                v.names(&mut input_mut.ctx_id, CTX_QUEUE)?;
                 v.must_be_zero(&input_mut.priority)
             }
             AMDGPU_CTX_OP_SET_STABLE_PSTATE => {
@@ -144,7 +156,7 @@ impl Walk for Ctx {
                 let input_mut: &mut DrmAmdgpuCtxIn = zerocopy::transmute_mut!(s);
                 v.scalar(&mut input_mut.op)?;
                 v.scalar(&mut input_mut.flags)?;
-                v.names(&mut input_mut.ctx_id, Name::Queue)?;
+                v.names(&mut input_mut.ctx_id, CTX_QUEUE)?;
                 v.must_be_zero(&input_mut.priority)
             }
             _ => v.deny(&Refusal::UnknownValue),
