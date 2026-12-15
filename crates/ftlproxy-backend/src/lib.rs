@@ -13,7 +13,7 @@ use ftlproxy_backend_region::Region;
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_display_redeem::Server as RedeemServer;
 use ftlproxy_executor::{Events, Executor, InProcessExecutor, Session, io_error};
-use ftlproxy_host_driver::page_size;
+use ftlproxy_host_driver::{huge_page_size, page_size};
 use ftlproxy_log::{Event as LogEvent, Log};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::Residency;
@@ -151,9 +151,14 @@ where
         version: PROTOCOL_VERSION,
         device: executor.identity().map_err(io_error)?,
     };
-    let region = options
-        .region
-        .map(|size| Arc::new(Region::new(size, page_size(), log.clone())));
+    let region = options.region.map(|size| {
+        Arc::new(Region::new(
+            size,
+            page_size(),
+            huge_page_size(),
+            log.clone(),
+        ))
+    });
     let (redeem_server, display_limits) = match options.display {
         Some(DisplayConfig { listener, limits }) => {
             let server = RedeemServer::new(listener).map_err(io::Error::other)?;

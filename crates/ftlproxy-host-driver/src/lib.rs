@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
+use std::fs;
 use std::num::NonZeroU64;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
@@ -118,6 +119,21 @@ pub fn page_size() -> NonZeroU64 {
         .expect("the kernel reports a page of bytes that a u64 counts")
 }
 
+const HPAGE_PMD_SIZE_PATH: &str = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size";
+
+#[must_use]
+pub fn huge_page_size() -> Option<NonZeroU64> {
+    let raw = fs::read_to_string(HPAGE_PMD_SIZE_PATH).ok()?;
+    parse_huge_page_size(&raw)
+}
+
+fn parse_huge_page_size(raw: &str) -> Option<NonZeroU64> {
+    raw.trim_ascii()
+        .parse::<u64>()
+        .ok()
+        .and_then(NonZeroU64::new)
+}
+
 pub trait UserFenceWait: Send + Sync {
     fn arm(&self);
 
@@ -223,3 +239,26 @@ pub trait HostDriver {
 }
 
 pub type SessionCall<'a> = dyn FnMut(u32, &[u8], &[u8]) -> Option<Called<Vec<u8>>> + 'a;
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use super::parse_huge_page_size;
+
+    #[test]
+    fn parse_huge_page_size_reads_positive_integers_with_whitespace() {
+        assert_eq!(
+            parse_huge_page_size("  2097152\n"),
+            NonZeroU64::new(2_097_152)
+        );
+    }
+
+    #[test]
+    fn parse_huge_page_size_rejects_empty_zero_and_malformed_values() {
+        assert_eq!(parse_huge_page_size(""), None);
+        assert_eq!(parse_huge_page_size("0\n"), None);
+        assert_eq!(parse_huge_page_size("-4096\n"), None);
+        assert_eq!(parse_huge_page_size("not-a-number\n"), None);
+    }
+}

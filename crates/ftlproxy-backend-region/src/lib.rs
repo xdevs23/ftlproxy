@@ -55,13 +55,23 @@ impl Region {
         .union(VhostUserProtocolFeatures::SHMEM)
         .union(VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS);
 
-    pub fn new(size: NonZeroU64, page: NonZeroU64, log: Arc<Log>) -> Region {
+    pub fn new(
+        size: NonZeroU64,
+        page: NonZeroU64,
+        huge_page: Option<NonZeroU64>,
+        log: Arc<Log>,
+    ) -> Region {
+        let huge_page = huge_page.filter(|huge_page| {
+            huge_page.get() > page.get()
+                && huge_page.get().is_multiple_of(page.get())
+                && huge_page.get().is_power_of_two()
+        });
         Region {
             size: size.get(),
             page,
             frontend: Mutex::new(None),
             log,
-            state: Guarded::new(State::new(size.get())),
+            state: Guarded::new(State::new(size.get(), huge_page)),
         }
     }
 

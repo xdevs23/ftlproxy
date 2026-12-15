@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 pub(crate) struct FreeRanges {
     size: u64,
@@ -25,11 +26,39 @@ impl FreeRanges {
         Some(offset)
     }
 
+    pub(crate) fn first_fit_aligned(&self, len: u64, align: NonZeroU64) -> Option<u64> {
+        self.by_offset.iter().find_map(|(&start, &free)| {
+            let aligned = start.checked_next_multiple_of(align.get())?;
+            let needed = (aligned - start).checked_add(len)?;
+            (needed <= free).then_some(aligned)
+        })
+    }
+
     pub(crate) fn take(&mut self, offset: u64, len: u64) {
-        let free = self.by_offset.remove(&offset).filter(|&free| free >= len);
-        let free = free.expect("a range is taken from the start of a free range that fits it");
-        if free > len {
-            let _no_free_range_starts_within_one = self.by_offset.insert(offset + len, free - len);
+        let (&start, &free) = self
+            .by_offset
+            .range(..=offset)
+            .next_back()
+            .expect("a taken range lies within a free range");
+        let end = offset
+            .checked_add(len)
+            .expect("a taken range ends within u64");
+        let range_end = start
+            .checked_add(free)
+            .expect("a free range ends within u64");
+        assert!(
+            end <= range_end,
+            "a taken range fits inside the free range that contains its start"
+        );
+        let removed = self.by_offset.remove(&start);
+        assert_eq!(removed, Some(free));
+        if offset > start {
+            let previous = self.by_offset.insert(start, offset - start);
+            assert!(previous.is_none());
+        }
+        if end < range_end {
+            let previous = self.by_offset.insert(end, range_end - end);
+            assert!(previous.is_none());
         }
     }
 

@@ -317,8 +317,20 @@ impl State {
 ///
 /// Panics if `size` is zero.
 pub fn region(size: u64, page: NonZeroU64, log: &Arc<Log>) -> (Arc<Region>, Arc<Fake>) {
+    region_with_huge_page(size, page, None, log)
+}
+
+/// # Panics
+///
+/// Panics if `size` is zero.
+pub fn region_with_huge_page(
+    size: u64,
+    page: NonZeroU64,
+    huge_page: Option<NonZeroU64>,
+    log: &Arc<Log>,
+) -> (Arc<Region>, Arc<Fake>) {
     let size = size.try_into().unwrap();
-    let region = Arc::new(Region::new(size, page, log.clone()));
+    let region = Arc::new(Region::new(size, page, huge_page, log.clone()));
     let fake = Arc::new(Fake::default());
     fake.region.set(Arc::downgrade(&region)).unwrap();
     region.connect(fake.clone());

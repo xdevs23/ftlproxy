@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ftlproxy_wire::{SessionId, SessionObject};
@@ -16,6 +17,7 @@ pub(crate) struct State {
     generation: u64,
     device_reset_generation: u64,
     free: FreeRanges,
+    huge_page: Option<NonZeroU64>,
     mappings: HashMap<SessionObject, Mapping>,
     retained: Vec<Retained>,
     sessions: HashMap<SessionId, SessionId>,
@@ -134,11 +136,12 @@ impl Counts {
 }
 
 impl State {
-    pub(crate) fn new(size: u64) -> State {
+    pub(crate) fn new(size: u64, huge_page: Option<NonZeroU64>) -> State {
         State {
             generation: 0,
             device_reset_generation: 0,
             free: FreeRanges::new(size),
+            huge_page,
             mappings: HashMap::new(),
             retained: Vec::new(),
             sessions: HashMap::new(),
@@ -270,9 +273,19 @@ impl State {
         if self.sources().any(|known| known == source) || self.table.contains(source) {
             return MapStep::StillMapped;
         }
-        match self.free.first_fit(len) {
+        match self.fit(len) {
             Some(offset) => MapStep::Claim(offset),
             None => MapStep::MakeRoom,
+        }
+    }
+
+    fn fit(&self, len: u64) -> Option<u64> {
+        match self.huge_page {
+            Some(align) if len >= align.get() => self
+                .free
+                .first_fit_aligned(len, align)
+                .or_else(|| self.free.first_fit(len)),
+            _ => self.free.first_fit(len),
         }
     }
 

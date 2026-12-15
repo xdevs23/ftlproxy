@@ -32,9 +32,17 @@ impl Setup {
     }
 
     pub(crate) fn with_page(size: u64, page: NonZeroU64) -> Setup {
+        Setup::with_huge_page(size, page, None)
+    }
+
+    pub(crate) fn with_huge_page(
+        size: u64,
+        page: NonZeroU64,
+        huge_page: Option<NonZeroU64>,
+    ) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let log = LogFile::create(dir.path(), "test-region").unwrap();
-        let (region, fake) = fake::region(size, page, log.log());
+        let (region, fake) = fake::region_with_huge_page(size, page, huge_page, log.log());
         Setup {
             region,
             fake,

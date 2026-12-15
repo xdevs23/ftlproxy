@@ -608,3 +608,60 @@ fn completing_a_mapping_wakes_a_map_that_waits_for_room() {
     ];
     assert_eq!(setup.fake.seen(), made_room);
 }
+
+#[test]
+fn huge_mapping_aligns_to_huge_page_and_small_mappings_fill_prefix_gap() {
+    let huge = LARGE.get();
+    let setup = Setup::with_huge_page(3 * huge, PAGE, Some(LARGE));
+    let files: [File; 4] = files();
+    assert_eq!(setup.map(object(1, 1), &files[0], PAGE.get()), Ok(0));
+    assert_eq!(setup.map(object(1, 2), &files[1], huge), Ok(huge));
+    assert_eq!(
+        setup.map(object(1, 3), &files[2], PAGE.get()),
+        Ok(PAGE.get())
+    );
+    assert_eq!(
+        setup.map(object(1, 4), &files[3], 2 * PAGE.get()),
+        Ok(2 * PAGE.get())
+    );
+    let mapped = [
+        Seen::Map(0, PAGE.get()),
+        Seen::Map(huge, huge),
+        Seen::Map(PAGE.get(), PAGE.get()),
+        Seen::Map(2 * PAGE.get(), 2 * PAGE.get()),
+    ];
+    assert_eq!(setup.fake.seen(), mapped);
+}
+
+#[test]
+fn huge_mapping_falls_back_to_page_aligned_gap_without_evicting() {
+    let huge = LARGE.get();
+    let setup = Setup::with_huge_page(huge + 2 * PAGE.get(), PAGE, Some(LARGE));
+    let files: [File; 2] = files();
+    assert_eq!(setup.map(object(1, 1), &files[0], PAGE.get()), Ok(0));
+    assert_eq!(setup.map(object(1, 2), &files[1], huge), Ok(PAGE.get()));
+    let mapped = [Seen::Map(0, PAGE.get()), Seen::Map(PAGE.get(), huge)];
+    assert_eq!(setup.fake.seen(), mapped);
+}
+
+#[test]
+fn invalid_huge_page_sizes_are_ignored() {
+    let non_power_of_two = NonZeroU64::new(3 * PAGE.get()).unwrap();
+    let setup = Setup::with_huge_page(8 * PAGE.get(), PAGE, Some(non_power_of_two));
+    let [first, second]: [File; 2] = files();
+    assert_eq!(setup.map(object(1, 1), &first, PAGE.get()), Ok(0));
+    assert_eq!(
+        setup.map(object(1, 2), &second, non_power_of_two.get()),
+        Ok(PAGE.get())
+    );
+
+    let odd_page = NonZeroU64::new(3).unwrap();
+    let non_multiple = NonZeroU64::new(4).unwrap();
+    let setup = Setup::with_huge_page(32, odd_page, Some(non_multiple));
+    let [third, fourth]: [File; 2] = files();
+    assert_eq!(setup.map(object(1, 1), &third, odd_page.get()), Ok(0));
+    assert_eq!(
+        setup.map(object(1, 2), &fourth, 2 * odd_page.get()),
+        Ok(odd_page.get())
+    );
+}
