@@ -29,6 +29,7 @@
               "ftlproxy-relay-launcher"
               "ftlproxy-hostd"
               "gpu-check"
+              "ultra-vm-display-test"
             ]
             ++ ftlproxy.lib.hostHarnessNames
           )
