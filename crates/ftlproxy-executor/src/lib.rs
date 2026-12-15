@@ -435,6 +435,13 @@ pub trait Session: Send {
     fn watch_timeline(&mut self, timeline: TimelineId, point: u64) -> Result<(), CallError> {
         done(&self.run(SessionRequest::WatchTimeline { timeline, point })?)
     }
+
+    /// Waits for any in-flight asynchronous binds with retained guest-memory mappings to complete.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CallError::Lost`] when waiting fails or the session is already lost.
+    fn drain_binds(&mut self) -> Result<(), CallError>;
 }
 
 fn done(reply: &SessionReply<Vec<u8>>) -> Result<(), CallError> {

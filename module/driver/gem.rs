@@ -3,7 +3,7 @@
 use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ftlproxy_core::drm::{close_object, GemCloseArgs, GEM_CLOSE};
 use ftlproxy_core::walk::{CallerMemory, Residence};
@@ -130,6 +130,7 @@ struct Object {
     homes: Pin<KBox<Mutex<ObjectHomes>>>,
     created: Option<Kept>,
     used: Arc<AtomicU64>,
+    session_lost: AtomicBool,
 }
 
 pub(crate) type ObjectHomes = Homes<HomeVec, Close>;
@@ -407,6 +408,7 @@ impl ObjectRef {
                 homes,
                 created: None,
                 used,
+                session_lost: AtomicBool::new(false),
             },
             GFP_KERNEL,
         )?;
@@ -541,7 +543,7 @@ impl ObjectRef {
         let added = object.homes.lock().add(home);
         added.map_err(|(OutOfMemory, home)| {
             object.link.unregister(home.object);
-            close(&object.link, home);
+            close(&object.link, home, false);
             Errno::ENOMEM
         })
     }
@@ -621,13 +623,19 @@ fn discard(link: &Link, kept: Kept) {
     link.cancel_close(kept.close);
 }
 
-fn close(link: &Link, home: Home<Kept>) {
+fn close(link: &Link, home: Home<Kept>, leak_pages: bool) {
     let Home {
         object: SessionObject { session, object },
         kept: Kept { close, pages, .. },
     } = home;
+    let held = if leak_pages {
+        core::mem::forget(pages);
+        None
+    } else {
+        pages
+    };
     let args = close_object(object);
-    link.send_close(close, &close_request(session, &args), pages);
+    link.send_close(close, &close_request(session, &args), held);
 }
 
 const CLOSE_LEN: usize = call_len(size_of::<GemCloseArgs>(), 0, 0);
@@ -905,6 +913,14 @@ impl RegisteredObject {
     /// # Safety
     ///
     /// As for [`RegisteredObject::begin_release`].
+    pub(crate) unsafe fn mark_lost(&self) {
+        // SAFETY: the object is valid while it is registered.
+        unsafe { self.0.as_ref().session_lost.store(true, Ordering::Release) };
+    }
+
+    /// # Safety
+    ///
+    /// As for [`RegisteredObject::begin_release`].
     pub(crate) unsafe fn zap(&self) {
         // SAFETY: the object is valid while it is registered, and so is its device.
         unsafe { sys::ftlproxy_gem_unmap_user((&raw const self.0.as_ref().gem).cast_mut()) };
@@ -917,7 +933,7 @@ unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
     // leaves the registry of its link under each of its homes and the objects of memory of the
     // caller of its file first. Its parts are read out once each, the emptied lock of its homes is
     // freed, and its memory is freed without them.
-    let (size, place, link, homes, share, created, used) = unsafe {
+    let (size, place, link, homes, share, created, used, session_lost) = unsafe {
         let empty = Homes::new(HomeVec(KVec::new()), None);
         let (homes, share) = core::mem::replace(&mut *(*object).homes.lock(), empty).into_parts();
         for home in homes.iter() {
@@ -937,7 +953,9 @@ unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
             homes: emptied,
             created,
             used,
+            session_lost,
         } = &*object;
+        let session_lost = session_lost.load(Ordering::Acquire);
         drop(ptr::read(emptied));
         let parts = (
             released.size,
@@ -947,6 +965,7 @@ unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
             share,
             ptr::read(created),
             ptr::read(used),
+            session_lost,
         );
         drop(KBox::<MaybeUninit<Object>>::from_raw(object.cast()));
         parts
@@ -959,7 +978,7 @@ unsafe extern "C" fn free(gem: *mut sys::drm_gem_object) {
         discard(&link, kept);
     }
     for home in homes.0 {
-        close(&link, home);
+        close(&link, home, session_lost);
     }
     if let Some(share) = share {
         let release = Request::ReleaseShare {

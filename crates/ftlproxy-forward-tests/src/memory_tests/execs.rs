@@ -66,7 +66,7 @@ fn a_queue_crosses_by_the_id_of_the_host_and_runs_as_its_vm_runs() {
         ..Default::default()
     };
     setup.forward(EXEC_QUEUE_DESTROY, &mut destroy).unwrap();
-    assert!(setup.file.queues.is_empty());
+    assert!(!setup.file.queues.contains_key(&queue_id(QUEUE)));
     assert_eq!(setup.file.idled, [queue_id(QUEUE)], "the work went first");
     assert_eq!(setup.file.removed, [queue_id(QUEUE)]);
 }
@@ -268,5 +268,46 @@ fn failed_exec_with_banned_queue_marks_queue_banned_synchronously() {
         setup.host.sent.len(),
         calls,
         "EXEC_QUEUE_GET_PROPERTY must observe synchronous ban with zero extra RPCs"
+    );
+}
+
+#[test]
+fn exec_reserves_host_sync_room_for_user_fence_signals_alongside_waits() {
+    let mut setup = Setup::new();
+    let vm = setup.vm(0);
+    let queue = setup.queue(vm, 1);
+
+    let pending_fence = Fence {
+        queue: queue_id(queue),
+        point: NonZeroU64::new(POINT).unwrap(),
+    };
+    assert_eq!(setup.file.pending.insert(4, pending_fence), None);
+
+    let max = usize::try_from(DRM_XE_MAX_SYNCS).unwrap();
+    let mut syncs = Vec::with_capacity(max);
+    for point in 1..u64::from(DRM_XE_MAX_SYNCS) {
+        syncs.push(sync(DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ, 0, 4, point));
+    }
+    syncs.push(sync(
+        DRM_XE_SYNC_TYPE_USER_FENCE,
+        DRM_XE_SYNC_FLAG_SIGNAL,
+        0x20_0000,
+        0x55,
+    ));
+    setup.memory.0.resize(syncs.as_bytes().len(), 0);
+
+    setup.exec(queue, 1, &syncs).unwrap();
+
+    let sent_exec = setup.host.sent.last().unwrap();
+    let args = DrmXeExec::read_from_bytes(&sent_exec.args).unwrap();
+    assert_eq!(
+        args.num_syncs,
+        DRM_XE_MAX_SYNCS - 1,
+        "host must receive at most DRM_XE_MAX_SYNCS - 1 syncs including user-fence sends"
+    );
+    assert_eq!(
+        setup.file.waited.len(),
+        1,
+        "one host-fence wait must fall back to local wait so user-fence + host signal fit"
     );
 }

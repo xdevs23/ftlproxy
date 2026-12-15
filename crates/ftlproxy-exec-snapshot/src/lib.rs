@@ -288,6 +288,11 @@ impl Session for ReplaySession {
             called: called.into_owned(),
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         }))
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }

@@ -263,12 +263,17 @@ pub(crate) fn query_queue_banned(
     }
 }
 
+struct VmEntry {
+    completion: Completion,
+    bind_queue: Option<QueueId>,
+}
+
 struct SessionState {
     node: Arc<dyn Node>,
     events: Events,
     banned: BannedQueues,
     objects: Objects,
-    vms: HashMap<SessionVm, Completion>,
+    vms: HashMap<SessionVm, VmEntry>,
     queues: Table<Queue>,
     fences: Fences,
     memory: BoundMemory,
@@ -277,7 +282,8 @@ struct SessionState {
 }
 
 struct Queue {
-    handle: u32,
+    handle: Option<u32>,
+    vm: SessionVm,
     completion: Completion,
 }
 
@@ -296,6 +302,7 @@ impl SessionState {
         let file_vm = vendor.file_vm();
         let queue_banned =
             Arc::new(move |node: &dyn Node, handle: u32| vendor.queue_banned(node, handle));
+        let lost = Arc::new(AtomicBool::new(false));
         SessionState {
             fences: Fences::new(
                 node.clone(),
@@ -303,6 +310,7 @@ impl SessionState {
                 timelines,
                 banned.clone(),
                 queue_banned,
+                lost.clone(),
             ),
             events,
             banned,
@@ -310,11 +318,19 @@ impl SessionState {
             memory: BoundMemory::new(vendor, node.clone()),
             node,
             vms: file_vm
-                .map(|completion| (SessionVm::OfFile, completion))
+                .map(|completion| {
+                    (
+                        SessionVm::OfFile,
+                        VmEntry {
+                            completion,
+                            bind_queue: None,
+                        },
+                    )
+                })
                 .into_iter()
                 .collect(),
             queues: Table::default(),
-            lost: Arc::new(AtomicBool::new(false)),
+            lost,
             page,
         }
     }
@@ -324,39 +340,94 @@ impl SessionState {
     }
 
     fn queue_handle(&self, queue: QueueId) -> Result<u32, Errno> {
-        Ok(self.queues.get(queue.get())?.handle)
+        self.queues.get(queue.get())?.handle.ok_or(Errno::ENOENT)
     }
 
     fn signals_timeline(&self, queue: QueueId) -> Result<bool, Errno> {
         Ok(self.queues.get(queue.get())?.completion == Completion::Syncobj)
     }
 
-    fn add_vm(&mut self, vm: VmId, completion: Completion) {
-        let _none_for_a_new_vm = self.vms.insert(SessionVm::Created(vm), completion);
+    fn vm_completion(&self, vm: VmRef) -> Option<Completion> {
+        vm.session_vm()
+            .and_then(|vm| self.vms.get(&vm))
+            .map(|entry| entry.completion)
     }
 
-    fn has_vm(&self, vm: VmRef) -> bool {
-        vm.session_vm().is_some_and(|vm| self.vms.contains_key(&vm))
+    fn vm_bind_queue(&self, vm: SessionVm) -> Result<QueueId, Errno> {
+        self.vms
+            .get(&vm)
+            .and_then(|entry| entry.bind_queue)
+            .ok_or(Errno::EINVAL)
     }
 
-    fn close_vm(&mut self, vm: VmId) {
+    fn add_vm(&mut self, vm: VmId, completion: Completion) -> Result<Option<QueueId>, Errno> {
+        let session_vm = SessionVm::Created(vm);
+        let bind_queue = match completion {
+            Completion::Syncobj => Some(QueueId(self.queues.insert(Queue {
+                handle: None,
+                vm: session_vm,
+                completion,
+            })?)),
+            Completion::UserFence => None,
+        };
+        let replaced = self.vms.insert(
+            session_vm,
+            VmEntry {
+                completion,
+                bind_queue,
+            },
+        );
+        debug_assert!(replaced.is_none());
+        Ok(bind_queue)
+    }
+
+    fn close_vm(&mut self, vm: VmId) -> Result<(), Errno> {
         let vm = SessionVm::Created(vm);
-        let _closed_vm = self.vms.remove(&vm);
+        let entry = self.vms.remove(&vm);
+        let bind_queue = entry.and_then(|entry| entry.bind_queue);
+        let vm_queues: Vec<QueueId> = self
+            .queues
+            .iter()
+            .filter_map(|(id, queue)| (queue.vm == vm).then(|| QueueId::new(id)).flatten())
+            .collect();
+        for queue in vm_queues {
+            let drained = if Some(queue) == bind_queue {
+                let removed = self.queues.remove(queue.get());
+                debug_assert!(removed.is_some());
+                self.fences.remove(queue)
+            } else {
+                self.fences.drain(queue)
+            };
+            if let Err(errno) = drained {
+                self.mark_lost();
+                return Err(errno);
+            }
+        }
         self.memory.release_vm(vm);
+        Ok(())
     }
 
     fn add_queue(&mut self, handle: u32, vm: VmRef) -> Result<QueueId, Errno> {
         let vm = vm.session_vm().ok_or(Errno::EIO)?;
-        let completion = *self.vms.get(&vm).ok_or(Errno::EIO)?;
-        let id = QueueId(self.queues.insert(Queue { handle, completion })?);
+        let completion = self.vms.get(&vm).ok_or(Errno::EIO)?.completion;
+        let id = QueueId(self.queues.insert(Queue {
+            handle: Some(handle),
+            vm,
+            completion,
+        })?);
         self.banned.register(id);
         Ok(id)
     }
 
     fn close_queue(&mut self, queue: QueueId) -> Result<(), Errno> {
-        let _closed_queue = self.queues.remove(queue.get());
+        let removed = self.queues.remove(queue.get());
+        debug_assert!(removed.is_some());
+        if let Err(errno) = self.fences.remove(queue) {
+            self.mark_lost();
+            return Err(errno);
+        }
         self.banned.remove(queue);
-        self.fences.remove(queue)
+        Ok(())
     }
 
     fn export(&self, object: ObjectId, exports: &Exports) -> Result<ExportId, Errno> {
@@ -513,6 +584,17 @@ impl<V: HostVendorDriver> Session for LocalSession<V> {
             self.state.mark_lost();
         }
         outcome
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        if self.state.fences.wait_retained(None).is_err() {
+            self.state.mark_lost();
+            return Err(CallError::Lost);
+        }
+        Ok(())
     }
 }
 

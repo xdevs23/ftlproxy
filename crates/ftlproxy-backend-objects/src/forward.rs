@@ -191,6 +191,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             },
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         })
     }
 
@@ -259,6 +260,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         args: &[u8],
         id: ObjectId,
     ) -> Result<Executed<Vec<u8>>, CallFailure> {
+        session.drain_binds()?;
         for (vm, range) in self.usage.every_mapping_of(id) {
             session
                 .in_process()
@@ -275,6 +277,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             },
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         })
     }
 

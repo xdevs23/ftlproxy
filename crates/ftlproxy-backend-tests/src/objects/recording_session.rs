@@ -92,14 +92,14 @@ impl Session for RecordingSession {
                         });
                     }
                 }
-                let called = Called {
-                    result: Ok(Vec::new()),
-                    args,
-                };
                 Ok(SessionReply::Executed(Executed {
-                    called,
+                    called: Called {
+                        result: Ok(Vec::new()),
+                        args,
+                    },
                     fence,
                     banned_queue: None,
+                    bind_queue: None,
                 }))
             }
             SessionRequest::Write(changes) => {
@@ -162,6 +162,10 @@ impl Session for RecordingSession {
             | SessionRequest::SignalTimeline { .. }
             | SessionRequest::WatchTimeline { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
         }
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }
 

@@ -38,7 +38,7 @@ use ftlproxy_core::rewrite::{Bracket, ClockId};
 use ftlproxy_core::walk::{CallerMemory, MemoryObject, Residence};
 use ftlproxy_walk::Reported;
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{Executed, Fence};
+use ftlproxy_wire::session::{Executed, Fence, QueueId, SessionVm};
 use ftlproxy_wire::{Buffer, Call, Called, Errno, Reply, Request, SessionId, called_len};
 use zerocopy::IntoBytes;
 
@@ -157,8 +157,8 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
     let mut pages = B::default();
     match intents.new {
         Some(New::Object(new)) => file.allocate(new, &mut pages)?,
-        Some(New::Queue) => file.reserve_queue()?,
-        Some(New::Vm) | None => {}
+        Some(New::Queue | New::Vm) => file.reserve_queue()?,
+        None => {}
     }
     if intents.signals_point {
         file.reserve_proxy()?;
@@ -178,8 +178,17 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         None => None,
     };
     let session = backend.session()?;
-    if let Some(queue) = intents.closed_queue {
+    if let Some(queue) = intents.closed_queue
+        && file.queue(queue).is_ok()
+    {
         file.idle(queue)?;
+    }
+    if let Some(vm) = intents.closed_vm {
+        let bind_queue =
+            file.vms(|vms| vms.get(SessionVm::Created(vm)).and_then(|vm| vm.bind_queue));
+        if let Some(queue) = bind_queue {
+            file.idle(queue)?;
+        }
     }
     let before = read(facts, clock)?;
     let call = Call {
@@ -198,6 +207,7 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         called,
         fence,
         banned_queue,
+        bind_queue,
     } = match reply {
         Reply::Called(executed) => executed,
         Reply::Failed(errno) => return Err(errno),
@@ -210,28 +220,29 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         file.ban_queue(queue);
     }
 
-    let wrote = called.result.is_ok() && intents.user_fence.is_some();
     let returned = Returned {
         called,
         session,
         fence,
+        bind_queue,
         intents,
         rewrite,
         bracket,
         sent_args: &sent,
         segments: &mut segments,
     };
-    let result = finish(driver, file, memory, facts, nr, args, returned);
+    let wrote = finish(driver, file, memory, facts, nr, args, returned)?;
     if wrote {
         backend.wake();
     }
-    result
+    Ok(())
 }
 
 struct Returned<'r> {
     called: Called<&'r mut [u8]>,
     session: SessionId,
     fence: Option<Fence>,
+    bind_queue: Option<QueueId>,
     intents: Intents,
     rewrite: Option<&'static Rewrite>,
     bracket: Option<Bracket>,
@@ -247,11 +258,12 @@ fn finish<D: Driver, F: File, M: UserMemory>(
     nr: u32,
     args: &mut [u8],
     returned: Returned<'_>,
-) -> Result<(), Errno> {
+) -> Result<bool, Errno> {
     let Returned {
         mut called,
         session,
         fence,
+        bind_queue,
         intents,
         rewrite,
         bracket,
@@ -259,17 +271,6 @@ fn finish<D: Driver, F: File, M: UserMemory>(
         segments,
     } = returned;
     let mut result = called.result.as_deref_mut().ok();
-    if result.is_some() {
-        let submitted = match fence {
-            Some(fence) => Submitted::Running { session, fence },
-            None if intents.signals_point => return Err(Errno::EIO),
-            None => Submitted::Done,
-        };
-        if let Some(UserFence { addr, value }) = intents.user_fence {
-            let _unmapped = memory.write(addr, value.as_bytes());
-        }
-        file.signal_all(submitted)?;
-    }
     if let (Some(rewrite), Some(result)) = (rewrite, result.as_deref_mut()) {
         rewrite::apply(rewrite, result, facts, bracket)?;
     }
@@ -286,11 +287,26 @@ fn finish<D: Driver, F: File, M: UserMemory>(
         called.args,
         result,
         segments,
-    );
+    )
+    .with_bind_queue(bind_queue);
     unmarshal
         .walk(args, &mut unmarshaller)
         .map_err(|error| error.or_size(Errno::EIO))?;
-    called.result.map(|_| ())
+    called.result.map(|_| ())?;
+    let submitted = match fence {
+        Some(fence) => Submitted::Running { session, fence },
+        None if intents.signals_point => return Err(Errno::EIO),
+        None => Submitted::Done,
+    };
+    file.signal_all(submitted)?;
+    let mut wrote = false;
+    if let Some(UserFence { addr, value }) = intents.user_fence {
+        if let Some(fence) = fence {
+            file.wait_fence(fence)?;
+        }
+        wrote = memory.write(addr, value.as_bytes()).is_ok();
+    }
+    Ok(wrote)
 }
 
 fn reserve<V: VmMap>(vms: &mut V, intents: &Intents) -> Result<(), Errno> {

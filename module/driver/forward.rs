@@ -557,9 +557,22 @@ impl ftlproxy_guest::File for Names<'_> {
         Ok(())
     }
 
+    fn add_bind_queue(&mut self, id: QueueId) -> Result<(), Errno> {
+        let (room, session) = self.queue.take().zip(self.session()).ok_or(Errno::EIO)?;
+        self.forwarder.link.add_bind_queue(session, id, room);
+        Ok(())
+    }
+
     fn idle(&mut self, queue: QueueId) -> Result<(), Errno> {
         match self.session() {
             Some(session) => self.forwarder.link.wait_idle(session, queue),
+            None => Ok(()),
+        }
+    }
+
+    fn wait_fence(&mut self, fence: Fence) -> Result<(), Errno> {
+        match self.session() {
+            Some(session) => self.forwarder.link.wait_point(session, fence),
             None => Ok(()),
         }
     }
@@ -697,6 +710,7 @@ impl VmMap for Vms {
             vm,
             Vm {
                 completion,
+                bind_queue: None,
                 bindings,
             },
         ));

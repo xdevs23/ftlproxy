@@ -81,6 +81,10 @@ pub enum SubmittedWork {
 
 /// The walk of the sync entries of a submission, through which a host adds signals of its own.
 pub trait Syncs: Walk {
+    /// Maximum number of sync entries the guest may forward to the host before leaving room for
+    /// the host's own appended signal entry, if the driver imposes a fixed limit.
+    const MAX_HOST_SYNCS: Option<u32> = None;
+
     /// The entry that makes the submission signal `signal` when it completes.
     fn signal(signal: Signal) -> Self::Struct;
 

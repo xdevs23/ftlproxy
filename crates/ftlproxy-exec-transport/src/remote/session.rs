@@ -109,6 +109,10 @@ impl Session for RemoteSession {
             Err(Unanswered) => Err(CallError::Lost),
         }
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
+    }
 }
 
 impl Drop for RemoteSession {

@@ -153,6 +153,10 @@ impl<S: Session + ?Sized, R: HostVendor> Session for PolicedSession<S, R> {
             ))),
         }
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        self.inner.drain_binds()
+    }
 }
 
 impl<S: InProcessSession + ?Sized, R> InProcess for PolicedSession<S, R> {
@@ -303,6 +307,7 @@ mod tests {
                         },
                         fence: None,
                         banned_queue: None,
+                        bind_queue: None,
                     })
                 },
                 Some(Arc::new(move |_| {
@@ -311,6 +316,10 @@ mod tests {
                 })),
                 None,
             )))
+        }
+
+        fn drain_binds(&mut self) -> Result<(), CallError> {
+            Ok(())
         }
     }
 

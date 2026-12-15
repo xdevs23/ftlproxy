@@ -72,12 +72,15 @@ pub(crate) struct State {
     pub(crate) submitted: Vec<(u32, u64)>,
     pub(crate) waited: Vec<(u32, u64)>,
     pub(crate) eventfds: usize,
+    pub(crate) eventfd_fails: Option<Errno>,
     pub(crate) exec_fails: Option<Errno>,
     pub(crate) bind_fails: Option<Errno>,
     pub(crate) skip_binds: usize,
     pub(crate) query_fails: Option<Errno>,
     pub(crate) waits: Vec<u32>,
     pub(crate) wait_fails: Vec<Errno>,
+    pub(crate) timeline_waits: Vec<(u32, u64)>,
+    pub(crate) timeline_wait_fails: Option<Errno>,
     queue_vms: HashMap<u32, u32>,
     pub(crate) copy_queues: Vec<u32>,
     vm_ranges: Vec<VmRange>,
@@ -225,6 +228,7 @@ impl FakeNode {
         for (handle, point) in submitted {
             state.signal_syncobj(handle, point);
         }
+        self.shared.changed.notify_all();
     }
 
     pub(crate) fn signal_syncobj_fd(&self, fd: BorrowedFd<'_>, point: u64) {
@@ -232,6 +236,19 @@ impl FakeNode {
         let key = DmaBuf::of(fd);
         let root = *state.syncobj_fds.get(&key).expect("an exported syncobj fd");
         state.signal_syncobj(root, point);
+        self.shared.changed.notify_all();
+    }
+
+    pub(crate) fn signal_point(&self, handle: u32, point: u64) {
+        self.state().signal_syncobj(handle, point);
+        self.shared.changed.notify_all();
+    }
+
+    pub(crate) fn wait_for_timeline_wait(&self, count: usize) {
+        let mut state = self.state();
+        while state.timeline_waits.len() < count {
+            state = self.shared.changed.wait(state).unwrap();
+        }
     }
 
     pub(crate) fn query_syncobj_fd(&self, fd: BorrowedFd<'_>) -> (u64, bool) {
@@ -407,15 +424,29 @@ impl State {
         }
         // SAFETY: the caller vouches for the pointer.
         for sync in unsafe { structs::<DrmXeSync>(bind.syncs, bind.num_syncs) } {
-            assert_eq!(
-                sync.type_, DRM_XE_SYNC_TYPE_USER_FENCE,
-                "a bind syncs by user fences"
-            );
-            let [addr] = sync.anon_1.bindgen_union_field;
-            // SAFETY: the user fence of a bind is one of the host, which it accesses as an
-            // atomic.
-            unsafe { fence(addr) }.store(sync.timeline_value, Ordering::SeqCst);
-            self.bind_fences += 1;
+            match sync.type_ {
+                DRM_XE_SYNC_TYPE_USER_FENCE => {
+                    let [addr] = sync.anon_1.bindgen_union_field;
+                    // SAFETY: the user fence of a bind is one of the host, which it accesses as an
+                    // atomic.
+                    unsafe { fence(addr) }.store(sync.timeline_value, Ordering::SeqCst);
+                    self.bind_fences += 1;
+                }
+                DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ => {
+                    let (handle, signals) = syncobj(&sync);
+                    self.syncobjs
+                        .contains_key(&handle)
+                        .then_some(())
+                        .ok_or(Errno::ENOENT)?;
+                    let points = if signals {
+                        &mut self.submitted
+                    } else {
+                        &mut self.waited
+                    };
+                    points.push((handle, sync.timeline_value));
+                }
+                other => panic!("a bind with a sync entry of type {other}"),
+            }
         }
         Ok(())
     }
@@ -604,6 +635,9 @@ impl State {
     }
 
     fn eventfd(&mut self, wait: &DrmSyncobjEventfd) -> Result<(), Errno> {
+        if let Some(errno) = self.eventfd_fails {
+            return Err(errno);
+        }
         // SAFETY: the eventfd of the struct is open for as long as the ioctl runs.
         let eventfd = unsafe { BorrowedFd::borrow_raw(wait.fd) };
         let eventfd = rustix::io::fcntl_dupfd_cloexec(eventfd, 0).unwrap();
@@ -753,10 +787,21 @@ impl FakeNode {
                 let handles = unsafe { structs::<u32>(wait.handles, wait.count_handles) };
                 // SAFETY: the caller vouches that the struct points to `count_handles` points.
                 let points = unsafe { structs::<u64>(wait.points, wait.count_handles) };
-                let state = self.state();
-                for (handle, point) in handles.iter().zip(points) {
-                    let syncobj = state.syncobjs.get(handle).ok_or(Errno::ENOENT)?;
-                    assert!(syncobj.signalled >= point, "a wait for a point that waits");
+                let mut state = self.state();
+                for (&handle, point) in handles.iter().zip(points) {
+                    state.timeline_waits.push((handle, point));
+                    self.shared.changed.notify_all();
+                    loop {
+                        if let Some(errno) = state.timeline_wait_fails {
+                            return Err(errno);
+                        }
+                        let root = state.resolve_syncobj(handle)?;
+                        let signalled = state.syncobjs.get(&root).ok_or(Errno::ENOENT)?.signalled;
+                        if signalled >= point {
+                            break;
+                        }
+                        state = self.shared.changed.wait(state).unwrap();
+                    }
                 }
                 Ok(())
             }
@@ -828,6 +873,7 @@ impl FakeNode {
                 let mut state = self.state();
                 let root = state.resolve_syncobj(handle)?;
                 state.signal_syncobj(root, 0);
+                self.shared.changed.notify_all();
                 Ok(())
             }
             DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => {
@@ -841,6 +887,7 @@ impl FakeNode {
                 let mut state = self.state();
                 let root = state.resolve_syncobj(handle)?;
                 state.signal_syncobj(root, point);
+                self.shared.changed.notify_all();
                 Ok(())
             }
             DRM_IOCTL_SYNCOBJ_EVENTFD => {

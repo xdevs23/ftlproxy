@@ -288,6 +288,7 @@ impl Session for DisplayFakeSession {
                     },
                     fence: None,
                     banned_queue: None,
+                    bind_queue: None,
                 }))
             }
             SessionRequest::Write(changes) => {
@@ -338,6 +339,10 @@ impl Session for DisplayFakeSession {
             }
             _ => Err(Errno::EOPNOTSUPP.into()),
         }
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }
 

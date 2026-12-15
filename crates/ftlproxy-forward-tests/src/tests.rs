@@ -159,6 +159,7 @@ impl Backend for Host {
             called,
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         };
         Reply::Called(executed).encode(id, &mut self.reply).unwrap();
         assert!(
@@ -238,6 +239,7 @@ impl<O: Clone + PartialEq> VmMap for Vms<O> {
         let bindings = Bindings::new(Vec::new());
         let record = Vm {
             completion,
+            bind_queue: None,
             bindings,
         };
         assert!(self.0.insert(vm, record).is_none(), "{vm:?} is new");
@@ -336,8 +338,16 @@ impl File for Empty {
         unreachable!("a query creates no queue")
     }
 
+    fn add_bind_queue(&mut self, _: QueueId) -> Result<(), Errno> {
+        unreachable!("a query creates no VM")
+    }
+
     fn idle(&mut self, _: QueueId) -> Result<(), Errno> {
         unreachable!("a query destroys no queue")
+    }
+
+    fn wait_fence(&mut self, _: Fence) -> Result<(), Errno> {
+        unreachable!("a query waits for no fence")
     }
 
     fn remove_queue(&mut self, _: QueueId) {

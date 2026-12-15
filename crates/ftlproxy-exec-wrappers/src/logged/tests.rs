@@ -91,9 +91,14 @@ impl Session for DeferredStubSession {
                 },
                 fence: None,
                 banned_queue: None,
+                bind_queue: None,
             },
             bind: DeferredBind::new(move || result),
         })
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }
 
@@ -223,12 +228,17 @@ impl Session for ConcurrentStubSession {
                     },
                     fence: None,
                     banned_queue: None,
+                    bind_queue: None,
                 }),
                 ConcurrentStubOutcome::Refused(errno) => Err(CallError::Refused(errno)),
             },
             None,
             None,
         )))
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }
 

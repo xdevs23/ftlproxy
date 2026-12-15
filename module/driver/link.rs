@@ -9,11 +9,11 @@ use ftlproxy_guest::session::{Liveness, SessionMap, Sessions};
 use ftlproxy_guest::share;
 use ftlproxy_guest::wait::{List, WatchRecord, WatchState, Watches};
 use ftlproxy_guest::Wait;
-use ftlproxy_wire::session::{Fence, QueueId, WatchId};
+use ftlproxy_wire::session::{Executed, Fence, QueueId, WatchId};
 use ftlproxy_wire::{
-    Buffer, DisplayToken, Errno, Event, Loss, OutOfMemory, Reply, Request, RequestId, SessionId,
-    SessionObject, ShareId, CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN,
-    REPLY_LEN, SHM_ID,
+    Buffer, Called, DisplayToken, Errno, Event, Loss, OutOfMemory, Reply, Request, RequestId,
+    SessionId, SessionObject, ShareId, CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN,
+    OBJECT_REQUEST_LEN, REPLY_LEN, SHM_ID,
 };
 use kernel::alloc::KVVec;
 use kernel::device::Device;
@@ -57,6 +57,9 @@ pub(crate) struct Link {
     #[pin]
     events: CondVar,
     #[pin]
+    events_wq: Opaque<sys::wait_queue_head>,
+    events_seq: AtomicU64,
+    #[pin]
     faults_done: CondVar,
     #[pin]
     resumed: Opaque<sys::wait_queue_head>,
@@ -93,8 +96,13 @@ struct State {
     ended: u64,
 }
 
+enum QueueKind {
+    User(WalkQueue),
+    VmBind,
+}
+
 pub(crate) struct SessionQueue {
-    queue: WalkQueue,
+    kind: QueueKind,
     track: Track,
     banned: bool,
 }
@@ -258,6 +266,9 @@ impl Link {
                 }),
                 room <- new_condvar!(),
                 events <- new_condvar!(),
+                // SAFETY: the shim initializes the queue it is passed.
+                events_wq <- Opaque::ffi_init(|slot| unsafe { sys::ftlproxy_init_wait_queue(slot) }),
+                events_seq: AtomicU64::new(0),
                 faults_done <- new_condvar!(),
                 // SAFETY: the shim initializes the queue it is passed.
                 resumed <- Opaque::ffi_init(|slot| unsafe { sys::ftlproxy_init_wait_queue(slot) }),
@@ -318,7 +329,7 @@ impl Link {
         guard.woken = guard.woken.wrapping_add(1);
         drop(guard);
         self.room.notify_all();
-        self.events.notify_all();
+        self.notify_events();
         // SAFETY: the work is valid as long as the link.
         unsafe { sys::flush_work(Work::raw_get(&self.work)) };
     }
@@ -506,20 +517,31 @@ impl Link {
         state.woken = state.woken.wrapping_add(1);
         self.close(&mut state, session);
         drop(state);
-        self.events.notify_all();
+        self.notify_events();
     }
 
     pub(crate) fn queue(&self, session: SessionId, queue: QueueId) -> Option<WalkQueue> {
         let state = self.state.lock();
-        let found = state.session_queues.get(&(session, queue));
-        found.map(|found| found.queue)
+        match state.session_queues.get(&(session, queue)) {
+            Some(SessionQueue {
+                kind: QueueKind::User(queue),
+                ..
+            }) => Some(*queue),
+            _ => None,
+        }
     }
 
     pub(crate) fn queue_banned(&self, session: SessionId, queue: QueueId) -> Result<bool, Errno> {
         let state = self.state.lock();
         state.sessions.check(session)?;
-        let found = state.session_queues.get(&(session, queue));
-        found.map(|found| found.banned).ok_or(Errno::ENOENT)
+        match state.session_queues.get(&(session, queue)) {
+            Some(SessionQueue {
+                kind: QueueKind::User(_),
+                banned,
+                ..
+            }) => Ok(*banned),
+            _ => Err(Errno::ENOENT),
+        }
     }
 
     pub(crate) fn ban_queue(&self, session: SessionId, queue: QueueId) {
@@ -533,13 +555,21 @@ impl Link {
         queue: WalkQueue,
         room: QueueRoom,
     ) {
+        self.insert_queue(session, id, QueueKind::User(queue), room);
+    }
+
+    pub(crate) fn add_bind_queue(&self, session: SessionId, id: QueueId, room: QueueRoom) {
+        self.insert_queue(session, id, QueueKind::VmBind, room);
+    }
+
+    fn insert_queue(&self, session: SessionId, id: QueueId, kind: QueueKind, room: QueueRoom) {
         let mut state = self.state.lock();
         let mut track = Track::new();
         if state.sessions.check(session).is_err() {
             track.end(Errno::ECANCELED);
         }
         let added = SessionQueue {
-            queue,
+            kind,
             track,
             banned: false,
         };
@@ -552,6 +582,7 @@ impl Link {
         let removed = self.state.lock().session_queues.remove(&(session, queue));
         if let Some(mut removed) = removed {
             removed.track.end(Errno::ECANCELED);
+            self.notify_events();
         }
     }
 
@@ -615,6 +646,28 @@ impl Link {
         Ok(())
     }
 
+    pub(crate) fn wait_point(&self, session: SessionId, fence: Fence) -> Result<(), Errno> {
+        loop {
+            let seen = self.events_seq.load(Ordering::Acquire);
+            let pending = {
+                let state = self.state.lock();
+                let found = state.session_queues.get(&(session, fence.queue));
+                found.is_some_and(|found| found.track.signals(fence.point.get()).is_none())
+            };
+            if !pending {
+                return Ok(());
+            }
+            // SAFETY: the wait queue and sequence counter are valid as long as the link, and the
+            // counter advances before the wait queue is woken.
+            let waited = unsafe {
+                sys::ftlproxy_wait_changed(self.events_wq.get(), self.events_seq.as_ptr(), seen)
+            };
+            if waited != 0 {
+                return Err(Errno::EINTR);
+            }
+        }
+    }
+
     pub(crate) fn start_watch(&self, session: SessionId) -> Result<WatchId, Errno> {
         let mut cancel = self
             .prepare_detached(CANCEL_WATCH_LEN, REPLY_LEN)
@@ -663,7 +716,14 @@ impl Link {
         let mut state = self.state.lock();
         state.woken = state.woken.wrapping_add(1);
         drop(state);
+        self.notify_events();
+    }
+
+    fn notify_events(&self) {
+        self.events_seq.fetch_add(1, Ordering::Release);
         self.events.notify_all();
+        // SAFETY: the wait queue is valid as long as the link.
+        unsafe { sys::ftlproxy_wake_all(self.events_wq.get()) };
     }
 
     pub(crate) fn woken(&self) -> u64 {
@@ -915,12 +975,22 @@ impl Link {
         state.sessions.apply(loss);
         match *loss {
             Loss::Session { session, .. } => {
+                for (object, registered) in state.objects.iter() {
+                    if object.session == session {
+                        // SAFETY: the object is registered, and the link is locked.
+                        unsafe { registered.object.mark_lost() };
+                    }
+                }
                 self.unmap_objects(state, |object| object.session == session);
                 state.end(|ended| ended == session);
                 state.display_watches.cancel_session(session);
                 self.resume(state, session);
             }
             Loss::Device => {
+                for registered in state.objects.values() {
+                    // SAFETY: the object is registered, and the link is locked.
+                    unsafe { registered.object.mark_lost() };
+                }
                 self.unmap_objects(state, |_| true);
                 state.end(|_| true);
                 state.display_watches.cancel_all();
@@ -1079,10 +1149,30 @@ impl Link {
             let Some((mut request, written)) = returned else {
                 break;
             };
-            let held = request.held.take();
+            let held = request.held.take().map(|held| {
+                let id = request.id;
+                let release = usize::try_from(written).ok().is_some_and(|len| {
+                    request.reply.get_mut(..len).is_some_and(|frame| {
+                        matches!(
+                            Reply::decode_for(frame, id),
+                            Ok(Reply::Called(Executed {
+                                called: Called { result: Ok(_), .. },
+                                ..
+                            }) | Reply::Failed(Errno::EINVAL))
+                        )
+                    })
+                });
+                (held, release)
+            });
             self.complete(&mut guard, request, Ok(written));
             drop(guard);
-            drop(held);
+            if let Some((held, release)) = held {
+                if release {
+                    drop(held);
+                } else {
+                    core::mem::forget(held);
+                }
+            }
             completed = true;
         }
         let mut guard = self.state.lock();
@@ -1151,7 +1241,7 @@ impl Link {
             self.room.notify_all();
         }
         if events {
-            self.events.notify_all();
+            self.notify_events();
         }
     }
 

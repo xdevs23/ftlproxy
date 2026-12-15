@@ -126,6 +126,10 @@ impl<S: Session + ?Sized, R: Registry + Send> Session for LoggedSession<S, R> {
         let outcome = self.inner.call_deferred(nr, args, segments);
         self.log_deferred(nr, args, segments, started, outcome)
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        self.inner.drain_binds()
+    }
 }
 
 impl<S: InProcessSession + ?Sized, R: Registry> InProcess for LoggedSession<S, R> {

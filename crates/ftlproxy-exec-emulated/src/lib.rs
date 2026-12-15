@@ -156,6 +156,7 @@ impl<R: Registry + Send> Session for EmulatedSession<R> {
                         called,
                         fence: None,
                         banned_queue: None,
+                        bind_queue: None,
                     })),
                     None => self.replay.run(request),
                 }
@@ -184,6 +185,10 @@ impl<R: Registry + Send> Session for EmulatedSession<R> {
             | SessionRequest::WatchTimeline { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
         }
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
+    }
 }
 
 impl<R: Registry + Send> InProcess for EmulatedSession<R> {
@@ -211,6 +216,7 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
             called,
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         })
     }
 

@@ -75,10 +75,13 @@ fn an_object_in_guest_ram_is_shared_through_its_pages_alone() {
     exporter.close(object);
     assert_eq!(
         exporter.seen(),
-        [RecordedRequest::Unbind(
-            SessionVm::Created(VmId::new(exporting_vm).unwrap()),
-            0x8000..0xa000
-        )]
+        [
+            RecordedRequest::DrainBinds,
+            RecordedRequest::Unbind(
+                SessionVm::Created(VmId::new(exporting_vm).unwrap()),
+                0x8000..0xa000
+            ),
+        ]
     );
     drop(exporter);
     assert_eq!(

@@ -317,6 +317,7 @@ impl DeferredSession {
             called: Called { result, args: out },
             fence,
             banned_queue: None,
+            bind_queue: None,
         };
         match deferred_bind {
             Some(bind) => CallOutcome::DeferredBind { executed, bind },
@@ -386,6 +387,10 @@ impl Session for DeferredSession {
     fn call_deferred(&mut self, nr: u32, args: &[u8], _: &[u8]) -> Result<CallOutcome, CallError> {
         Ok(self.run_call(nr, args))
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
+    }
 }
 
 impl InProcess for DeferredSession {
@@ -418,6 +423,7 @@ impl InProcess for DeferredSession {
             },
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         };
         Ok(match deferred_bind {
             Some(bind) => CallOutcome::DeferredBind { executed, bind },
@@ -903,6 +909,7 @@ fn synchronous_vm_bind_refusal_returns_ioctl_error_without_losing_session_or_rec
             },
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         })
     ));
 

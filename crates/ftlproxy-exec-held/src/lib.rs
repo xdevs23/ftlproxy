@@ -213,4 +213,8 @@ impl<S: Session + ?Sized> Session for HeldSession<S> {
             }
         })
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        self.inner.drain_binds()
+    }
 }

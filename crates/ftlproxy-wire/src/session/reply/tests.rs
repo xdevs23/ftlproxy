@@ -9,7 +9,7 @@ use crate::{Called, Errno, HEADER_LEN, RequestId, WireError};
 #[test]
 fn session_replies_and_events_survive_encoding() {
     let fence = fence(3, 9);
-    let messages: [session::FromHost<&[u8]>; 15] = [
+    let messages: [session::FromHost<&[u8]>; 16] = [
         session::FromHost::Reply(
             RequestId(7),
             Ok(session::SessionReply::Executed(session::Executed {
@@ -19,6 +19,19 @@ fn session_replies_and_events_survive_encoding() {
                 },
                 fence: Some(fence),
                 banned_queue: None,
+                bind_queue: None,
+            })),
+        ),
+        session::FromHost::Reply(
+            RequestId(7),
+            Ok(session::SessionReply::Executed(session::Executed {
+                called: Called {
+                    result: Ok(&[][..]),
+                    args: &[6; 16],
+                },
+                fence: None,
+                banned_queue: None,
+                bind_queue: Some(fence.queue),
             })),
         ),
         session::FromHost::Reply(
@@ -30,6 +43,7 @@ fn session_replies_and_events_survive_encoding() {
                 },
                 fence: None,
                 banned_queue: None,
+                bind_queue: None,
             })),
         ),
         session::FromHost::Reply(
@@ -41,6 +55,7 @@ fn session_replies_and_events_survive_encoding() {
                 },
                 fence: None,
                 banned_queue: Some(fence.queue),
+                bind_queue: None,
             })),
         ),
         session::FromHost::Reply(RequestId(7), Ok(session::SessionReply::Bytes(&[3; 5]))),
@@ -90,12 +105,38 @@ fn a_reply_without_a_point_names_no_queue() {
             },
             fence: Some(fence(3, 1)),
             banned_queue: None,
+            bind_queue: None,
         })),
     )
     .encode(&mut frame)
     .unwrap();
     let point = HEADER_LEN + 16;
     frame[point..point + 8].fill(0);
+    assert_eq!(
+        session::FromHost::decode(&mut frame),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn an_executed_reply_with_nonzero_reserved_does_not_decode() {
+    let mut frame = Vec::new();
+    session::FromHost::Reply(
+        RequestId(2),
+        Ok(session::SessionReply::Executed(session::Executed {
+            called: Called {
+                result: Ok(&[][..]),
+                args: &[0; 8],
+            },
+            fence: None,
+            banned_queue: None,
+            bind_queue: Some(fence(4, 1).queue),
+        })),
+    )
+    .encode(&mut frame)
+    .unwrap();
+    let reserved = HEADER_LEN + 28;
+    frame[reserved] = 1;
     assert_eq!(
         session::FromHost::decode(&mut frame),
         Err(WireError::Malformed)

@@ -195,6 +195,10 @@ impl Track {
         self.timeline.idle()
     }
 
+    pub(crate) fn signals(&self, point: u64) -> Option<Result<(), Errno>> {
+        self.timeline.signals(point)
+    }
+
     pub(crate) fn complete(&mut self, point: u64) {
         self.timeline.complete(point);
         self.settle();

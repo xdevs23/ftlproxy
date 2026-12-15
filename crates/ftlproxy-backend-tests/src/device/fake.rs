@@ -235,7 +235,12 @@ impl Session for FakeSession {
             },
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         }))
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }
 

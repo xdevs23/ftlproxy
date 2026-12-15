@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,10 +17,13 @@ use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Fence, QueueId, SessionEvent, TimelineId};
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::event::{EventfdFlags, eventfd};
+use vm_memory::MmapRegion;
 
 use crate::{BannedQueues, Timelines, query_queue_banned};
 
 pub(crate) type QueueBanned = Arc<dyn Fn(&dyn Node, u32) -> Result<bool, Errno> + Send + Sync>;
+
+type RetainedMap = HashMap<QueueId, VecDeque<(u64, Vec<Arc<MmapRegion>>)>>;
 
 const MAIL: u64 = u64::MAX;
 const TIMELINE_WATCH_BASE: u64 = 1u64 << 32;
@@ -32,12 +37,15 @@ pub(crate) struct Fences {
     banned: BannedQueues,
     queue_banned: QueueBanned,
     timelines: HashMap<QueueId, Timeline>,
+    retained: Arc<Mutex<RetainedMap>>,
+    lost: Arc<AtomicBool>,
     active_watches: Arc<Mutex<HashSet<(TimelineId, u64)>>>,
     next_watch: u64,
     reporter: Option<Reporter>,
 }
 
 struct Timeline {
+    host_handle: Option<u32>,
     syncobj: u32,
     eventfd: OwnedFd,
     submitted: u64,
@@ -54,7 +62,7 @@ struct Reporter {
 enum Mail {
     Track {
         queue: QueueId,
-        host_handle: u32,
+        host_handle: Option<u32>,
         syncobj: u32,
         eventfd: OwnedFd,
     },
@@ -70,7 +78,7 @@ enum Mail {
 }
 
 struct Tracked {
-    host_handle: u32,
+    host_handle: Option<u32>,
     syncobj: u32,
     eventfd: OwnedFd,
     reported: u64,
@@ -90,6 +98,7 @@ impl Fences {
         exported_timelines: Arc<Timelines>,
         banned: BannedQueues,
         queue_banned: QueueBanned,
+        lost: Arc<AtomicBool>,
     ) -> Fences {
         Fences {
             node,
@@ -98,6 +107,8 @@ impl Fences {
             banned,
             queue_banned,
             timelines: HashMap::new(),
+            retained: Arc::default(),
+            lost,
             active_watches: Arc::default(),
             next_watch: TIMELINE_WATCH_BASE,
             reporter: None,
@@ -108,10 +119,14 @@ impl Fences {
         self.timelines.get(&queue).map(|timeline| timeline.syncobj)
     }
 
-    pub(crate) fn next(&mut self, queue: QueueId, host_handle: u32) -> Result<(u32, Fence), Errno> {
+    pub(crate) fn next(
+        &mut self,
+        queue: QueueId,
+        host_handle: Option<u32>,
+    ) -> Result<(u32, Fence), Errno> {
         if !self.timelines.contains_key(&queue) {
             let timeline = self.create(queue, host_handle)?;
-            let _none_before_the_first_point = self.timelines.insert(queue, timeline);
+            drop(self.timelines.insert(queue, timeline));
         }
         let timeline = &self.timelines[&queue];
         let point = NonZeroU64::MIN.saturating_add(timeline.submitted);
@@ -119,18 +134,122 @@ impl Fences {
     }
 
     pub(crate) fn submitted(&mut self, fence: Fence) -> Result<(), Errno> {
-        let timeline = self.timelines.get_mut(&fence.queue).ok_or(Errno::EIO)?;
-        syncobj::register_eventfd(
+        self.submitted_with_retained(fence, Vec::new())
+    }
+
+    pub(crate) fn submitted_with_retained(
+        &mut self,
+        fence: Fence,
+        regions: Vec<Arc<MmapRegion>>,
+    ) -> Result<(), Errno> {
+        let Some(timeline) = self.timelines.get_mut(&fence.queue) else {
+            mem::forget(regions);
+            return Err(Errno::EIO);
+        };
+        let point = fence.point.get();
+        let pushed = !regions.is_empty();
+        if pushed {
+            lock(&self.retained)
+                .entry(fence.queue)
+                .or_default()
+                .push_back((point, regions));
+        }
+        if let Err(errno) = syncobj::register_eventfd(
             &*self.node,
             timeline.syncobj,
-            fence.point.get(),
+            point,
             timeline.eventfd.as_fd(),
-        )?;
-        timeline.submitted = fence.point.get();
+        ) {
+            if pushed {
+                let mut map = lock(&self.retained);
+                if let Some(entries) = map.get_mut(&fence.queue) {
+                    if entries.back().is_some_and(|(entry, _)| *entry == point) {
+                        mem::forget(entries.pop_back());
+                    }
+                    if entries.is_empty() {
+                        drop(map.remove(&fence.queue));
+                    }
+                }
+            }
+            return Err(errno);
+        }
+        timeline.submitted = point;
         Ok(())
     }
 
+    pub(crate) fn wait_retained(&mut self, queue: Option<QueueId>) -> Result<(), Errno> {
+        struct WaitTarget {
+            queue: QueueId,
+            timeline: Option<(Option<u32>, u32)>,
+            max_point: u64,
+        }
+        let targets: Vec<WaitTarget> = {
+            let map = lock(&self.retained);
+            map.iter()
+                .filter(|(q, entries)| {
+                    queue.is_none_or(|target| **q == target) && !entries.is_empty()
+                })
+                .filter_map(|(&q, entries)| {
+                    let max_point = entries.iter().map(|(point, _)| *point).max()?;
+                    let timeline = self.timelines.get(&q).map(|t| (t.host_handle, t.syncobj));
+                    Some(WaitTarget {
+                        queue: q,
+                        timeline,
+                        max_point,
+                    })
+                })
+                .collect()
+        };
+        for WaitTarget {
+            queue: q,
+            timeline,
+            max_point,
+        } in targets
+        {
+            let Some((host_handle, syncobj)) = timeline else {
+                forget_retained(&self.retained, queue);
+                return Err(Errno::EIO);
+            };
+            if let Err(errno) = syncobj::wait_timeline(&*self.node, syncobj, max_point) {
+                forget_retained(&self.retained, queue);
+                return Err(errno);
+            }
+            if let Some(host_handle) = host_handle {
+                let banned = self.banned.is_banned(q)
+                    || match query_queue_banned(
+                        |node, handle| (self.queue_banned)(node, handle),
+                        &*self.node,
+                        host_handle,
+                    ) {
+                        Ok(true) => {
+                            self.banned.emit_if_open(q, &self.events);
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(_) => true,
+                    };
+                if banned {
+                    forget_retained(&self.retained, queue);
+                    return Err(Errno::EIO);
+                }
+            }
+            let released = take_retained_up_to(&self.retained, q, max_point);
+            drop(released);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain(&mut self, queue: QueueId) -> Result<(), Errno> {
+        if self.lost.load(Ordering::Acquire) {
+            forget_retained(&self.retained, Some(queue));
+            Ok(())
+        } else {
+            self.wait_retained(Some(queue))
+        }
+    }
+
     pub(crate) fn remove(&mut self, queue: QueueId) -> Result<(), Errno> {
+        self.drain(queue)?;
         if self.timelines.remove(&queue).is_none() {
             return Ok(());
         }
@@ -178,21 +297,24 @@ impl Fences {
         Ok(())
     }
 
-    pub(crate) fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) -> bool {
         let Some(Reporter {
             mail,
             wake,
             watcher_id,
+            failed,
             thread,
-            ..
         }) = self.reporter.take()
         else {
-            return;
+            return false;
         };
         self.exported_timelines.unregister_watcher(watcher_id);
         drop(mail);
         if rustix::io::write(&wake, &1u64.to_ne_bytes()).is_ok() {
             join(thread);
+            failed.try_recv().is_ok()
+        } else {
+            true
         }
     }
 
@@ -202,7 +324,7 @@ impl Fences {
             .is_some_and(|reporter| reporter.failed.try_recv() != Err(TryRecvError::Empty))
     }
 
-    fn create(&mut self, queue: QueueId, host_handle: u32) -> Result<Timeline, Errno> {
+    fn create(&mut self, queue: QueueId, host_handle: Option<u32>) -> Result<Timeline, Errno> {
         let handle = syncobj::create(&*self.node, false)?;
         let eventfd =
             eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(wire_errno)?;
@@ -216,6 +338,7 @@ impl Fences {
             eventfd: tracked,
         })?;
         Ok(Timeline {
+            host_handle,
             syncobj: handle,
             eventfd,
             submitted: 0,
@@ -249,6 +372,7 @@ impl Fences {
         let context = ReportContext {
             node: self.node.clone(),
             exported_timelines: self.exported_timelines.clone(),
+            retained: self.retained.clone(),
             active_watches: self.active_watches.clone(),
             banned: self.banned.clone(),
             queue_banned: self.queue_banned.clone(),
@@ -277,13 +401,20 @@ impl Fences {
 
 impl Drop for Fences {
     fn drop(&mut self) {
-        self.stop();
+        let reporter_failed = self.stop();
+        if reporter_failed || self.lost.load(Ordering::Acquire) {
+            forget_retained(&self.retained, None);
+        } else if self.wait_retained(None).is_err() {
+            self.lost.store(true, Ordering::Release);
+            forget_retained(&self.retained, None);
+        }
     }
 }
 
 struct ReportContext {
     node: Arc<dyn Node>,
     exported_timelines: Arc<Timelines>,
+    retained: Arc<Mutex<RetainedMap>>,
     active_watches: Arc<Mutex<HashSet<(TimelineId, u64)>>>,
     banned: BannedQueues,
     queue_banned: QueueBanned,
@@ -352,15 +483,22 @@ fn report(
                 if !timeline.banned {
                     if context.banned.is_banned(queue) {
                         timeline.banned = true;
-                    } else if query_queue_banned(
-                        |node, handle| (context.queue_banned)(node, handle),
-                        &*context.node,
-                        timeline.host_handle,
-                    )? {
+                    } else if let Some(host_handle) = timeline.host_handle
+                        && query_queue_banned(
+                            |node, handle| (context.queue_banned)(node, handle),
+                            &*context.node,
+                            host_handle,
+                        )?
+                    {
                         context.banned.emit_if_open(queue, &context.events);
                         timeline.banned = true;
                     }
                 }
+                if timeline.banned && forget_if_retained(&context.retained, queue) {
+                    return Err(Errno::EIO);
+                }
+                let released = take_retained_up_to(&context.retained, queue, fence.point.get());
+                drop(released);
                 (context.events)(SessionEvent::FenceSignalled(fence));
             }
         }
@@ -465,4 +603,49 @@ fn completed(
     };
     timeline.reported = point.get();
     Ok(Some(Fence { queue, point }))
+}
+
+fn take_retained_up_to(
+    retained: &Mutex<RetainedMap>,
+    queue: QueueId,
+    point: u64,
+) -> Vec<Vec<Arc<MmapRegion>>> {
+    let mut released = Vec::new();
+    let mut map = lock(retained);
+    if let Some(entries) = map.get_mut(&queue) {
+        while entries
+            .front()
+            .is_some_and(|(entry_point, _)| *entry_point <= point)
+        {
+            if let Some((_, regions)) = entries.pop_front() {
+                released.push(regions);
+            }
+        }
+        if entries.is_empty() {
+            drop(map.remove(&queue));
+        }
+    }
+    released
+}
+
+fn forget_if_retained(retained: &Mutex<RetainedMap>, queue: QueueId) -> bool {
+    let removed = lock(retained).remove(&queue);
+    match removed {
+        Some(entries) if !entries.is_empty() => {
+            mem::forget(entries);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn forget_retained(retained: &Mutex<RetainedMap>, queue: Option<QueueId>) {
+    let leaked: Vec<VecDeque<(u64, Vec<Arc<MmapRegion>>)>> = {
+        let mut map = lock(retained);
+        match queue {
+            Some(queue) => map.remove(&queue).into_iter().collect(),
+            None => mem::take(&mut *map).into_values().collect(),
+        }
+    };
+    mem::forget(leaked);
 }

@@ -18,7 +18,7 @@ use ftlproxy_xe::nr::{
 use zerocopy::FromBytes;
 
 use super::file::{Ref, Session};
-use super::{FIRST_ID, POINT, QUEUE, VM, queue_id};
+use super::{BIND_POINT, BIND_QUEUE, FIRST_ID, POINT, QUEUE, VM, queue_id};
 
 pub(super) struct Sent {
     pub(super) session: SessionId,
@@ -64,6 +64,7 @@ pub(super) struct Host {
     pub(super) pointless: bool,
     pub(super) banned_queue: Option<QueueId>,
     pub(super) woken: usize,
+    vm_bind_queues: BTreeMap<u32, QueueId>,
     request: Vec<u8>,
     reply: Vec<u8>,
 }
@@ -101,6 +102,7 @@ impl Backend for Host {
             }
             _ => panic!("only calls and shares reach this host"),
         };
+        let nr = call.nr;
         let mut args = call.args.to_vec();
         let sent = Sent {
             session: call.session,
@@ -113,49 +115,23 @@ impl Backend for Host {
                 .collect(),
             wait,
         };
-        let failure = self
-            .failure
-            .filter(|_| self.failing.is_none_or(|nr| nr == call.nr));
-        let result = match (failure, call.nr) {
-            (Some(errno), _) => Err(errno),
-            (None, GEM_CREATE) => {
-                let create = DrmXeGemCreate::mut_from_bytes(&mut args).unwrap();
-                let hinted = create.flags & DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION != 0;
-                if let Some(refused) = self.refuses_hint.filter(|_| hinted) {
-                    Err(refused)
-                } else {
-                    create.handle = FIRST_ID + self.objects;
-                    self.objects += 1;
-                    Ok(())
-                }
-            }
-            (None, VM_CREATE) => {
-                DrmXeVmCreate::mut_from_bytes(&mut args).unwrap().vm_id = VM;
-                Ok(())
-            }
-            (None, EXEC_QUEUE_CREATE) => {
-                let create = DrmXeExecQueueCreate::mut_from_bytes(&mut args).unwrap();
-                create.exec_queue_id = QUEUE;
-                Ok(())
-            }
-            (None, VM_DESTROY | VM_BIND | EXEC_QUEUE_DESTROY | EXEC) => Ok(()),
-            (None, GEM_MMAP_OFFSET) => panic!("the guest handles GEM_MMAP_OFFSET itself"),
-            (None, nr) => panic!("no call {nr} reaches this host"),
-        };
+        let (result, bind_queue) = self.dispatch_call(nr, &mut args);
         self.sent.push(sent);
         self.reply.clear();
         let called = Called {
             result: result.map(|()| &[][..]),
             args: &args[..],
         };
-        let point = (call.nr == EXEC && !self.pointless).then(|| Fence {
-            queue: queue_id(QUEUE),
-            point: NonZeroU64::new(POINT).unwrap(),
-        });
+        let point = if result.is_ok() && !self.pointless {
+            self.fence_for(nr, &args)
+        } else {
+            None
+        };
         let executed = Executed {
             called,
             fence: point,
             banned_queue: self.banned_queue.filter(|_| result.is_err()),
+            bind_queue,
         };
         Reply::Called(executed).encode(id, &mut self.reply).unwrap();
         Ok(Reply::decode(&mut self.reply).unwrap().1)
@@ -167,6 +143,91 @@ impl Backend for Host {
 }
 
 impl Host {
+    fn dispatch_call(&mut self, nr: u32, args: &mut [u8]) -> (Result<(), Errno>, Option<QueueId>) {
+        let failure = self
+            .failure
+            .filter(|_| self.failing.is_none_or(|failing| failing == nr));
+        let mut bind_queue = None;
+        let result = match (failure, nr) {
+            (Some(errno), _) => Err(errno),
+            (None, GEM_CREATE) => {
+                let create = DrmXeGemCreate::mut_from_bytes(args).unwrap();
+                let hinted = create.flags & DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION != 0;
+                if let Some(refused) = self.refuses_hint.filter(|_| hinted) {
+                    Err(refused)
+                } else {
+                    create.handle = FIRST_ID + self.objects;
+                    self.objects += 1;
+                    Ok(())
+                }
+            }
+            (None, VM_CREATE) => {
+                let create = DrmXeVmCreate::mut_from_bytes(args).unwrap();
+                create.vm_id = VM;
+                if create.flags & DRM_XE_VM_CREATE_FLAG_LR_MODE == 0 {
+                    let queue = queue_id(BIND_QUEUE);
+                    bind_queue = Some(queue);
+                    let previous = self.vm_bind_queues.insert(VM, queue);
+                    assert!(previous.is_none() || previous == Some(queue));
+                }
+                Ok(())
+            }
+            (None, EXEC_QUEUE_CREATE) => {
+                let create = DrmXeExecQueueCreate::mut_from_bytes(args).unwrap();
+                create.exec_queue_id = QUEUE;
+                Ok(())
+            }
+            (None, VM_DESTROY) => {
+                let destroy = DrmXeVmDestroy::read_from_bytes(args).unwrap();
+                let removed = self.vm_bind_queues.remove(&destroy.vm_id);
+                assert!(removed.is_none() || removed == Some(queue_id(BIND_QUEUE)));
+                Ok(())
+            }
+            (None, EXEC_QUEUE_DESTROY) => {
+                let id = DrmXeExecQueueDestroy::read_from_bytes(args)
+                    .unwrap()
+                    .exec_queue_id;
+                if self.is_bind_queue(id) {
+                    Err(Errno::ENOENT)
+                } else {
+                    Ok(())
+                }
+            }
+            (None, VM_BIND | EXEC) => Ok(()),
+            (None, GEM_MMAP_OFFSET) => panic!("the guest handles GEM_MMAP_OFFSET itself"),
+            (None, nr) => panic!("no call {nr} reaches this host"),
+        };
+        (result, bind_queue)
+    }
+
+    fn is_bind_queue(&self, queue: u32) -> bool {
+        self.vm_bind_queues.values().any(|id| id.get() == queue)
+    }
+
+    fn fence_for(&self, nr: u32, args: &[u8]) -> Option<Fence> {
+        match nr {
+            EXEC => Some(Fence {
+                queue: queue_id(QUEUE),
+                point: NonZeroU64::new(POINT).unwrap(),
+            }),
+            VM_BIND => {
+                let bind = DrmXeVmBind::read_from_bytes(args).unwrap();
+                self.vm_bind_queues.get(&bind.vm_id).map(|&default_queue| {
+                    let queue = if bind.exec_queue_id != 0 {
+                        queue_id(bind.exec_queue_id)
+                    } else {
+                        default_queue
+                    };
+                    Fence {
+                        queue,
+                        point: NonZeroU64::new(BIND_POINT).unwrap(),
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn export(&mut self, object: SessionObject, share: ShareId) -> Reply<&'static [u8]> {
         if let Some(refused) = self.share_failure {
             return Reply::Failed(refused);

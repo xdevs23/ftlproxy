@@ -13,7 +13,7 @@ use crate::{
 #[test]
 fn replies_survive_encoding() {
     let token = DisplayToken([3; 16]);
-    let replies: [Reply<&[u8]>; 15] = [
+    let replies: [Reply<&[u8]>; 16] = [
         Reply::Identity(Identity {
             version: 1,
             device: device(),
@@ -29,6 +29,16 @@ fn replies_survive_encoding() {
             },
             fence: Some(fence(2, 9)),
             banned_queue: None,
+            bind_queue: None,
+        }),
+        Reply::Called(session::Executed {
+            called: Called {
+                result: Ok(&[][..]),
+                args: &[6; 40],
+            },
+            fence: None,
+            banned_queue: None,
+            bind_queue: Some(fence(2, 9).queue),
         }),
         Reply::Called(session::Executed {
             called: Called {
@@ -37,6 +47,7 @@ fn replies_survive_encoding() {
             },
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         }),
         Reply::Called(session::Executed {
             called: Called {
@@ -45,6 +56,7 @@ fn replies_survive_encoding() {
             },
             fence: None,
             banned_queue: Some(fence(2, 9).queue),
+            bind_queue: None,
         }),
         Reply::Mapped { offset: 1 << 33 },
         Reply::Released,
@@ -135,6 +147,7 @@ fn called_len_is_the_length_of_the_frame() {
         },
         fence: Some(fence(1, 1)),
         banned_queue: None,
+        bind_queue: None,
     });
     assert_eq!(reply_frame(&reply, 0).len(), called_len(40, segments.len()));
 }

@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use ftlproxy_core::walk::{Backing, Completion};
+use core::num::NonZeroU64;
+
+use ftlproxy_core::walk::{Backing, Completion, Syncs};
 use ftlproxy_guest::{Submitted, Wait};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vm::Mapping;
-use ftlproxy_wire::Errno;
-use ftlproxy_xe::nr::{VM_BIND, VM_DESTROY};
-use zerocopy::FromBytes;
+use ftlproxy_wire::session::Fence;
+use ftlproxy_wire::{Errno, SessionId};
+use ftlproxy_xe::nr::{
+    EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, EXEC_QUEUE_GET_PROPERTY, VM_BIND, VM_DESTROY,
+    WAIT_USER_FENCE,
+};
+use zerocopy::{FromBytes, IntoBytes};
 
-use super::{FIRST_ID, Setup, bind, bind_op, created_vm, id, sync};
+use super::{
+    BIND_POINT, BIND_QUEUE, CREATOR, FIRST_ID, POINT, QUEUE, Setup, bind, bind_op, created_vm, id,
+    queue_id, sync,
+};
 use crate::tests::BASE;
 
 #[test]
@@ -112,12 +121,22 @@ fn a_bind_without_operations_only_signals() {
     let sent = DrmXeVmBind::read_from_bytes(&setup.sent().args).unwrap();
     assert_eq!((sent.num_binds, sent.num_syncs), (0, 0));
     assert_eq!(setup.file.signalled, [(5, None)]);
-    assert_eq!(setup.file.signalled_with, Some(Submitted::Done));
+    let expected_fence = Fence {
+        queue: queue_id(BIND_QUEUE),
+        point: NonZeroU64::new(BIND_POINT).unwrap(),
+    };
+    assert_eq!(
+        setup.file.signalled_with,
+        Some(Submitted::Running {
+            session: CREATOR,
+            fence: expected_fence,
+        })
+    );
     assert!(
         !setup.file.proxy,
-        "the work of a bind needs no fence of its own"
+        "signal_all consumed the reserved proxy fence"
     );
-    assert_eq!(setup.sent().wait, Wait::Interruptible);
+    assert_eq!(setup.sent().wait, Wait::Killable);
 
     let calls = setup.host.sent.len();
     let wait = sync(DRM_XE_SYNC_TYPE_SYNCOBJ, 0, 3, 0);
@@ -232,4 +251,355 @@ fn binds_that_xe_refuses_never_leave_the_guest() {
     let mut faulting = bind(lr, bind_op(handle, 0, 0x1000), 1);
     assert_eq!(setup.forward(VM_BIND, &mut faulting), Err(Errno::EFAULT));
     assert_eq!(setup.host.sent.len(), calls);
+}
+
+#[test]
+fn syncobj_vm_bind_forwards_host_waits_and_signals_real_proxy_fence_consumed_by_exec() {
+    let mut setup = Setup::new();
+    let handle = setup.create(0x1000);
+    let vm = setup.vm(0);
+    let bind_queue = queue_id(BIND_QUEUE);
+    assert_eq!(setup.file.vms[&created_vm(vm)].bind_queue, Some(bind_queue));
+    assert!(setup.file.bind_queues.contains(&bind_queue));
+    assert!(!setup.file.queues.contains_key(&bind_queue));
+
+    // Create a user exec queue on the same VM.
+    let instance = DrmXeEngineClassInstance::default();
+    setup.write_at_base(&instance);
+    let mut q_create = DrmXeExecQueueCreate {
+        width: 1,
+        num_placements: 1,
+        vm_id: vm,
+        instances: BASE,
+        ..Default::default()
+    };
+    setup.forward(EXEC_QUEUE_CREATE, &mut q_create).unwrap();
+    let exec_queue = q_create.exec_queue_id;
+    assert_eq!(exec_queue, QUEUE);
+
+    // A pending fence from an earlier exec on `exec_queue` sits behind syncobj 4.
+    let earlier_exec = Fence {
+        queue: queue_id(exec_queue),
+        point: NonZeroU64::new(2).unwrap(),
+    };
+    assert_eq!(setup.file.pending.insert(4, earlier_exec), None);
+
+    // VM_BIND waits on syncobj 4 (host fence -> forwarded) and signals syncobj 5 (real proxy fence).
+    let bind_syncs = [
+        sync(DRM_XE_SYNC_TYPE_SYNCOBJ, 0, 4, 0),
+        sync(DRM_XE_SYNC_TYPE_SYNCOBJ, DRM_XE_SYNC_FLAG_SIGNAL, 5, 0),
+    ];
+    setup.write_at_base(&bind_syncs);
+    let mut bind_args = bind(vm, bind_op(handle, 0, 0x1000), 2);
+    setup.forward(VM_BIND, &mut bind_args).unwrap();
+
+    let sent_bind = DrmXeVmBind::read_from_bytes(&setup.sent().args).unwrap();
+    assert_eq!((sent_bind.num_syncs, sent_bind.syncs), (1, 0));
+    let forwarded_wait = DrmXeSync::read_from_bytes(&setup.sent().segments[0]).unwrap();
+    let expected_wait = <ftlproxy_xe::sync::Sync as Syncs>::wait_on_queue(exec_queue, 2);
+    assert_eq!(forwarded_wait.as_bytes(), expected_wait.as_bytes());
+    assert_eq!(
+        setup.file.waited,
+        [],
+        "host-backed syncobj wait on VM_BIND must not block in the guest"
+    );
+    let bind_fence = Fence {
+        queue: bind_queue,
+        point: NonZeroU64::new(BIND_POINT).unwrap(),
+    };
+    assert_eq!(setup.file.signalled, [(5, None)]);
+    assert_eq!(
+        setup.file.signalled_with,
+        Some(Submitted::Running {
+            session: CREATOR,
+            fence: bind_fence,
+        })
+    );
+
+    // Subsequent XE_EXEC waits on syncobj 5 (now backed by `bind_fence`) -> forwarded straight to host.
+    assert_eq!(setup.file.pending.insert(5, bind_fence), None);
+    let exec_wait = sync(DRM_XE_SYNC_TYPE_SYNCOBJ, 0, 5, 0);
+    setup.write_at_base(&exec_wait);
+    let mut exec_args = DrmXeExec {
+        exec_queue_id: exec_queue,
+        num_syncs: 1,
+        syncs: BASE,
+        address: 0x10_0000,
+        num_batch_buffer: 1,
+        ..Default::default()
+    };
+    setup.forward(EXEC, &mut exec_args).unwrap();
+
+    let sent_exec = DrmXeExec::read_from_bytes(&setup.sent().args).unwrap();
+    assert_eq!((sent_exec.num_syncs, sent_exec.syncs), (1, 0));
+    let exec_forwarded = DrmXeSync::read_from_bytes(&setup.sent().segments[0]).unwrap();
+    let expected_bind_wait =
+        <ftlproxy_xe::sync::Sync as Syncs>::wait_on_queue(BIND_QUEUE, BIND_POINT);
+    assert_eq!(exec_forwarded.as_bytes(), expected_bind_wait.as_bytes());
+    assert_eq!(setup.file.waited, []);
+    assert_eq!(
+        setup.file.signalled_with,
+        Some(Submitted::Running {
+            session: SessionId(4),
+            fence: Fence {
+                queue: queue_id(exec_queue),
+                point: NonZeroU64::new(POINT).unwrap(),
+            },
+        })
+    );
+}
+
+#[test]
+fn syncobj_vm_bind_uses_explicit_exec_queue_or_default_bind_queue() {
+    let mut setup = Setup::new();
+    let handle = setup.create(0x1000);
+    let vm = setup.vm(0);
+
+    let instance = DrmXeEngineClassInstance::default();
+    setup.write_at_base(&instance);
+    let mut q_create = DrmXeExecQueueCreate {
+        width: 1,
+        num_placements: 1,
+        vm_id: vm,
+        instances: BASE,
+        ..Default::default()
+    };
+    setup.forward(EXEC_QUEUE_CREATE, &mut q_create).unwrap();
+    let explicit_queue = q_create.exec_queue_id;
+
+    // Default bind queue (`exec_queue_id == 0`).
+    let signal = sync(DRM_XE_SYNC_TYPE_SYNCOBJ, DRM_XE_SYNC_FLAG_SIGNAL, 5, 0);
+    setup.write_at_base(&signal);
+    let mut default_bind = bind(vm, bind_op(handle, 0, 0x1000), 1);
+    setup.forward(VM_BIND, &mut default_bind).unwrap();
+    assert_eq!(
+        setup.file.signalled_with,
+        Some(Submitted::Running {
+            session: CREATOR,
+            fence: Fence {
+                queue: queue_id(BIND_QUEUE),
+                point: NonZeroU64::new(BIND_POINT).unwrap(),
+            },
+        })
+    );
+
+    // Explicit bind queue (`exec_queue_id != 0`).
+    setup.write_at_base(&signal);
+    let mut explicit_bind = DrmXeVmBind {
+        exec_queue_id: explicit_queue,
+        ..bind(vm, bind_op(handle, 0x1000, 0x1000), 1)
+    };
+    setup.forward(VM_BIND, &mut explicit_bind).unwrap();
+    assert_eq!(
+        setup.file.signalled_with,
+        Some(Submitted::Running {
+            session: CREATOR,
+            fence: Fence {
+                queue: queue_id(explicit_queue),
+                point: NonZeroU64::new(BIND_POINT).unwrap(),
+            },
+        })
+    );
+}
+
+#[test]
+fn lr_vm_bind_still_completes_with_submitted_done_and_guest_user_fence_write() {
+    let mut setup = Setup::new();
+    let handle = setup.create(0x1000);
+    let lr_vm = setup.vm(DRM_XE_VM_CREATE_FLAG_LR_MODE);
+    assert_eq!(setup.file.vms[&created_vm(lr_vm)].bind_queue, None);
+    assert!(setup.file.queues.is_empty());
+
+    let fence_addr = BASE + 0x800;
+    let user_fence = sync(
+        DRM_XE_SYNC_TYPE_USER_FENCE,
+        DRM_XE_SYNC_FLAG_SIGNAL,
+        fence_addr,
+        99,
+    );
+    setup.write_at_base(&user_fence);
+    let mut args = bind(lr_vm, bind_op(handle, 0, 0x1000), 1);
+    setup.forward(VM_BIND, &mut args).unwrap();
+
+    assert_eq!(setup.file.signalled_with, Some(Submitted::Done));
+    assert_eq!(setup.file.waited_fences, []);
+    let written = u64::read_from_bytes(&setup.memory.0[0x800..0x808]).unwrap();
+    assert_eq!(written, 99);
+    assert_eq!(setup.host.woken, 1);
+}
+
+#[test]
+fn syncobj_vm_bind_with_user_fence_unmarshals_and_signals_before_waiting_for_fence() {
+    let mut setup = Setup::new();
+    let handle = setup.create(0x1000);
+    let vm = setup.vm(0);
+    let fence_addr = BASE + 0x800;
+    let syncs = [
+        sync(DRM_XE_SYNC_TYPE_SYNCOBJ, DRM_XE_SYNC_FLAG_SIGNAL, 5, 0),
+        sync(
+            DRM_XE_SYNC_TYPE_USER_FENCE,
+            DRM_XE_SYNC_FLAG_SIGNAL,
+            fence_addr,
+            42,
+        ),
+    ];
+    let expected_fence = Fence {
+        queue: queue_id(BIND_QUEUE),
+        point: NonZeroU64::new(BIND_POINT).unwrap(),
+    };
+
+    // If wait_fence is killed, unmarshal has already recorded the VM binding and restored caller
+    // handles, and syncobj signals have already been installed, while user fence memory is NOT
+    // written and wake is NOT called.
+    setup.file.wait_fence_error = Some(Errno::EINTR);
+    setup.write_at_base(&syncs);
+    let mut args = bind(vm, bind_op(handle, 0, 0x1000), 2);
+    assert_eq!(setup.forward(VM_BIND, &mut args), Err(Errno::EINTR));
+    assert_eq!(setup.file.waited_fences, [expected_fence]);
+    let returned: DrmXeVmBindOp = zerocopy::transmute!(args.anon_1);
+    assert_eq!(returned.obj, handle);
+    assert_eq!(setup.objects(vm), [Some(id(FIRST_ID))]);
+    assert_eq!(setup.file.signalled, [(5, None)]);
+    assert_eq!(
+        setup.file.signalled_with,
+        Some(Submitted::Running {
+            session: CREATOR,
+            fence: expected_fence,
+        })
+    );
+    assert_eq!(
+        u64::read_from_bytes(&setup.memory.0[0x800..0x808]).unwrap(),
+        0,
+        "user fence must not be written if wait_fence fails"
+    );
+    assert_eq!(setup.host.woken, 0);
+
+    // When wait_fence succeeds on a bind, user fence memory is written and backend.wake() runs.
+    setup.file.wait_fence_error = None;
+    setup.write_at_base(&syncs);
+    let mut next_args = bind(vm, bind_op(handle, 0x1000, 0x1000), 2);
+    setup.forward(VM_BIND, &mut next_args).unwrap();
+    assert_eq!(setup.file.waited_fences, [expected_fence, expected_fence]);
+    assert_eq!(
+        u64::read_from_bytes(&setup.memory.0[0x800..0x808]).unwrap(),
+        42
+    );
+    assert_eq!(setup.host.woken, 1);
+}
+
+#[test]
+fn synthetic_bind_queue_is_hidden_from_user_queue_ioctls() {
+    let mut setup = Setup::new();
+    let vm = setup.vm(0);
+    let bind_queue = queue_id(BIND_QUEUE);
+    assert_eq!(setup.file.vms[&created_vm(vm)].bind_queue, Some(bind_queue));
+    assert!(setup.file.bind_queues.contains(&bind_queue));
+    assert!(!setup.file.queues.contains_key(&bind_queue));
+
+    let calls_before = setup.host.sent.len();
+
+    let mut get_ban = DrmXeExecQueueGetProperty {
+        exec_queue_id: BIND_QUEUE,
+        property: DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+        ..Default::default()
+    };
+    assert_eq!(
+        setup.forward(EXEC_QUEUE_GET_PROPERTY, &mut get_ban),
+        Err(Errno::ENOENT)
+    );
+
+    let mut wait = DrmXeWaitUserFence {
+        addr: BASE,
+        op: u16::try_from(DRM_XE_UFENCE_WAIT_OP_EQ).unwrap(),
+        value: 1,
+        mask: u64::MAX,
+        timeout: 0,
+        exec_queue_id: BIND_QUEUE,
+        ..Default::default()
+    };
+    assert_eq!(
+        setup.forward(WAIT_USER_FENCE, &mut wait),
+        Err(Errno::ENOENT)
+    );
+
+    let mut exec_args = DrmXeExec {
+        exec_queue_id: BIND_QUEUE,
+        address: 0x10_0000,
+        num_batch_buffer: 1,
+        ..Default::default()
+    };
+    assert_eq!(setup.forward(EXEC, &mut exec_args), Err(Errno::ENOENT));
+    assert_eq!(setup.host.sent.len(), calls_before);
+
+    let mut destroy = DrmXeExecQueueDestroy {
+        exec_queue_id: BIND_QUEUE,
+        ..Default::default()
+    };
+    assert_eq!(
+        setup.forward(EXEC_QUEUE_DESTROY, &mut destroy),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        setup.file.idled,
+        [],
+        "EXEC_QUEUE_DESTROY with a synthetic bind_queue id must not idle the VM bind queue"
+    );
+    assert!(
+        setup.file.bind_queues.contains(&bind_queue),
+        "failed EXEC_QUEUE_DESTROY must leave the VM bind queue intact"
+    );
+}
+
+#[test]
+fn syncobj_vm_bind_caps_forwarded_host_waits_below_drm_xe_max_syncs() {
+    let mut setup = Setup::new();
+    let handle = setup.create(0x1000);
+    let vm = setup.vm(0);
+
+    let pending_fence = Fence {
+        queue: queue_id(QUEUE),
+        point: NonZeroU64::new(POINT).unwrap(),
+    };
+    assert_eq!(setup.file.pending.insert(4, pending_fence), None);
+
+    let syncs: Vec<DrmXeSync> = (1..=u64::from(DRM_XE_MAX_SYNCS))
+        .map(|point| sync(DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ, 0, 4, point))
+        .collect();
+    setup.memory.0.resize(syncs.as_bytes().len(), 0);
+    setup.write_at_base(syncs.as_slice());
+
+    let mut args = bind(vm, bind_op(handle, 0, 0x1000), DRM_XE_MAX_SYNCS);
+    setup.forward(VM_BIND, &mut args).unwrap();
+
+    let sent = DrmXeVmBind::read_from_bytes(&setup.sent().args).unwrap();
+    assert_eq!(sent.num_syncs, DRM_XE_MAX_SYNCS - 1);
+    assert_eq!(
+        setup.sent().segments[0].len(),
+        (DRM_XE_MAX_SYNCS as usize - 1) * size_of::<DrmXeSync>()
+    );
+    assert_eq!(
+        setup.file.waited,
+        [(4, Some(u64::from(DRM_XE_MAX_SYNCS)))],
+        "the 512th host wait syncobj must fall back to a guest wait"
+    );
+}
+
+#[test]
+fn vm_destroy_idles_and_removes_bind_queue() {
+    let mut setup = Setup::new();
+    let vm = setup.vm(0);
+    let bind_queue = queue_id(BIND_QUEUE);
+    assert_eq!(setup.file.vms[&created_vm(vm)].bind_queue, Some(bind_queue));
+    assert!(setup.file.bind_queues.contains(&bind_queue));
+    assert!(!setup.file.queues.contains_key(&bind_queue));
+
+    let mut destroy = DrmXeVmDestroy {
+        vm_id: vm,
+        ..Default::default()
+    };
+    setup.forward(VM_DESTROY, &mut destroy).unwrap();
+    assert_eq!(setup.file.idled, [bind_queue]);
+    assert_eq!(setup.file.removed, [bind_queue]);
+    assert!(!setup.file.bind_queues.contains(&bind_queue));
+    assert!(setup.file.vms.is_empty());
 }

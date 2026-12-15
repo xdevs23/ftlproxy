@@ -379,6 +379,10 @@ mod tests {
                 _ => unreachable!("a write-back writes, and a read-back reads changes"),
             }
         }
+
+        fn drain_binds(&mut self) -> Result<(), CallError> {
+            Ok(())
+        }
     }
 
     impl GuestBytes for Vec<u8> {

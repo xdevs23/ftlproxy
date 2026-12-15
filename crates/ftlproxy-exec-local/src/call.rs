@@ -8,8 +8,8 @@ use std::{mem, vec};
 
 use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
-    Backing, Binding, BoundObject, Dir, Feature, Field, Ioctl, Link, Name, RecordList, Rule,
-    Signal, SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk, WalkError,
+    Backing, Binding, BoundObject, Completion, Dir, Feature, Field, Ioctl, Link, Name, RecordList,
+    Rule, Signal, SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk, WalkError,
 };
 use ftlproxy_executor::{
     CallError, CallOutcome, DeferredBind, Denied, DeniedUse, Disarmer, GpuAccess, Interrupter,
@@ -61,6 +61,7 @@ fn failed_executed(args: Vec<u8>, errno: Errno) -> Executed<Vec<u8>> {
         },
         fence: None,
         banned_queue: None,
+        bind_queue: None,
     }
 }
 
@@ -509,12 +510,22 @@ fn collect_executed<R: HostVendorDriver>(
         returning: returning.into_iter(),
         segments: result.is_ok().then_some(&mut returned),
         state,
+        bind_queue: None,
     };
     let walk = registry
         .ioctl::<Collect<'_>>(nr)
         .ok_or(Denied::Unregistered(nr))?;
-    walk.walk(&mut request.to_vec(), &mut collect)
-        .map_err(|error| error.or_size(Errno::EIO))?;
+    if let Err(error) = walk.walk(&mut request.to_vec(), &mut collect) {
+        if collect
+            .state
+            .as_ref()
+            .is_some_and(|state| state.lost.load(Ordering::Acquire))
+        {
+            return Err(Stop::Lost);
+        }
+        return Err(error.or_size(Errno::EIO).into());
+    }
+    let bind_queue = collect.bind_queue;
     Ok(Executed {
         called: Called {
             result: result.map(|()| returned),
@@ -522,6 +533,7 @@ fn collect_executed<R: HostVendorDriver>(
         },
         fence,
         banned_queue,
+        bind_queue,
     })
 }
 
@@ -529,6 +541,31 @@ struct Settled {
     result: Result<(), Errno>,
     fence: Option<Fence>,
     deferred_bind: Option<DeferredBind>,
+}
+
+fn settle_async_bind(
+    fence: Fence,
+    memory: Option<MemoryRequest>,
+    state: &mut SessionState,
+) -> Result<(), Stop> {
+    let retained = match memory {
+        Some(memory) => {
+            let mut retained: Vec<Arc<MmapRegion>> =
+                memory.runs.into_iter().map(|run| run.memory).collect();
+            retained.extend(state.memory.apply(memory.vm, memory.changes));
+            retained
+        }
+        None => Vec::new(),
+    };
+    if state
+        .fences
+        .submitted_with_retained(fence, retained)
+        .is_err()
+    {
+        state.mark_lost();
+        return Err(Stop::Lost);
+    }
+    Ok(())
 }
 
 fn settle_issued_sync(
@@ -540,6 +577,10 @@ fn settle_issued_sync(
     match (issued, pending) {
         (Ok(()), Some(Pending::Exec(fence))) => {
             state.fences.submitted(fence).map_err(|_| Stop::Lost)?;
+            Ok((Ok(()), Some(fence)))
+        }
+        (Ok(()), Some(Pending::AsyncBind(fence))) => {
+            settle_async_bind(fence, memory, state)?;
             Ok((Ok(()), Some(fence)))
         }
         (Ok(()), Some(Pending::Bind(completion))) => {
@@ -575,6 +616,14 @@ fn settle_issued_deferred(
     match (issued, pending) {
         (Ok(()), Some(Pending::Exec(fence))) => {
             state.fences.submitted(fence).map_err(|_| Stop::Lost)?;
+            Ok(Settled {
+                result: Ok(()),
+                fence: Some(fence),
+                deferred_bind: None,
+            })
+        }
+        (Ok(()), Some(Pending::AsyncBind(fence))) => {
+            settle_async_bind(fence, memory, state)?;
             Ok(Settled {
                 result: Ok(()),
                 fence: Some(fence),
@@ -650,6 +699,7 @@ impl From<Stop> for CallError {
 
 enum Pending {
     Exec(Fence),
+    AsyncBind(Fence),
     Bind(Box<dyn BindCompletion>),
 }
 
@@ -707,7 +757,7 @@ fn issue_aligned(node: &dyn Node, cmd: u32, args: &AlignedArgs) -> Result<(), Er
 struct ResolvedNames {
     objects: HashMap<ObjectId, u32>,
     queues: HashMap<QueueId, u32>,
-    vms: Vec<SessionVm>,
+    vms: HashMap<SessionVm, Completion>,
 }
 
 enum Handles<'a> {
@@ -745,22 +795,25 @@ impl Handles<'_> {
         }
     }
 
-    fn has_vm(&mut self, vm: VmRef) -> bool {
+    fn vm_completion(&mut self, vm: VmRef) -> Option<Completion> {
         match self {
             Handles::Live { state, resolved } => {
-                let present = state.has_vm(vm);
-                if present
-                    && let Some(vm) = vm.session_vm()
-                    && !resolved.vms.contains(&vm)
+                let completion = state.vm_completion(vm)?;
+                if let Some(session_vm) = vm.session_vm()
+                    && let Some(previous) = resolved.vms.insert(session_vm, completion)
                 {
-                    resolved.vms.push(vm);
+                    debug_assert_eq!(previous, completion);
                 }
-                present
+                Some(completion)
             }
-            Handles::Resolved(resolved) => {
-                vm.session_vm().is_some_and(|vm| resolved.vms.contains(&vm))
-            }
+            Handles::Resolved(resolved) => vm
+                .session_vm()
+                .and_then(|vm| resolved.vms.get(&vm).copied()),
         }
+    }
+
+    fn has_vm(&mut self, vm: VmRef) -> bool {
+        self.vm_completion(vm).is_some()
     }
 
     fn live_state(&mut self) -> Result<&mut SessionState, Errno> {
@@ -852,6 +905,7 @@ fn rebuild_with_handles<R: HostVendorDriver>(
         returning: Vec::new(),
         pending: None,
         exec_queue: None,
+        bind_vm: None,
         mutates_session: false,
         args_span: None,
         deadline_offset: None,
@@ -898,6 +952,7 @@ struct Rebuild<'a> {
     returning: Vec<Vec<u8>>,
     pending: Option<Pending>,
     exec_queue: Option<(QueueId, u32)>,
+    bind_vm: Option<SessionVm>,
     mutates_session: bool,
     args_span: Option<(usize, usize)>,
     deadline_offset: Option<usize>,
@@ -934,18 +989,36 @@ impl<'a> Rebuild<'a> {
                 if !state.signals_timeline(queue)? {
                     return Ok(None);
                 }
-                let (handle, fence) = state.fences.next(queue, host_handle)?;
+                let (handle, fence) = state.fences.next(queue, Some(host_handle))?;
                 let signal = Signal::Timeline {
                     handle,
                     point: fence.point.get(),
                 };
                 (signal, Pending::Exec(fence))
             }
-            SubmittedWork::Bind { queue, .. } => {
-                let queue = queue.map(queue_id).transpose()?;
-                let queue = (queue.map(|queue| state.queue_handle(queue))).transpose()?;
-                let completion = self.driver.bind_completion(queue)?;
-                (completion.signal(), Pending::Bind(completion))
+            SubmittedWork::Bind {
+                queue, completion, ..
+            } => {
+                if completion == Some(Completion::Syncobj) {
+                    let (bind_queue, host_handle) = if let Some(raw) = queue {
+                        let queue = queue_id(raw)?;
+                        (queue, Some(state.queue_handle(queue)?))
+                    } else {
+                        let vm = self.bind_vm.ok_or(Errno::EINVAL)?;
+                        (state.vm_bind_queue(vm)?, None)
+                    };
+                    let (handle, fence) = state.fences.next(bind_queue, host_handle)?;
+                    let signal = Signal::Timeline {
+                        handle,
+                        point: fence.point.get(),
+                    };
+                    (signal, Pending::AsyncBind(fence))
+                } else {
+                    let queue = queue.map(queue_id).transpose()?;
+                    let queue = (queue.map(|queue| state.queue_handle(queue))).transpose()?;
+                    let completion = self.driver.bind_completion(queue)?;
+                    (completion.signal(), Pending::Bind(completion))
+                }
             }
         };
         self.pending = Some(pending);
@@ -1215,6 +1288,13 @@ impl Visitor for Rebuild<'_> {
         Err(Errno::EINVAL.into())
     }
 
+    fn completion(&mut self, vm: VmRef, unknown: Errno) -> Result<Option<Completion>, Stop> {
+        self.handles
+            .vm_completion(vm)
+            .map(Some)
+            .ok_or_else(|| unknown.into())
+    }
+
     fn names(&mut self, field: &mut u32, name: Name) -> Result<(), Stop> {
         if matches!(
             name,
@@ -1228,7 +1308,12 @@ impl Visitor for Rebuild<'_> {
             self.mutates_session = true;
         }
         let unknown = match name {
-            Name::Vm { unknown } | Name::ClosedVm { unknown } | Name::VmAttributes { unknown } => {
+            Name::Vm { unknown } => {
+                let vm_ref = VmRef::Created(*field);
+                self.bind_vm = vm_ref.session_vm();
+                Some((vm_ref, unknown))
+            }
+            Name::ClosedVm { unknown } | Name::VmAttributes { unknown } => {
                 Some((VmRef::Created(*field), unknown))
             }
             Name::NewQueue { vm, unknown, .. } => Some((vm, unknown)),
@@ -1252,6 +1337,7 @@ impl Visitor for Rebuild<'_> {
 
     fn file_vm(&mut self) -> Result<(), Stop> {
         if self.handles.has_vm(VmRef::OfFile) {
+            self.bind_vm = Some(SessionVm::OfFile);
             Ok(())
         } else {
             Err(Errno::EINVAL.into())
@@ -1412,6 +1498,7 @@ struct Collect<'a> {
     returning: vec::IntoIter<Vec<u8>>,
     segments: Option<&'a mut Vec<u8>>,
     state: Option<&'a mut SessionState>,
+    bind_queue: Option<QueueId>,
 }
 
 impl Visitor for Collect<'_> {
@@ -1528,14 +1615,14 @@ impl Visitor for Collect<'_> {
                 if succeeded {
                     let state = self.state.as_deref_mut().ok_or(Errno::EIO)?;
                     let vm = self.returned_args.get(field).ok_or(Errno::EIO)?;
-                    state.add_vm(VmId::new(vm).ok_or(Errno::EIO)?, completion);
+                    self.bind_queue = state.add_vm(VmId::new(vm).ok_or(Errno::EIO)?, completion)?;
                 }
                 return Ok(());
             }
             Name::ClosedVm { .. } => {
                 if let Some(vm) = VmId::new(*field).filter(|_| succeeded) {
                     let state = self.state.as_deref_mut().ok_or(Errno::EIO)?;
-                    state.close_vm(vm);
+                    state.close_vm(vm)?;
                 }
                 return Ok(());
             }

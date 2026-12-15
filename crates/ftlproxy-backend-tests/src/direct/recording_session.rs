@@ -33,6 +33,7 @@ pub(super) enum RecordedRequest {
         operations: u32,
     },
     Unbind(SessionVm, Range<u64>),
+    DrainBinds,
     MemoryWatch(usize),
     Watch,
     Read,
@@ -102,6 +103,7 @@ impl Session for RecordingSession {
                     },
                     fence,
                     banned_queue: None,
+                    bind_queue: None,
                 }))
             }
             SessionRequest::Watch(_) => {
@@ -127,6 +129,11 @@ impl Session for RecordingSession {
             }
             _ => Ok(SessionReply::Done),
         }
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        self.seen.push(RecordedRequest::DrainBinds);
+        Ok(())
     }
 }
 

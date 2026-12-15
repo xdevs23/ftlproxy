@@ -129,10 +129,25 @@ pub trait File {
     /// Fails with `ENOMEM` when the room was not made.
     fn add_queue(&mut self, id: QueueId, queue: Queue) -> Result<(), Errno>;
 
+    /// Records the synthetic default bind queue of a newly created VM without exposing it as a
+    /// user queue.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ENOMEM` when the room was not made.
+    fn add_bind_queue(&mut self, id: QueueId) -> Result<(), Errno>;
+
     /// # Errors
     ///
     /// Fails with the error number of the signal that ended the wait.
     fn idle(&mut self, queue: QueueId) -> Result<(), Errno>;
+
+    /// Waits until `fence` signals or its timeline ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error number of the signal that ended the wait.
+    fn wait_fence(&mut self, fence: Fence) -> Result<(), Errno>;
 
     /// Removes the queue `queue`, which the call destroyed, and ends its timeline: the fences of
     /// its work that did not signal yet signal with `ECANCELED`, as the driver cancels the work of
@@ -266,6 +281,8 @@ pub fn enter_file_vm<R: Registry, V: VmMap>(registry: &R, vms: &mut V) -> Result
 pub struct Vm<L> {
     /// How its work makes known that it completed.
     pub completion: Completion,
+    /// The default bind queue for this VM when it completes by timeline syncobj.
+    pub bind_queue: Option<QueueId>,
     /// What its GPU addresses map.
     pub bindings: Bindings<L>,
 }

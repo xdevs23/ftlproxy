@@ -172,6 +172,7 @@ impl Session for StandInSession {
                     called,
                     fence: None,
                     banned_queue: None,
+                    bind_queue: None,
                 }))
             }
             SessionRequest::Write(changes) => {
@@ -200,6 +201,10 @@ impl Session for StandInSession {
             SessionRequest::Import(_) => Ok(SessionReply::Imported(OBJECT)),
             _ => Err(Errno::EOPNOTSUPP.into()),
         }
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }
 
@@ -301,6 +306,7 @@ fn the_remote_executor_runs_calls_on_the_host_service() {
             },
             fence: None,
             banned_queue: None,
+            bind_queue: None,
         };
         assert_eq!(session.call(ECHOED, &args, &segments).unwrap(), echoed);
         assert!(matches!(

@@ -78,6 +78,10 @@ impl Session for HostObject {
             _ => unreachable!("a resident writes, reads, and reads changes"),
         }
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
+    }
 }
 
 fn guest_ram() -> GuestMemoryMmap {

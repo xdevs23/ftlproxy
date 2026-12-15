@@ -181,7 +181,13 @@ impl GuestFile for StubFile {
     fn add_queue(&mut self, _: QueueId, _: Queue) -> Result<(), Errno> {
         unreachable!()
     }
+    fn add_bind_queue(&mut self, _: QueueId) -> Result<(), Errno> {
+        unreachable!()
+    }
     fn idle(&mut self, _: QueueId) -> Result<(), Errno> {
+        unreachable!()
+    }
+    fn wait_fence(&mut self, _: Fence) -> Result<(), Errno> {
         unreachable!()
     }
     fn remove_queue(&mut self, _: QueueId) {

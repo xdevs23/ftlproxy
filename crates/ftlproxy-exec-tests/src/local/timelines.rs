@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use ftlproxy_core::walk::{Signal, Syncs};
-use ftlproxy_executor::{CallError, Session};
+use ftlproxy_executor::{CallError, CallOutcome, Session};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Fence, QueueId, SessionEvent};
-use ftlproxy_xe::nr::EXEC;
+use ftlproxy_xe::nr::{EXEC, VM_BIND, VM_CREATE};
 use ftlproxy_xe::sync::Sync;
-use zerocopy::IntoBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::bytes::read;
 use super::{
@@ -85,8 +85,11 @@ fn queues_cross_by_ids_that_name_no_later_queue() {
     let (node, mut session) = session();
     let vm = create_vm(&mut session, 0);
     let first = create_queue(&mut session, vm);
-    assert_eq!(first, 1, "the id of the executor");
-    assert_eq!(exec(&mut session, first, &[]).unwrap(), Some(fence(1, 1)));
+    assert_eq!(first, 2, "the id of the executor after the VM bind queue");
+    assert_eq!(
+        exec(&mut session, first, &[]).unwrap(),
+        Some(fence(first, 1))
+    );
     destroy_queue(&mut session, first).unwrap();
     assert_eq!(node.state().queues, Vec::<u32>::new());
     assert_eq!(destroy_queue(&mut session, first), Err(Errno::ENOENT));
@@ -197,7 +200,7 @@ fn a_wait_names_a_point_of_a_queue_and_nothing_else() {
 fn a_bind_completes_before_its_reply_and_takes_no_user_fence() {
     let (node, mut session) = session();
     let object = create(&mut session);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm(&mut session, DRM_XE_VM_CREATE_FLAG_LR_MODE);
     call_for_effect(&mut session, DRM_IOCTL_XE_VM_BIND, &bind(vm, object), &[]).unwrap();
     assert_eq!(node.state().bind_fences, 1);
     let mut fenced = bind(vm, object);
@@ -219,7 +222,7 @@ fn a_bind_completes_before_its_reply_and_takes_no_user_fence() {
 fn a_bind_waits_again_after_an_interrupt_and_on_without_its_reset_queue() {
     let (node, mut session) = session();
     let object = create(&mut session);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm(&mut session, DRM_XE_VM_CREATE_FLAG_LR_MODE);
     let queue = create_queue(&mut session, vm);
     let handle = *node.state().queues.last().unwrap();
     let on_queue = DrmXeVmBind {
@@ -238,6 +241,93 @@ fn a_bind_waits_again_after_an_interrupt_and_on_without_its_reset_queue() {
         [handle, 0],
         "the fence is free once written"
     );
+}
+
+#[test]
+fn syncobj_vm_create_allocates_bind_queue_and_async_vm_bind_returns_ready_fence() {
+    let (node, mut session, events) = session_with_events();
+    let object = create(&mut session);
+
+    // Syncobj VM creation returns a synthetic default bind_queue.
+    let vm_create = DrmXeVmCreate::default();
+    let created = session.call(VM_CREATE, vm_create.as_bytes(), &[]).unwrap();
+    assert_eq!(created.called.result, Ok(Vec::new()));
+    let vm = DrmXeVmCreate::read_from_bytes(&created.called.args)
+        .unwrap()
+        .vm_id;
+    let bind_queue = created
+        .bind_queue
+        .expect("Syncobj VM must allocate a default bind_queue");
+
+    // Synthetic bind_queue must not be usable as a user exec queue.
+    assert!(matches!(
+        exec(&mut session, bind_queue.get(), &[]),
+        Err(CallError::Refused(Errno::ENOENT))
+    ));
+    assert_eq!(
+        destroy_queue(&mut session, bind_queue.get()),
+        Err(Errno::ENOENT)
+    );
+
+    // User exec queue submits point 1, then VM_BIND on default bind_queue waits on it.
+    let user_queue = create_queue(&mut session, vm);
+    let exec_fence = exec(&mut session, user_queue, &[]).unwrap().unwrap();
+    let user_syncobj = node.state().submitted[0].0;
+
+    let mut default_bind = bind(vm, object);
+    default_bind.num_syncs = 1;
+    let wait_exec = wait_for(user_queue, exec_fence.point.get());
+    let CallOutcome::Ready(bound_default) = session
+        .call_deferred(
+            VM_BIND,
+            default_bind.as_bytes(),
+            &list(&[wait_exec.as_bytes()]),
+        )
+        .unwrap()
+    else {
+        panic!("Syncobj VM_BIND must return CallOutcome::Ready without DeferredBind");
+    };
+    assert_eq!(bound_default.called.result, Ok(Vec::new()));
+    assert_eq!(bound_default.fence, Some(fence(bind_queue.get(), 1)));
+    assert_eq!(node.state().bind_fences, 0);
+    assert_eq!(node.state().waited, [(user_syncobj, 1)]);
+
+    // VM_BIND with explicit exec_queue_id uses that user queue's timeline.
+    let explicit_bind = DrmXeVmBind {
+        exec_queue_id: user_queue,
+        ..bind(vm, object)
+    };
+    let CallOutcome::Ready(bound_explicit) = session
+        .call_deferred(VM_BIND, explicit_bind.as_bytes(), &[])
+        .unwrap()
+    else {
+        panic!("explicit-queue Syncobj VM_BIND must return CallOutcome::Ready");
+    };
+    assert_eq!(bound_explicit.called.result, Ok(Vec::new()));
+    assert_eq!(bound_explicit.fence, Some(fence(user_queue, 2)));
+
+    // Completing host syncobjs emits FenceSignalled for both queues.
+    node.complete();
+    let mut seen = [events.recv().unwrap(), events.recv().unwrap()];
+    seen.sort_by_key(|event| match event {
+        SessionEvent::FenceSignalled(f) => f.queue.get(),
+        other => panic!("unexpected event {other:?}"),
+    });
+    assert_eq!(
+        seen,
+        [
+            SessionEvent::FenceSignalled(fence(bind_queue.get(), 1)),
+            SessionEvent::FenceSignalled(fence(user_queue, 2)),
+        ]
+    );
+
+    // LR VM creation returns bind_queue = None.
+    let lr_create = DrmXeVmCreate {
+        flags: DRM_XE_VM_CREATE_FLAG_LR_MODE,
+        ..Default::default()
+    };
+    let lr = session.call(VM_CREATE, lr_create.as_bytes(), &[]).unwrap();
+    assert_eq!(lr.bind_queue, None);
 }
 
 #[test]

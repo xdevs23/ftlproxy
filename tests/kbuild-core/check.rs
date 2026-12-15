@@ -217,7 +217,15 @@ impl File for NoFile {
         Err(Errno::ENOMEM)
     }
 
+    fn add_bind_queue(&mut self, _id: QueueId) -> Result<(), Errno> {
+        Err(Errno::ENOMEM)
+    }
+
     fn idle(&mut self, _queue: QueueId) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn wait_fence(&mut self, _fence: Fence) -> Result<(), Errno> {
         Ok(())
     }
 

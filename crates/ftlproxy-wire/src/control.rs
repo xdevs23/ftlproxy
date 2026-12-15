@@ -10,7 +10,7 @@ use crate::session::{SessionOpen, SessionRequest};
 use crate::{Buffer, Errno, OutOfMemory, RequestId, WireError};
 
 /// The version of the executor protocol. Both ends of a stream must use the same one.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 7;
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 8;
 
 /// The token of a client of the host service, which its control stream gets: its session streams
 /// present it in their [`SessionOpen`], and the exports that they make belong to the client

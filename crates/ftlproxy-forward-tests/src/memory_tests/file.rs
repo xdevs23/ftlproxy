@@ -108,9 +108,12 @@ pub(super) struct GuestFile {
     pub(super) waited: Vec<(u32, Option<u64>)>,
     pub(super) pending: BTreeMap<u32, Fence>,
     pub(super) queues: BTreeMap<QueueId, Queue>,
+    pub(super) bind_queues: BTreeSet<QueueId>,
     pub(super) banned_queues: BTreeSet<QueueId>,
     room: bool,
     pub(super) idled: Vec<QueueId>,
+    pub(super) waited_fences: Vec<Fence>,
+    pub(super) wait_fence_error: Option<Errno>,
     pub(super) removed: Vec<QueueId>,
 }
 
@@ -301,7 +304,24 @@ impl File for GuestFile {
             std::mem::take(&mut self.room),
             "the call made room for its queue"
         );
+        assert!(
+            !self.bind_queues.contains(&id),
+            "{id:?} must not collide with a bind queue"
+        );
         assert!(self.queues.insert(id, queue).is_none(), "{id:?} is new");
+        Ok(())
+    }
+
+    fn add_bind_queue(&mut self, id: QueueId) -> Result<(), Errno> {
+        assert!(
+            std::mem::take(&mut self.room),
+            "the call made room for its bind queue"
+        );
+        assert!(
+            !self.queues.contains_key(&id),
+            "{id:?} must not collide with a user queue"
+        );
+        assert!(self.bind_queues.insert(id), "{id:?} is new");
         Ok(())
     }
 
@@ -310,8 +330,17 @@ impl File for GuestFile {
         Ok(())
     }
 
+    fn wait_fence(&mut self, fence: Fence) -> Result<(), Errno> {
+        self.waited_fences.push(fence);
+        if let Some(errno) = self.wait_fence_error {
+            return Err(errno);
+        }
+        Ok(())
+    }
+
     fn remove_queue(&mut self, queue: QueueId) {
         let _absent_queue_is_a_no_op_as_in_the_guest_module = self.queues.remove(&queue);
+        let _absent_bind_queue_is_a_no_op = self.bind_queues.remove(&queue);
         let _removed_ban = self.banned_queues.remove(&queue);
         self.removed.push(queue);
     }

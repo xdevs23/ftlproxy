@@ -5,8 +5,8 @@
 
 use ftlproxy_core::walk::{Completion, Rule, Signal, SubmittedWork, SyncUse, Syncs, Visitor, Walk};
 use ftlproxy_uapi_xe::{
-    DRM_XE_SYNC_FLAG_SIGNAL, DRM_XE_SYNC_TYPE_SYNCOBJ, DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
-    DRM_XE_SYNC_TYPE_USER_FENCE, DrmXeSync,
+    DRM_XE_MAX_SYNCS, DRM_XE_SYNC_FLAG_SIGNAL, DRM_XE_SYNC_TYPE_SYNCOBJ,
+    DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ, DRM_XE_SYNC_TYPE_USER_FENCE, DrmXeSync,
 };
 
 use crate::Refusal;
@@ -68,6 +68,8 @@ impl Walk for Sync {
 }
 
 impl Syncs for Sync {
+    const MAX_HOST_SYNCS: Option<u32> = Some(DRM_XE_MAX_SYNCS - 1);
+
     fn check(s: &DrmXeSync, work: SubmittedWork) -> Result<(), &'static dyn Rule> {
         let signal = s.flags == DRM_XE_SYNC_FLAG_SIGNAL;
         let user_fence = s.type_ == DRM_XE_SYNC_TYPE_USER_FENCE;

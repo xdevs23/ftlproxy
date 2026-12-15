@@ -9,9 +9,10 @@ use std::ptr;
 use ftlproxy_uapi::drm::{
     DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
     DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
-    DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TRANSFER,
-    DRM_SYNCOBJ_CREATE_SIGNALED, DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy,
-    DrmSyncobjEventfd, DrmSyncobjHandle, DrmSyncobjTimelineArray, DrmSyncobjTransfer,
+    DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
+    DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+    DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd, DrmSyncobjHandle,
+    DrmSyncobjTimelineArray, DrmSyncobjTimelineWait, DrmSyncobjTransfer, SYNCOBJ_WAIT_NO_DEADLINE,
 };
 use ftlproxy_wire::Errno;
 
@@ -169,6 +170,31 @@ pub fn query_timeline(file: &dyn DeviceFile, handle: u32) -> Result<u64, Errno> 
     }
 }
 
+/// Waits for timeline `point` on DRM syncobj `handle` on `file`, retrying on `EINTR`.
+///
+/// # Errors
+///
+/// Fails with the error number of the ioctl.
+pub fn wait_timeline(file: &dyn DeviceFile, handle: u32, point: u64) -> Result<(), Errno> {
+    let mut args = DrmSyncobjTimelineWait {
+        handles: ptr::from_ref(&handle).expose_provenance() as u64,
+        points: ptr::from_ref(&point).expose_provenance() as u64,
+        timeout_nsec: SYNCOBJ_WAIT_NO_DEADLINE,
+        count_handles: 1,
+        flags: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+        ..Default::default()
+    };
+    loop {
+        // SAFETY: `args.handles` points to the live `handle` and `args.points` points to the live
+        // `point` (`count_handles = 1`) for the entire duration of the ioctl.
+        match unsafe { call(file, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &mut args) } {
+            Ok(()) => return Ok(()),
+            Err(errno) if errno == Errno::EINTR => {}
+            Err(errno) => return Err(errno),
+        }
+    }
+}
+
 /// Registers `eventfd` to be signalled when timeline `point` of DRM syncobj `handle` signals.
 ///
 /// # Errors
@@ -202,21 +228,25 @@ mod tests {
     use ftlproxy_uapi::drm::{
         DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
         DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
-        DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TRANSFER,
-        DRM_SYNCOBJ_CREATE_SIGNALED, DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy,
-        DrmSyncobjEventfd, DrmSyncobjHandle, DrmSyncobjTimelineArray, DrmSyncobjTransfer,
+        DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
+        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_SYNCOBJ_CREATE_SIGNALED,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy,
+        DrmSyncobjEventfd, DrmSyncobjHandle, DrmSyncobjTimelineArray, DrmSyncobjTimelineWait,
+        DrmSyncobjTransfer, SYNCOBJ_WAIT_NO_DEADLINE,
     };
     use ftlproxy_wire::Errno;
 
     use super::{
         create, destroy, fd_to_handle, handle_to_fd, query_timeline, register_eventfd,
-        signal_binary, signal_timeline, transfer_point,
+        signal_binary, signal_timeline, transfer_point, wait_timeline,
     };
     use crate::DeviceFile;
 
     struct FakeDevice {
         seen_cmds: RefCell<Vec<u32>>,
         query_eintr_once: RefCell<bool>,
+        wait_eintr_once: RefCell<bool>,
+        wait_error: RefCell<Option<Errno>>,
         export_fd: RefCell<Option<OwnedFd>>,
     }
 
@@ -225,8 +255,34 @@ mod tests {
             FakeDevice {
                 seen_cmds: RefCell::new(Vec::new()),
                 query_eintr_once: RefCell::new(true),
+                wait_eintr_once: RefCell::new(true),
+                wait_error: RefCell::new(None),
                 export_fd: RefCell::new(None),
             }
+        }
+        unsafe fn timeline_wait_ioctl(&self, arg: *mut c_void) -> Result<(), Errno> {
+            let mut eintr = self.wait_eintr_once.borrow_mut();
+            if *eintr {
+                *eintr = false;
+                return Err(Errno::EINTR);
+            }
+            if let Some(errno) = *self.wait_error.borrow() {
+                return Err(errno);
+            }
+            // SAFETY: test double receives `&mut DrmSyncobjTimelineWait` from `call`.
+            let args = unsafe { &*arg.cast::<DrmSyncobjTimelineWait>() };
+            assert_eq!(args.count_handles, 1);
+            assert_eq!(args.flags, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL);
+            assert_eq!(args.timeout_nsec, SYNCOBJ_WAIT_NO_DEADLINE);
+            let handle_ptr =
+                std::ptr::with_exposed_provenance::<u32>(usize::try_from(args.handles).unwrap());
+            let point_ptr =
+                std::ptr::with_exposed_provenance::<u64>(usize::try_from(args.points).unwrap());
+            // SAFETY: `wait_timeline` passes valid pointers to one handle and point.
+            assert_eq!(unsafe { *handle_ptr }, 7);
+            // SAFETY: `wait_timeline` passes valid pointers to one handle and point.
+            assert_eq!(unsafe { *point_ptr }, 88);
+            Ok(())
         }
     }
 
@@ -327,6 +383,8 @@ mod tests {
                     }
                     Ok(())
                 }
+                // SAFETY: test double receives `&mut DrmSyncobjTimelineWait` from `call`.
+                DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT => unsafe { self.timeline_wait_ioctl(arg) },
                 DRM_IOCTL_SYNCOBJ_EVENTFD => {
                     // SAFETY: test double receives `&mut DrmSyncobjEventfd` from `call`.
                     let args = unsafe { &*arg.cast::<DrmSyncobjEventfd>() };
@@ -359,6 +417,19 @@ mod tests {
         assert_eq!(signal_binary(&device, 7), Ok(()));
         assert_eq!(signal_timeline(&device, 7, 99), Ok(()));
         assert_eq!(query_timeline(&device, 7), Ok(123));
+        assert_eq!(wait_timeline(&device, 7, 88), Ok(()));
+        assert_eq!(
+            device
+                .seen_cmds
+                .borrow()
+                .iter()
+                .filter(|&&cmd| cmd == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)
+                .count(),
+            2,
+            "wait_timeline must retry once on EINTR"
+        );
+        *device.wait_error.borrow_mut() = Some(Errno::EIO);
+        assert_eq!(wait_timeline(&device, 7, 88), Err(Errno::EIO));
         assert_eq!(register_eventfd(&device, 7, 55, left.as_fd()), Ok(()));
     }
 }

@@ -25,7 +25,10 @@ fn guest_ram_objects_have_backend_ids_and_close_unbinds_without_executor_calls()
     setup.close(first);
     assert_eq!(
         setup.seen(),
-        [RecordedRequest::Unbind(created(vm), 0x8000..0x9000)]
+        [
+            RecordedRequest::DrainBinds,
+            RecordedRequest::Unbind(created(vm), 0x8000..0x9000),
+        ]
     );
     let object = ObjectId::new(first).unwrap();
     let usage = setup.objects.usage();

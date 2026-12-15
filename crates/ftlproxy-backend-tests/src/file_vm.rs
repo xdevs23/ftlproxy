@@ -115,6 +115,10 @@ impl Session for StandInSession {
             other => panic!("the stand-in tests send no {other:?}"),
         }
     }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
+    }
 }
 
 impl StandInSession {
@@ -145,6 +149,7 @@ impl StandInSession {
             called,
             fence,
             banned_queue: None,
+            bind_queue: None,
         }
     }
 }

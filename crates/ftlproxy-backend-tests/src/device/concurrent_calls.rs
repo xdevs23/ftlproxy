@@ -299,6 +299,7 @@ impl ConcurrentSession {
                 },
                 fence: None,
                 banned_queue: None,
+                bind_queue: None,
             })
         };
         match behavior {
@@ -449,7 +450,12 @@ impl Session for ConcurrentSession {
             },
             fence,
             banned_queue: None,
+            bind_queue: None,
         }))
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
     }
 }
 

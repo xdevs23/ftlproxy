@@ -25,8 +25,10 @@ mod userptr;
 
 const FIRST_ID: u32 = 100;
 const VM: u32 = 7;
+const BIND_QUEUE: u32 = 8;
 const QUEUE: u32 = 9;
 const POINT: u64 = 3;
+const BIND_POINT: u64 = 5;
 const CREATOR: SessionId = SessionId(4);
 const IMPORTER: SessionId = SessionId(5);
 

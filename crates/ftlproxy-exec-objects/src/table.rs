@@ -51,4 +51,8 @@ impl<T> Table<T> {
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.by_id.values()
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
+        self.by_id.iter().map(|(&id, value)| (id, value))
+    }
 }

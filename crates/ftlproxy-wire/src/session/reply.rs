@@ -39,6 +39,8 @@ pub struct Executed<B> {
     pub fence: Option<Fence>,
     /// The queue that was found banned when the call failed, if any.
     pub banned_queue: Option<QueueId>,
+    /// The default bind queue created for a new VM with a timeline, if any.
+    pub bind_queue: Option<QueueId>,
 }
 
 /// A point on the timeline of a queue. Points start at 1.
@@ -94,6 +96,8 @@ struct ExecutedBody {
     queue: u32,
     banned_queue: u32,
     point: u64,
+    bind_queue: u32,
+    reserved: u32,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -151,6 +155,8 @@ impl<B: AsRef<[u8]>> Executed<B> {
             queue: QueueId::raw(self.fence.map(|fence| fence.queue)),
             banned_queue: QueueId::raw(self.banned_queue),
             point: self.fence.map_or(0, |fence| fence.point.get()),
+            bind_queue: QueueId::raw(self.bind_queue),
+            reserved: 0,
         };
         encode(out, kind, request, &[body.as_bytes(), args, segments])
     }
@@ -159,11 +165,15 @@ impl<B: AsRef<[u8]>> Executed<B> {
 impl<'a> Executed<&'a mut [u8]> {
     pub(crate) fn read(payload: &mut Payload<'a>) -> Result<Self, WireError> {
         let body: ExecutedBody = payload.head()?;
+        if body.reserved != 0 {
+            return Err(WireError::Malformed);
+        }
         let fence = match (body.queue, body.point) {
             (0, 0) => None,
             (queue, point) => Some(Fence::read(queue, point)?),
         };
         let banned_queue = QueueId::new(body.banned_queue);
+        let bind_queue = QueueId::new(body.bind_queue);
         let args = payload.bytes(body.args_len as usize)?;
         let result = match body.errno {
             0 => Ok(payload.rest()),
@@ -173,6 +183,7 @@ impl<'a> Executed<&'a mut [u8]> {
             called: Called { result, args },
             fence,
             banned_queue,
+            bind_queue,
         })
     }
 
@@ -183,6 +194,7 @@ impl<'a> Executed<&'a mut [u8]> {
             called: self.called.into_owned(),
             fence: self.fence,
             banned_queue: self.banned_queue,
+            bind_queue: self.bind_queue,
         }
     }
 }
