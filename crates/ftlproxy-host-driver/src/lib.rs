@@ -68,6 +68,14 @@ pub trait Node: DeviceFile + Send + Sync {
     ///
     /// Fails with the error number of the driver, such as for a file that is no dma-buf.
     fn fd_to_handle(&self, buffer: BorrowedFd<'_>) -> Result<u32, Errno>;
+
+    /// Opens a separate DRM file description on the same render node with its own driver-private VM.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `EOPNOTSUPP` for nodes that cannot be reopened, or with the error number of opening
+    /// or checking the render node.
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno>;
 }
 
 pub trait Mapped: Send + Sync {

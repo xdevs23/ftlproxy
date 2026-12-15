@@ -6,6 +6,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::thread::RawPthread;
+use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
@@ -41,20 +42,48 @@ pub(crate) struct RenderNode<V> {
     memory: Arc<File>,
     wake: WakeSignal,
     vendor: V,
+    render: Arc<Path>,
+    driver: Arc<[u8]>,
 }
 
 impl<V> RenderNode<V> {
-    pub(crate) fn new(fd: OwnedFd, wake: WakeSignal, vendor: V) -> io::Result<RenderNode<V>> {
+    pub(crate) fn new(
+        fd: OwnedFd,
+        wake: WakeSignal,
+        vendor: V,
+        render: Arc<Path>,
+        driver: Arc<[u8]>,
+    ) -> io::Result<RenderNode<V>> {
         let memory = File::options()
             .read(true)
             .write(true)
             .open("/proc/self/mem")?;
-        Ok(RenderNode {
-            file: Arc::new(File::from(fd)),
-            memory: Arc::new(memory),
+        Ok(RenderNode::from_parts(
+            fd,
+            Arc::new(memory),
             wake,
             vendor,
-        })
+            render,
+            driver,
+        ))
+    }
+
+    fn from_parts(
+        fd: OwnedFd,
+        memory: Arc<File>,
+        wake: WakeSignal,
+        vendor: V,
+        render: Arc<Path>,
+        driver: Arc<[u8]>,
+    ) -> RenderNode<V> {
+        RenderNode {
+            file: Arc::new(File::from(fd)),
+            memory,
+            wake,
+            vendor,
+            render,
+            driver,
+        }
     }
 
     pub(crate) fn file(&self) -> &Arc<File> {
@@ -121,6 +150,20 @@ impl<V: HostVendorDriver> Node for RenderNode<V> {
 
     fn fd_to_handle(&self, buffer: BorrowedFd<'_>) -> Result<u32, Errno> {
         prime::fd_to_handle(self.file.as_fd(), buffer)
+    }
+
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
+        let fd = crate::reopen_render(&self.render, &self.driver)
+            .map_err(|error| errno(&error))?
+            .0;
+        Ok(Arc::new(RenderNode::from_parts(
+            fd,
+            self.memory.clone(),
+            self.wake,
+            self.vendor,
+            self.render.clone(),
+            self.driver.clone(),
+        )))
     }
 }
 

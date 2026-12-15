@@ -26,6 +26,7 @@ use zerocopy::FromBytes;
 use bind::UserptrBinder;
 
 mod bind;
+mod copy;
 pub mod policy;
 mod region;
 pub mod register;
@@ -86,9 +87,9 @@ impl HostDriver for AmdgpuHost {
 
     fn copy_engine(
         &self,
-        _node: &Arc<dyn Node>,
+        node: &Arc<dyn Node>,
     ) -> Result<Option<Box<dyn CopyEngine>>, CopyFailure> {
-        Ok(None)
+        copy::open(node).map_err(CopyFailure::from)
     }
 
     fn sweep(&self, call: &mut SessionCall<'_>) {

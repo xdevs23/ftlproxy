@@ -1044,6 +1044,10 @@ impl Node for FakeNode {
         let _reopened = state.dma_bufs.insert(dma_buf, reopened);
         Ok(reopened)
     }
+
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 pub(crate) fn node_file(node: &Arc<FakeNode>) -> NodeFile {

@@ -197,6 +197,10 @@ impl Node for RecordingNode {
     fn fd_to_handle(&self, _: BorrowedFd<'_>) -> Result<u32, Errno> {
         Err(Errno::EOPNOTSUPP)
     }
+
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 fn session_for(driver: &str) -> (Arc<RecordingNode>, LocalSession<Vendor>) {

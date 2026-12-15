@@ -66,4 +66,8 @@ impl Node for FailingNode {
     fn fd_to_handle(&self, _: BorrowedFd<'_>) -> Result<u32, Errno> {
         Err(self.errno)
     }
+
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }

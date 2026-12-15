@@ -355,6 +355,10 @@ impl Node for StandInNode {
     fn fd_to_handle(&self, buffer: BorrowedFd<'_>) -> Result<u32, Errno> {
         self.fake.fd_to_handle(buffer)
     }
+
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
+        self.fake.reopen()
+    }
 }
 
 pub(super) fn node_file(node: &Arc<StandInNode>) -> NodeFile {

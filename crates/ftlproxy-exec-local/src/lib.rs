@@ -49,10 +49,10 @@ mod watches;
 use call::{execute_deferred, execute_sync};
 
 pub struct Local<V> {
-    render: PathBuf,
+    render: Arc<Path>,
     wake: WakeSignal,
     vendor: V,
-    driver: Vec<u8>,
+    driver: Arc<[u8]>,
     sessions: AtomicU32,
     exports: Arc<Exports>,
     timelines: Arc<Timelines>,
@@ -75,10 +75,10 @@ impl<V: HostVendorDriver> Local<V> {
             .map_err(|errno| LocalOpenError::VersionUnread(ftlproxy_executor::io_error(errno)))?;
         let vendor = pick_vendor(&version.name, pick).map_err(LocalOpenError::DriverUnserved)?;
         Ok(Local {
-            render,
+            render: Arc::from(render),
             wake,
             vendor,
-            driver: version.name,
+            driver: Arc::from(version.name),
             sessions: AtomicU32::new(0),
             exports: Arc::default(),
             timelines: Arc::default(),
@@ -103,16 +103,17 @@ impl<V: HostVendorDriver> Local<V> {
     }
 
     fn reopen(&self) -> io::Result<(OwnedFd, DrmVersion<Vec<u8>>)> {
-        let fd = open_node(&self.render)?;
-        let version = drm_version(fd.as_fd()).map_err(ftlproxy_executor::io_error)?;
-        if version.name != self.driver {
-            return Err(ftlproxy_executor::io_error(Errno::ENODEV));
-        }
-        Ok((fd, version))
+        reopen_render(&self.render, &self.driver)
     }
 
     fn node(&self) -> io::Result<RenderNode<V>> {
-        RenderNode::new(self.reopen()?.0, self.wake, self.vendor)
+        RenderNode::new(
+            self.reopen()?.0,
+            self.wake,
+            self.vendor,
+            self.render.clone(),
+            self.driver.clone(),
+        )
     }
 
     fn session(&self, events: Events) -> Result<LocalSession<V>, Errno> {
@@ -672,6 +673,18 @@ impl<V: HostVendorDriver> LocalSession<V> {
             }
         })
     }
+}
+
+pub(crate) fn reopen_render(
+    render: &Path,
+    driver: &[u8],
+) -> io::Result<(OwnedFd, DrmVersion<Vec<u8>>)> {
+    let fd = open_node(render)?;
+    let version = drm_version(fd.as_fd()).map_err(ftlproxy_executor::io_error)?;
+    if version.name != driver {
+        return Err(ftlproxy_executor::io_error(Errno::ENODEV));
+    }
+    Ok((fd, version))
 }
 
 fn open_node(render: &Path) -> io::Result<OwnedFd> {

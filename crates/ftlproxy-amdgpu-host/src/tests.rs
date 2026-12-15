@@ -17,6 +17,7 @@ use ftlproxy_core::walk::Feature;
 use ftlproxy_host_driver::bind::{
     BindError, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryMap,
 };
+use ftlproxy_host_driver::copy::CopyFailure;
 use ftlproxy_host_driver::region::RegionSizeError;
 use ftlproxy_host_driver::sweep::{Recorded, Replied, SweepReport};
 use ftlproxy_host_driver::{DeviceFile, HostDriver, Mapped, Node};
@@ -109,6 +110,10 @@ impl Node for FakeNode {
     }
 
     fn fd_to_handle(&self, _: BorrowedFd<'_>) -> Result<u32, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
         Err(Errno::EOPNOTSUPP)
     }
 }
@@ -253,8 +258,14 @@ fn mmap_offset_counted_engine_and_unsupported_methods() {
         AmdgpuHost.bind_completion(None).err(),
         Some(Errno::EOPNOTSUPP)
     );
-    let shared: Arc<dyn Node> = node;
-    assert!(AmdgpuHost.copy_engine(&shared).unwrap().is_none());
+    let failing: Arc<dyn Node> = FakeNode::new(|_, _| Err(Errno::ENODEV));
+    assert_eq!(
+        AmdgpuHost.copy_engine(&failing).err(),
+        Some(CopyFailure {
+            step: "query",
+            errno: Some(Errno::ENODEV),
+        })
+    );
 }
 
 #[test]

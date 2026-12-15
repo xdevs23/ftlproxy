@@ -8,8 +8,8 @@ use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
 use ftlproxy_host_driver::copy::CopyFailure;
 use ftlproxy_host_driver::{HostDriver, Node};
 use ftlproxy_uapi_amdgpu::{
-    AMDGPU_VA_OP_CLEAR, DRM_IOCTL_AMDGPU_GEM_MMAP, DRM_IOCTL_AMDGPU_GEM_VA, DrmAmdgpuGemMmap,
-    DrmAmdgpuGemMmapIn, DrmAmdgpuGemVa,
+    AMDGPU_INFO_HW_IP_INFO, AMDGPU_VA_OP_CLEAR, DRM_IOCTL_AMDGPU_GEM_MMAP, DRM_IOCTL_AMDGPU_GEM_VA,
+    DRM_IOCTL_AMDGPU_INFO, DrmAmdgpuGemMmap, DrmAmdgpuGemMmapIn, DrmAmdgpuGemVa, DrmAmdgpuInfo,
 };
 use ftlproxy_uapi_xe::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_GEM_MMAP_OFFSET,
@@ -128,7 +128,17 @@ fn the_host_driver_routes_amdgpu_mmap_offset_and_memory_binder() {
 
     let node = Arc::new(FailingNode::new(FAILURE));
     let shared: Arc<dyn Node> = node.clone();
-    assert!(amdgpu_vendor().copy_engine(&shared).unwrap().is_none());
+    assert_eq!(
+        amdgpu_vendor().copy_engine(&shared).err(),
+        Some(CopyFailure {
+            step: "query",
+            errno: Some(FAILURE),
+        })
+    );
+    let [issued]: [Issued; 1] = node.issued().try_into().unwrap();
+    assert_eq!(issued.cmd, DRM_IOCTL_AMDGPU_INFO);
+    let info = DrmAmdgpuInfo::read_from_bytes(&issued.arg).unwrap();
+    assert_eq!(info.query, AMDGPU_INFO_HW_IP_INFO);
     let mut binder = amdgpu_vendor().memory_binder(&shared).unwrap();
     let span = 0x1000..0x3000;
     assert_eq!(

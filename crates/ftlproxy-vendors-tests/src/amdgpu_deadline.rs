@@ -96,6 +96,9 @@ impl Node for FakeNode {
     fn fd_to_handle(&self, _: BorrowedFd<'_>) -> Result<u32, Errno> {
         Err(Errno::EOPNOTSUPP)
     }
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 struct NoVms;

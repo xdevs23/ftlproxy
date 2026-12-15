@@ -187,6 +187,10 @@ impl Node for VgemNode {
     fn fd_to_handle(&self, buffer: BorrowedFd<'_>) -> Result<u32, Errno> {
         prime::fd_to_handle(self.0.as_fd(), buffer)
     }
+
+    fn reopen(&self) -> Result<Arc<dyn Node>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
 
 fn session(path: &PathBuf, id: u32, exports: &Arc<Exports>) -> LocalSession<Vendor> {
