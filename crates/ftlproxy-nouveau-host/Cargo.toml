@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-nouveau-host"
+description = "The host half of the nouveau vendor: the calls of the nouveau driver that the host issues on a render node, and the rules of the host for the calls that it forwards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-nouveau.workspace = true
+ftlproxy-uapi-nouveau.workspace = true
+ftlproxy-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+ftlproxy-uapi.workspace = true
+ftlproxy-wire = { workspace = true, features = ["alloc"] }

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+[package]
+name = "ftlproxy-nouveau"
+description = "Walks, the registry and the guest driver of the nouveau uAPI"
+version.workspace = true
+edition.workspace = true
+license = "GPL-2.0-only OR GPL-3.0-only"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-uapi-nouveau.workspace = true
+ftlproxy-wire.workspace = true
+zerocopy.workspace = true
