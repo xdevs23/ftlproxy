@@ -11,7 +11,8 @@ use std::slice;
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_amdgpu::{DRIVER_NAME, nr};
-use ftlproxy_backend_objects::{CallArgs, Failure, Forwarded, Guest, HoldTimes, Objects, Shares};
+use ftlproxy_backend_objects::{CallArgs, Failure, Forwarded, Objects, SessionPeers, Shares};
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::driver::Condition;
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
@@ -26,7 +27,8 @@ use ftlproxy_host_driver::bind::{
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
 use ftlproxy_host_driver::region::RegionSizeError;
 use ftlproxy_host_driver::{
-    DeviceFile, HostDriver, Mapped, Node, SessionCall, UserFenceWait, page_size,
+    DeviceFile, FileCall, HostDriver, HostVendorDriver, Mapped, Node, SessionCall, UserFenceWait,
+    page_size,
 };
 use ftlproxy_log::CountedEngine;
 use ftlproxy_residency_direct::Direct;
@@ -75,6 +77,21 @@ enum Op {
     Close {
         handle: u32,
     },
+}
+
+/// A session of `vendor` on the host file `node_file`, alone in its group.
+fn local_session<V: HostVendorDriver>(vendor: V, node_file: NodeFile) -> Box<dyn InProcessSession> {
+    let tables = SessionTables::default();
+    let session = LocalSession::new(
+        SessionId(1),
+        vendor,
+        node_file,
+        discard_events(),
+        None,
+        page_size(),
+        tables,
+    );
+    Box::new(session.unwrap())
 }
 
 impl Op {
@@ -248,16 +265,6 @@ impl Node for FakeAmdgpuNode {
     }
 }
 
-struct NoHold;
-
-impl Guest for NoHold {
-    fn hold(&self) -> Result<(), Errno> {
-        Ok(())
-    }
-
-    fn resume(&self, _: HoldTimes) {}
-}
-
 struct GuestRamCreate;
 
 impl Walk for GuestRamCreate {
@@ -292,6 +299,8 @@ impl Walk for GuestRamCreate {
 
 #[derive(Clone, Copy)]
 struct GuestRamAmdgpu(Vendor);
+
+impl FileRegistry for GuestRamAmdgpu {}
 
 impl Registry for GuestRamAmdgpu {
     fn ioctl<V: Visitor>(&self, ioctl_nr: u32) -> Option<Ioctl<V>> {
@@ -334,23 +343,18 @@ impl DirectHarness {
             node: node.clone(),
             file: Arc::new(File::open("/dev/null").unwrap()),
         };
-        let session: Box<dyn InProcessSession> = Box::new(LocalSession::new(
-            SessionId(1),
-            vendor,
-            node_file,
-            discard_events(),
-            None,
-            page_size(),
-            SessionTables::default(),
-        ));
+        let session = local_session(vendor, node_file);
         let direct = Arc::new(Direct::new(vendor));
         let objects = Objects::new(
             GuestRamAmdgpu(vendor),
             direct.clone(),
             Some(direct),
             None,
-            Box::new(NoHold),
-            Arc::new(Shares::new(Arc::new(|_| {}))),
+            Box::new(crate::NoHold),
+            SessionPeers {
+                shares: Arc::new(Shares::new(Arc::new(|_| {}))),
+                listed: crate::listed_alone(),
+            },
             Arc::default(),
         );
         let ram_len = usize::try_from(8 * page).unwrap();
@@ -391,6 +395,7 @@ impl DirectHarness {
                 args: args.as_bytes(),
                 segments: &[],
                 pages: &mut list,
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         )?;
@@ -823,6 +828,8 @@ struct UnfinishedVendor {
     mode: UnfinishedMode,
 }
 
+impl FileRegistry for UnfinishedVendor {}
+
 impl Registry for UnfinishedVendor {
     fn ioctl<V: Visitor>(&self, ioctl_nr: u32) -> Option<Ioctl<V>> {
         self.vendor.ioctl(ioctl_nr)
@@ -877,7 +884,7 @@ impl HostDriver for UnfinishedVendor {
 
     fn shared_region_size(
         &self,
-        _: &mut SessionCall<'_>,
+        _: &mut FileCall<'_>,
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
         Ok(None)
     }
@@ -899,23 +906,18 @@ fn direct_memory_only_unfinished_bind_and_unbind_lose_session() {
             node,
             file: Arc::new(File::open("/dev/null").unwrap()),
         };
-        let mut session: Box<dyn InProcessSession> = Box::new(LocalSession::new(
-            SessionId(1),
-            UnfinishedVendor { vendor, mode },
-            node_file,
-            discard_events(),
-            None,
-            page_size(),
-            SessionTables::default(),
-        ));
+        let mut session = local_session(UnfinishedVendor { vendor, mode }, node_file);
         let direct = Arc::new(Direct::new(vendor));
         let mut objects = Objects::new(
             GuestRamAmdgpu(vendor),
             direct.clone(),
             Some(direct),
             None,
-            Box::new(NoHold),
-            Arc::new(Shares::new(Arc::new(|_| {}))),
+            Box::new(crate::NoHold),
+            SessionPeers {
+                shares: Arc::new(Shares::new(Arc::new(|_| {}))),
+                listed: crate::listed_alone(),
+            },
             Arc::default(),
         );
         let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), ram_len)]).unwrap();
@@ -938,6 +940,7 @@ fn direct_memory_only_unfinished_bind_and_unbind_lose_session() {
                     args: create.as_bytes(),
                     segments: &[],
                     pages: &mut list,
+                    max_return_segments: u32::MAX,
                 },
                 |_| Ok(()),
             )
@@ -971,6 +974,7 @@ fn direct_memory_only_unfinished_bind_and_unbind_lose_session() {
                 args: va.as_bytes(),
                 segments: &[],
                 pages: &mut [],
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         );
@@ -984,6 +988,7 @@ fn direct_memory_only_unfinished_bind_and_unbind_lose_session() {
                 args: va.as_bytes(),
                 segments: &[],
                 pages: &mut [],
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         );

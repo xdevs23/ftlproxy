@@ -17,22 +17,29 @@ workspace = true
 [dev-dependencies]
 ftlproxy-amdgpu.workspace = true
 ftlproxy-backend-objects.workspace = true
+ftlproxy-backend-region.workspace = true
 ftlproxy-core.workspace = true
 ftlproxy-exec-local.workspace = true
+ftlproxy-exec-snapshot.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-guest.workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-log.workspace = true
+ftlproxy-nouveau.workspace = true
+ftlproxy-nvidia.workspace = true
 ftlproxy-residency.workspace = true
 ftlproxy-residency-direct.workspace = true
 ftlproxy-residency-mirrored.workspace = true
 ftlproxy-uapi.workspace = true
 ftlproxy-uapi-amdgpu.workspace = true
+ftlproxy-uapi-nouveau.workspace = true
+ftlproxy-uapi-nvidia.workspace = true
 ftlproxy-uapi-xe.workspace = true
 ftlproxy-vendors-host.workspace = true
 ftlproxy-vm = { workspace = true, features = ["alloc"] }
 ftlproxy-wire = { workspace = true, features = ["alloc"] }
 ftlproxy-xe.workspace = true
+ftlproxy-xe-test-support.workspace = true
 rustix = { workspace = true, features = ["time"] }
 vm-memory.workspace = true
 zerocopy.workspace = true

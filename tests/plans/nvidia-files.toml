@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+drivers = ["nvidia-drm"]
+
+[[step]]
+name = "device presented"
+action = "presented_device"
+
+[[step]]
+name = "numbers of the control file"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidiactl", "numbers"]
+json = { "/major" = 195, "/minor" = 255 }
+
+[[step]]
+name = "numbers of the file of the GPU"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidia3", "numbers"]
+json = { "/major" = 195, "/minor" = 3 }
+
+[[step]]
+name = "version of the host driver"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidiactl", "version"]
+json = { "/reply" = 1, "/version" = "595.112.07" }
+[[step.relay_log]]
+event = "call"
+nr = 210
+
+[[step]]
+name = "cards of the host"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidiactl", "cards"]
+[step.action.run.json]
+"/cards/0/gpu_id" = 0x100
+"/cards/0/minor_number" = 3
+"/cards/0/bus" = 1
+"/cards/0/vendor_id" = 0x10de
+"/cards/0/device_id" = 0x0001
+"/cards/0/reg_size" = 32768
+"/cards/0/fb_size" = 32768
+[[step.relay_log]]
+event = "call"
+nr = 200
+
+[[step]]
+name = "status of the GPU on its file"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidia3", "status", "--bus", "1"]
+json = { "/status" = 0 }
+[[step.relay_log]]
+event = "call"
+nr = 209
+
+[[step]]
+name = "escape that changes a setting of the host"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidiactl", "escape", "--nr", "214", "--size", "8"]
+status = 1
+json = { "/errno" = 25 }
+
+[[step]]
+name = "escape without a walk"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidiactl", "escape", "--nr", "92", "--size", "8"]
+status = 1
+json = { "/errno" = 25 }
+
+[[step]]
+name = "escape of another size than its parameters"
+[step.action.run]
+command = ["ftlproxy-nvidia-files", "/dev/nvidiactl", "escape", "--nr", "210", "--size", "8"]
+status = 1
+json = { "/errno" = 25 }

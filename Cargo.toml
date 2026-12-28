@@ -103,6 +103,11 @@ ftlproxy-levelzero = { path = "crates/ftlproxy-levelzero" }
 ftlproxy-log = { path = "crates/ftlproxy-log" }
 ftlproxy-mutex-lock = { path = "crates/ftlproxy-mutex-lock" }
 ftlproxy-media = { path = "crates/ftlproxy-media" }
+ftlproxy-nouveau = { path = "crates/ftlproxy-nouveau" }
+ftlproxy-nouveau-host = { path = "crates/ftlproxy-nouveau-host" }
+ftlproxy-nvidia = { path = "crates/ftlproxy-nvidia" }
+ftlproxy-nvidia-files = { path = "crates/ftlproxy-nvidia-files" }
+ftlproxy-nvidia-host = { path = "crates/ftlproxy-nvidia-host" }
 ftlproxy-out-dir = { path = "crates/ftlproxy-out-dir" }
 ftlproxy-plan = { path = "crates/ftlproxy-plan" }
 ftlproxy-plan-tests = { path = "crates/ftlproxy-plan-tests" }
@@ -120,6 +125,8 @@ ftlproxy-test-relay = { path = "crates/ftlproxy-test-relay" }
 ftlproxy-thread-join = { path = "crates/ftlproxy-thread-join" }
 ftlproxy-uapi = { path = "crates/ftlproxy-uapi" }
 ftlproxy-uapi-amdgpu = { path = "crates/ftlproxy-uapi-amdgpu" }
+ftlproxy-uapi-nouveau = { path = "crates/ftlproxy-uapi-nouveau" }
+ftlproxy-uapi-nvidia = { path = "crates/ftlproxy-uapi-nvidia" }
 ftlproxy-uapi-xe = { path = "crates/ftlproxy-uapi-xe" }
 ftlproxy-vendors = { path = "crates/ftlproxy-vendors" }
 ftlproxy-vendors-host = { path = "crates/ftlproxy-vendors-host" }

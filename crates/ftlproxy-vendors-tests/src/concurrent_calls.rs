@@ -218,7 +218,8 @@ fn session_for(driver: &str) -> (Arc<RecordingNode>, LocalSession<Vendor>) {
         None,
         page_size(),
         SessionTables::default(),
-    );
+    )
+    .unwrap();
     (node, session)
 }
 

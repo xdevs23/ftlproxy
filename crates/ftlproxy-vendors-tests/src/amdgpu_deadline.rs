@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use ftlproxy_amdgpu::{Amdgpu, DRIVER_NAME, nr};
 use ftlproxy_core::driver::DriverState;
 use ftlproxy_core::rewrite::ClockId;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Registry};
+use ftlproxy_core::walk::{
+    CallerMemory, Completion, DeviceFact, FactObject, MemoryObject, ObjectFact, Queue, Registry,
+};
 use ftlproxy_exec_local::{LocalSession, NodeFile, SessionTables};
 use ftlproxy_executor::Session;
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
@@ -167,8 +169,14 @@ impl GuestFile for StubFile {
     fn handle(&mut self) -> Result<u32, Errno> {
         unreachable!()
     }
-    fn mmap_offset(&mut self, _: u32) -> Result<u64, Errno> {
+    fn object_fact(&mut self, _: FactObject, _: ObjectFact) -> Result<u64, Errno> {
         unreachable!()
+    }
+    fn device_fact(&mut self, _: DeviceFact) -> Result<u32, Errno> {
+        unreachable!("a wait names no fact of the device")
+    }
+    fn character_file(&mut self, _: u32) -> Result<Option<SessionId>, Errno> {
+        unreachable!("a wait names no character file")
     }
     fn queue(&mut self, _: QueueId) -> Result<Queue, Errno> {
         Err(Errno::ENOENT)
@@ -274,7 +282,8 @@ fn setup_session() -> (
         None,
         page_size(),
         SessionTables::default(),
-    );
+    )
+    .unwrap();
     let mut create = DrmAmdgpuGemCreate::default();
     let input: &mut DrmAmdgpuGemCreateIn = zerocopy::transmute_mut!(&mut create);
     *input = DrmAmdgpuGemCreateIn {

@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 ftlproxy-amdgpu.workspace = true
 ftlproxy-core.workspace = true
+ftlproxy-nouveau.workspace = true
+ftlproxy-nvidia.workspace = true
 ftlproxy-xe.workspace = true
 
 [dev-dependencies]

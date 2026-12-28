@@ -7,10 +7,12 @@ use ftlproxy_amdgpu::DRIVER_NAME as AMDGPU_DRIVER_NAME;
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
 use ftlproxy_host_driver::copy::CopyFailure;
 use ftlproxy_host_driver::{HostDriver, Node};
+use ftlproxy_nouveau::DRIVER_NAME as NOUVEAU_DRIVER_NAME;
 use ftlproxy_uapi_amdgpu::{
     AMDGPU_INFO_HW_IP_INFO, AMDGPU_VA_OP_CLEAR, DRM_IOCTL_AMDGPU_GEM_MMAP, DRM_IOCTL_AMDGPU_GEM_VA,
     DRM_IOCTL_AMDGPU_INFO, DrmAmdgpuGemMmap, DrmAmdgpuGemMmapIn, DrmAmdgpuGemVa, DrmAmdgpuInfo,
 };
+use ftlproxy_uapi_nouveau::{DRM_IOCTL_NOUVEAU_GEM_INFO, DrmNouveauGemInfo};
 use ftlproxy_uapi_xe::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, DRM_IOCTL_XE_GEM_MMAP_OFFSET,
     DRM_IOCTL_XE_VM_BIND, DRM_XE_DEVICE_QUERY_GT_LIST, DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
@@ -184,5 +186,32 @@ fn the_host_driver_passes_queue_banned_to_its_vendor() {
         amdgpu_vendor().queue_banned(&node, 7),
         Err(Errno::EOPNOTSUPP)
     );
+    assert_eq!(node.issued(), []);
+}
+
+#[test]
+fn the_host_driver_routes_nouveau_mmap_offset_and_has_no_binder_of_memory() {
+    let nouveau = Vendor::from_drm_name(NOUVEAU_DRIVER_NAME.as_bytes()).unwrap();
+    let node = Arc::new(FailingNode::new(FAILURE));
+    assert_eq!(nouveau.mmap_offset(&*node, 11), Err(FAILURE));
+    let asked = DrmNouveauGemInfo {
+        handle: 11,
+        ..Default::default()
+    };
+    assert_eq!(
+        node.issued(),
+        [Issued {
+            cmd: DRM_IOCTL_NOUVEAU_GEM_INFO,
+            arg: asked.as_bytes().to_vec(),
+        }]
+    );
+
+    let shared: Arc<dyn Node> = node.clone();
+    assert_eq!(
+        nouveau.memory_binder(&shared).err(),
+        Some(MemoryBindError::NoCoherentMapping)
+    );
+    assert!(matches!(nouveau.copy_engine(&shared), Ok(None)));
+    assert_eq!(nouveau.queue_banned(&*node, 7), Err(Errno::EOPNOTSUPP));
     assert_eq!(node.issued(), []);
 }

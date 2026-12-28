@@ -9,7 +9,7 @@ use std::slice;
 use std::sync::{Arc, Mutex, mpsc};
 
 use ftlproxy_amdgpu::{Amdgpu, DRIVER_NAME, info_query, nr};
-use ftlproxy_backend_objects::{Guest, Objects, Shares};
+use ftlproxy_backend_objects::{Objects, SessionPeers, Shares};
 use ftlproxy_core::driver::{Condition, Driver, GuestServices, Rewrite};
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_core::policy::{HostRewrite, Policy};
@@ -296,15 +296,6 @@ impl Node for AmdgpuFakeNode {
     }
 }
 
-struct NoHold;
-
-impl Guest for NoHold {
-    fn hold(&self) -> Result<(), Errno> {
-        Ok(())
-    }
-    fn resume(&self, _: ftlproxy_backend_objects::HoldTimes) {}
-}
-
 struct LocalGuestServices(BTreeMap<u32, u64>);
 
 impl GuestServices for LocalGuestServices {
@@ -355,22 +346,28 @@ impl Harness {
             node: node.clone(),
             file: Arc::new(File::open("/dev/null").unwrap()),
         };
-        let session: Box<dyn Session> = Box::new(LocalSession::new(
-            SessionId(1),
-            vendor,
-            node_file,
-            Arc::new(move |event| sender.send(event).unwrap()),
-            None,
-            page_size(),
-            SessionTables::default(),
-        ));
+        let session: Box<dyn Session> = Box::new(
+            LocalSession::new(
+                SessionId(1),
+                vendor,
+                node_file,
+                Arc::new(move |event| sender.send(event).unwrap()),
+                None,
+                page_size(),
+                SessionTables::default(),
+            )
+            .unwrap(),
+        );
         let objects = Objects::new(
             vendor,
             Arc::new(Mirrored),
             None,
             None,
-            Box::new(NoHold),
-            Arc::new(Shares::new(Arc::new(|_| {}))),
+            Box::new(crate::NoHold),
+            SessionPeers {
+                shares: Arc::new(Shares::new(Arc::new(|_| {}))),
+                listed: crate::listed_alone(),
+            },
             Arc::default(),
         );
         let memory = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
@@ -401,6 +398,7 @@ impl Harness {
                     args,
                     segments,
                     pages,
+                    max_return_segments: u32::MAX,
                 },
                 |_| Ok(()),
             )
@@ -437,6 +435,7 @@ impl Harness {
                 args,
                 segments,
                 pages: &mut [],
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         ) {

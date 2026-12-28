@@ -660,6 +660,7 @@ dependencies = [
 name = "ftlproxy-exec-objects"
 version = "0.1.0"
 dependencies = [
+ "ftlproxy-core",
  "ftlproxy-executor",
  "ftlproxy-host-driver",
  "ftlproxy-log",
@@ -706,7 +707,6 @@ dependencies = [
  "ftlproxy-wire",
  "ftlproxy-xe",
  "ftlproxy-xe-host",
- "ftlproxy-xe-test-support",
  "libc",
  "rustix",
  "tempfile",
@@ -942,6 +942,77 @@ name = "ftlproxy-mutex-lock"
 version = "0.1.0"
 
 [[package]]
+name = "ftlproxy-nouveau"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-core",
+ "ftlproxy-uapi",
+ "ftlproxy-uapi-nouveau",
+ "ftlproxy-wire",
+ "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-nouveau-host"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-core",
+ "ftlproxy-host-driver",
+ "ftlproxy-log",
+ "ftlproxy-nouveau",
+ "ftlproxy-uapi",
+ "ftlproxy-uapi-nouveau",
+ "ftlproxy-wire",
+ "serde",
+ "serde_json",
+ "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-nvidia"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-core",
+ "ftlproxy-uapi",
+ "ftlproxy-uapi-nvidia",
+ "ftlproxy-wire",
+ "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-nvidia-files"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ftlproxy-host-driver",
+ "ftlproxy-report",
+ "ftlproxy-uapi",
+ "ftlproxy-uapi-nvidia",
+ "ftlproxy-wire",
+ "rustix",
+ "serde",
+ "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-nvidia-host"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-core",
+ "ftlproxy-host-driver",
+ "ftlproxy-log",
+ "ftlproxy-nvidia",
+ "ftlproxy-render-nodes",
+ "ftlproxy-uapi",
+ "ftlproxy-uapi-nvidia",
+ "ftlproxy-wire",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zerocopy",
+]
+
+[[package]]
 name = "ftlproxy-out-dir"
 version = "0.1.0"
 dependencies = [
@@ -1147,6 +1218,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ftlproxy-uapi-nouveau"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-uapi",
+ "zerocopy",
+]
+
+[[package]]
+name = "ftlproxy-uapi-nvidia"
+version = "0.1.0"
+dependencies = [
+ "ftlproxy-uapi",
+ "zerocopy",
+]
+
+[[package]]
 name = "ftlproxy-uapi-xe"
 version = "0.1.0"
 dependencies = [
@@ -1161,6 +1248,8 @@ dependencies = [
  "ftlproxy-amdgpu",
  "ftlproxy-build-script",
  "ftlproxy-core",
+ "ftlproxy-nouveau",
+ "ftlproxy-nvidia",
  "ftlproxy-uapi",
  "ftlproxy-xe",
 ]
@@ -1174,6 +1263,8 @@ dependencies = [
  "ftlproxy-core",
  "ftlproxy-host-driver",
  "ftlproxy-log",
+ "ftlproxy-nouveau-host",
+ "ftlproxy-nvidia-host",
  "ftlproxy-uapi",
  "ftlproxy-wire",
  "ftlproxy-xe-host",
@@ -1186,22 +1277,29 @@ version = "0.1.0"
 dependencies = [
  "ftlproxy-amdgpu",
  "ftlproxy-backend-objects",
+ "ftlproxy-backend-region",
  "ftlproxy-core",
  "ftlproxy-exec-local",
+ "ftlproxy-exec-snapshot",
  "ftlproxy-executor",
  "ftlproxy-guest",
  "ftlproxy-host-driver",
  "ftlproxy-log",
+ "ftlproxy-nouveau",
+ "ftlproxy-nvidia",
  "ftlproxy-residency",
  "ftlproxy-residency-direct",
  "ftlproxy-residency-mirrored",
  "ftlproxy-uapi",
  "ftlproxy-uapi-amdgpu",
+ "ftlproxy-uapi-nouveau",
+ "ftlproxy-uapi-nvidia",
  "ftlproxy-uapi-xe",
  "ftlproxy-vendors-host",
  "ftlproxy-vm",
  "ftlproxy-wire",
  "ftlproxy-xe",
+ "ftlproxy-xe-test-support",
  "rustix",
  "vm-memory",
  "zerocopy",
@@ -1313,6 +1411,7 @@ version = "0.1.0"
 dependencies = [
  "ftlproxy-core",
  "ftlproxy-uapi",
+ "ftlproxy-wire",
  "zerocopy",
 ]
 

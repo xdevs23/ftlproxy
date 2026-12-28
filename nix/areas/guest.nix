@@ -113,11 +113,22 @@ let
       ZE_ENABLE_ALT_DRIVERS = lib.concatStringsSep "," vendorsGuest.levelZeroDrivers;
     };
 
-  baseEnvironment = vendorsDriverEnvironment "@profile@" // {
+  guestEnvironment = vendorsDriverEnvironment "@profile@" // {
     PATH = "@profile@/bin:/bin";
     XDG_DATA_DIRS = "@profile@/share";
     OCL_ICD_VENDORS = "@profile@/etc/OpenCL/vendors";
   };
+
+  baseEnvironment =
+    let
+      setTwice = lib.intersectLists (lib.attrNames guestEnvironment) (
+        lib.attrNames vendorsGuest.environment
+      );
+    in
+    assert lib.assertMsg (
+      setTwice == [ ]
+    ) "nix/areas/guest.nix: the vendors set ${toString setTwice}, which the guest sets itself";
+    guestEnvironment // vendorsGuest.environment;
 
   copyingEnvironment = (pkgs.formats.json { }).generate "ftlproxy-guest-environment-copying.json" (
     vendorsGuest.copyingEnvironment
@@ -270,17 +281,19 @@ let
     profile = "${closure.profile}";
   };
 
-  manifest =
-    qemu: file: kernels: closures:
+  manifestOf =
+    modules: qemu: file: kernels: closures:
     (pkgs.formats.json { }).generate file {
       qemu = lib.getExe' qemu "qemu-system-x86_64";
       kernels = lib.mapAttrs (name: kernel: {
         image = "${kernel}/bzImage";
         initramfs = "${guest-initramfs.${name}}/initrd";
-        module = ftlproxy.module.${name}.file;
+        module = modules.${name}.file;
       }) kernels;
       closures = lib.mapAttrs (_: closureFor: closureFor kernels) closures;
     };
+
+  manifest = manifestOf ftlproxy.module;
 
   manifests = suffix: closures: {
     "guests${suffix}" =
@@ -332,6 +345,11 @@ let
     inherit (manifestGuests."") base;
     inherit (manifestGuests."-nixos") nixos;
   };
+
+  host-guests-spike =
+    manifestOf ftlproxy.spike-module ftlproxy.qemu-stock "ftlproxy-host-guests-spike.json"
+      ftlproxy.kernels
+      { inherit (manifestGuests."") base; };
 
   manifestGuests = {
     "" = {
@@ -555,6 +573,7 @@ in
     guest-closure-graphics
     guest-closure-media
     guest-closure-solari
+    host-guests-spike
     ;
 
   lib.hostHarnessNames = map hostHarnessName (lib.attrNames manifestGuests);
@@ -563,6 +582,7 @@ in
     inherit (guestSetOutputs) host-harness host-guests-nixos;
     inherit (nixosFailureManifests) host-guests-nixos-failures;
     inherit (sharingManifests) host-guests-sharing;
+    inherit host-guests-spike;
   }
   // lib.mapAttrs' (
     name: refused: lib.nameValuePair "gpu-check-refuses-${name}" (checkGpuCheckRefuses name refused)

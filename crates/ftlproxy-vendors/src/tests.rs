@@ -2,10 +2,13 @@
 
 extern crate std;
 
+use core::convert::Infallible;
 use std::collections::HashSet;
 
 use ftlproxy_core::driver::Driver;
+use ftlproxy_core::walk::Registry;
 use ftlproxy_uapi::drm::{DRM_COMMAND_BASE, DRM_COMMAND_END};
+use ftlproxy_uapi::ioc_size;
 
 use crate::Vendor;
 
@@ -46,5 +49,22 @@ fn the_table_of_a_vendor_fits_the_range_of_driver_ioctls() {
             "the table of {:?} has {len} ioctls for a range of {range}",
             vendor.drm_name()
         );
+    }
+}
+
+#[test]
+fn every_forwarded_ioctl_is_registered_with_the_command_listed_for_the_vendor() {
+    for vendor in Vendor::listed() {
+        let forwarded = vendor.commands().iter().flatten();
+        for listed in forwarded.filter(|listed| vendor.forwards(listed.nr)) {
+            let registered = vendor.ioctl::<Infallible>(listed.nr);
+            assert_eq!(
+                registered.map(|registered| registered.command(ioc_size(listed.cmd))),
+                Some(Ok(listed.cmd)),
+                "{:?} of {:?}",
+                listed.name,
+                vendor.drm_name()
+            );
+        }
     }
 }

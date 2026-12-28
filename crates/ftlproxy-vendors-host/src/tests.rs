@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ftlproxy_core::DrmName;
+use ftlproxy_core::character::{CharacterDevice, CharacterDevices, NoCharacterDevices, VendorFile};
 use ftlproxy_core::driver::{Condition, Create, Driver, DriverState, GuestServices, Rewrite};
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
 use ftlproxy_core::walk::{Feature, Ioctl, Operation, Registry, Visitor};
@@ -18,10 +19,10 @@ use ftlproxy_host_driver::bind::{
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
 use ftlproxy_host_driver::region::RegionSizeError;
 use ftlproxy_host_driver::sweep::{JsonPointer, Recorded, Replied, SweepReport};
-use ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait};
+use ftlproxy_host_driver::{FileCall, HostDriver, Node, SessionCall, UserFenceWait};
 use ftlproxy_log::CountedEngine;
 use ftlproxy_wire::session::{Compare, ObjectId};
-use ftlproxy_wire::{Called, Errno};
+use ftlproxy_wire::{Called, Errno, SessionFile};
 use serde_json::{Value, json};
 
 mod registered {
@@ -57,6 +58,7 @@ mod without_vendors {
     fn no_name_chooses_a_vendor_when_none_is_registered() {
         assert_eq!(Vendor::listed().count(), 0);
         assert!(Vendor::from_drm_name(b"alpha").is_none());
+        assert!(Vendor::of_character_driver("alpha").is_none());
     }
 }
 
@@ -71,6 +73,12 @@ impl DrmName for Fake<2> {
     const DRM_NAME: &'static str = "alphabet";
 }
 
+impl<const ID: u8> CharacterDevices for Fake<ID> {
+    type Registry = NoCharacterDevices;
+
+    const CHARACTER_DEVICES: &'static [CharacterDevice<NoCharacterDevices>] = &[];
+}
+
 vendors! {
     First(Fake<1>, Fake<1>),
     Second(Fake<2>, Fake<2>),
@@ -78,8 +86,8 @@ vendors! {
 
 fn vendors() -> [(u8, Vendor); 2] {
     [
-        (1, Vendor(Registered::First(Fake))),
-        (2, Vendor(Registered::Second(Fake))),
+        (1, Vendor(Registered::First(VendorFile::render(Fake)))),
+        (2, Vendor(Registered::Second(VendorFile::render(Fake)))),
     ]
 }
 
@@ -224,15 +232,19 @@ impl<const ID: u8> HostDriver for Fake<ID> {
 
     fn shared_region_size(
         &self,
-        call: &mut SessionCall<'_>,
+        query: &mut FileCall<'_>,
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
-        let called = call(u32::from(ID), &[ID], &[]);
+        let called = query(SessionFile::Render, u32::from(ID), &[ID], &[]);
         let size = NonZeroU64::new(u64::from(ID));
         called.map(|_| size).ok_or(RegionSizeError::NotRun)
     }
 
     fn queue_banned(&self, _node: &dyn Node, _handle: u32) -> Result<bool, Errno> {
         Ok(ID == 2)
+    }
+
+    fn character_driver(&self) -> Option<&'static str> {
+        (ID == 2).then_some("beta")
     }
 }
 
@@ -252,9 +264,9 @@ impl<const ID: u8> GuestBindRewrite for Fake<ID> {
 }
 
 impl<const ID: u8> SweepReport for Fake<ID> {
-    fn report_sweep(&self, calls: &[Recorded]) -> Value {
+    fn report_sweep(&self, calls: &[Recorded]) -> Result<Value, serde_json::Error> {
         let calls: Vec<u32> = calls.iter().map(|call| call.nr).collect();
-        json!({ "fake": ID, "calls": calls })
+        Ok(json!({ "fake": ID, "calls": calls }))
     }
 
     fn guest_rewritten(&self, report: &Value) -> Result<BTreeSet<JsonPointer>, serde_json::Error> {
@@ -276,6 +288,13 @@ fn the_name_of_a_driver_chooses_its_vendor() {
         .map(|vendor| vendor.drm_name())
         .collect();
     assert_eq!(chosen, HashSet::from(["alpha", "alphabet"]));
+}
+
+#[test]
+fn the_driver_of_the_kernel_that_binds_a_gpu_chooses_the_vendor_of_its_character_devices() {
+    let chosen = Vendor::of_character_driver("beta").map(|vendor| vendor.drm_name());
+    assert_eq!(chosen, Some("alphabet"));
+    assert!(Vendor::of_character_driver("alpha").is_none());
 }
 
 #[test]
@@ -419,7 +438,8 @@ fn the_host_driver_passes_the_sweep_of_a_snapshot_to_its_vendor() {
 fn the_host_driver_passes_the_size_of_the_shared_region_to_its_vendor() {
     for (fake, vendor) in vendors() {
         let mut issued = Vec::new();
-        let size = vendor.shared_region_size(&mut |nr, args, _| {
+        let size = vendor.shared_region_size(&mut |file, nr, args, _| {
+            assert_eq!(file, SessionFile::Render);
             issued.push((nr, args.to_vec()));
             Some(Called {
                 result: Ok(Vec::new()),
@@ -443,7 +463,7 @@ fn the_report_on_a_sweep_goes_to_its_vendor() {
         },
     };
     for (fake, vendor) in vendors() {
-        let report = vendor.report_sweep(std::slice::from_ref(&call));
+        let report = vendor.report_sweep(std::slice::from_ref(&call)).unwrap();
         assert_eq!(report, json!({ "fake": fake, "calls": [5] }));
         let rewritten: Vec<String> = vendor
             .guest_rewritten(&report)

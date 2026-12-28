@@ -67,6 +67,17 @@ amdgpu = [
   "ftlproxy-amdgpu",
   "ftlproxy-amdgpu-host",
 ]
+nouveau = [
+  "ftlproxy-uapi-nouveau",
+  "ftlproxy-nouveau",
+  "ftlproxy-nouveau-host",
+]
+nvidia = [
+  "ftlproxy-uapi-nvidia",
+  "ftlproxy-nvidia",
+  "ftlproxy-nvidia-host",
+  "ftlproxy-nvidia-files",
+]
 xe = [
   "ftlproxy-uapi-xe",
   "ftlproxy-xe",

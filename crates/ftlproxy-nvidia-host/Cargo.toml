@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-nvidia-host"
+description = "The host half of the nvidia-open vendor: the calls of nvidia-drm that the host issues on a render node, the device files of the resource manager of a GPU, and the rules of the host for the calls that it forwards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ftlproxy-core.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-log.workspace = true
+ftlproxy-nvidia.workspace = true
+ftlproxy-render-nodes.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-uapi-nvidia.workspace = true
+ftlproxy-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+ftlproxy-wire = { workspace = true, features = ["alloc"] }
+tempfile.workspace = true

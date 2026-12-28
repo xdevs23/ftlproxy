@@ -28,6 +28,7 @@ macro_rules! vendors {
         const _: () = {
             use ::std::collections::BTreeSet;
             use ::std::num::NonZeroU64;
+            use ::std::path::{Path, PathBuf};
             use ::std::sync::Arc;
 
             use ::ftlproxy_core::driver::Condition;
@@ -37,10 +38,13 @@ macro_rules! vendors {
                 BindCompletion, GuestBindRewrite, GuestRamObjects, MemoryBindError, MemoryBinder,
                 RewrittenBind,
             };
+            use ::ftlproxy_host_driver::character::CharacterFileUnknown;
             use ::ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
             use ::ftlproxy_host_driver::region::RegionSizeError;
             use ::ftlproxy_host_driver::sweep::{JsonPointer, Recorded, SweepReport};
-            use ::ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait};
+            use ::ftlproxy_host_driver::{
+                FileCall, HostDriver, Node, SessionCall, UserFenceWait,
+            };
             use ::ftlproxy_log::CountedEngine;
             use ::ftlproxy_wire::Errno;
             use ::serde_json::Value;
@@ -138,12 +142,12 @@ macro_rules! vendors {
 
                 fn shared_region_size(
                     &self,
-                    call: &mut SessionCall<'_>,
+                    query: &mut FileCall<'_>,
                 ) -> Result<Option<NonZeroU64>, RegionSizeError> {
-                    match (self.0, call) {
+                    match (self.0, query) {
                         $(
-                            (Registered::$name(_), call) => {
-                                <$host>::default().shared_region_size(call)
+                            (Registered::$name(_), query) => {
+                                <$host>::default().shared_region_size(query)
                             }
                         )*
                     }
@@ -157,6 +161,47 @@ macro_rules! vendors {
                             }
                         )*
                     }
+                }
+
+                fn character_driver(&self) -> Option<&'static str> {
+                    match self.0 {
+                        $(Registered::$name(_) => <$host>::default().character_driver(),)*
+                    }
+                }
+
+                fn check_release(&self) -> Result<(), CharacterFileUnknown> {
+                    match self.0 {
+                        $(Registered::$name(_) => <$host>::default().check_release(),)*
+                    }
+                }
+
+                fn character_file(
+                    &self,
+                    index: u8,
+                    render: &Path,
+                ) -> Result<PathBuf, CharacterFileUnknown> {
+                    match (self.0, index, render) {
+                        $(
+                            (Registered::$name(_), index, render) => {
+                                <$host>::default().character_file(index, render)
+                            }
+                        )*
+                    }
+                }
+
+                fn gpu(&self, render: &dyn Node) -> Result<Option<u32>, Errno> {
+                    match (self.0, render) {
+                        $((Registered::$name(_), render) => <$host>::default().gpu(render),)*
+                    }
+                }
+            }
+
+            impl Vendor {
+                /// The vendor whose character devices belong to the GPUs that the driver `driver`
+                /// of the kernel binds.
+                #[must_use]
+                $visibility fn of_character_driver(driver: &str) -> Option<Vendor> {
+                    Vendor::listed().find(|vendor| vendor.character_driver() == Some(driver))
                 }
             }
 
@@ -178,7 +223,10 @@ macro_rules! vendors {
             }
 
             impl SweepReport for Vendor {
-                fn report_sweep(&self, calls: &[Recorded]) -> Value {
+                fn report_sweep(
+                    &self,
+                    calls: &[Recorded],
+                ) -> Result<Value, ::serde_json::Error> {
                     match (self.0, calls) {
                         $((Registered::$name(_), calls) => <$host>::default().report_sweep(calls),)*
                     }

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "ftlproxy-nvidia-files"
+description = "Calls an escape of nvidia-open on its device file, and reports the reply as JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+ftlproxy-host-driver.workspace = true
+ftlproxy-report.workspace = true
+ftlproxy-uapi.workspace = true
+ftlproxy-uapi-nvidia.workspace = true
+ftlproxy-wire = { workspace = true, features = ["serde"] }
+zerocopy.workspace = true

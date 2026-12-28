@@ -154,6 +154,8 @@ in
         cargo clippy --workspace --all-targets -- -D warnings
         cargo clippy -p ftlproxy-harness --test nixos_failures -- -D warnings
         cargo clippy -p ftlproxy-harness --test emulated_sharing -- -D warnings
+        cargo clippy -p ftlproxy-harness --test nvidia_files -- -D warnings
+        cargo clippy -p ftlproxy-harness --test spike -- -D warnings
         cargo clippy -p ftlproxy-exec-tests --test rebound_node --test shared_node -- -D warnings
       '';
     };
@@ -200,6 +202,35 @@ in
       }).overrideAttrs
         { requiredSystemFeatures = [ "kvm" ]; };
 
+    nvidia-files =
+      (cargoCheck {
+        name = "nvidia-files";
+        project = workspace;
+        extraPaths = [
+          "tests/plans/nvidia-files.toml"
+          "tests/snapshots/nvidia.json"
+        ];
+        env = workspaceEnv // {
+          FTLPROXY_GUESTS = "${ftlproxy.host-guests-sharing}";
+          FTLPROXY_TEST_RELAY = lib.getExe' ftlproxy.ftlproxy-test-relay "ftlproxy-test-relay";
+          FTLPROXY_PROBE = lib.getExe' ftlproxy.ftlproxy-probe "ftlproxy-probe";
+        };
+        script = "cargo test -p ftlproxy-harness --test nvidia_files";
+      }).overrideAttrs
+        { requiredSystemFeatures = [ "kvm" ]; };
+
+    spike =
+      (cargoCheck {
+        name = "spike";
+        project = workspace;
+        extraPaths = [ "tests/plans/spike.toml" ];
+        env = workspaceEnv // {
+          FTLPROXY_GUESTS = "${ftlproxy.host-guests-spike}";
+        };
+        script = "cargo test -p ftlproxy-harness --test spike";
+      }).overrideAttrs
+        { requiredSystemFeatures = [ "kvm" ]; };
+
     plans = cargoCheck {
       name = "plans";
       project = workspace;
@@ -218,8 +249,10 @@ in
       extraPaths = [ "tests/snapshots" ];
       script = ''
         written=$(mktemp)
-        cargo run -p ftlproxy-exec-tests --example small_vram_snapshot -- "$written"
+        cargo run -p ftlproxy-vendors-tests --example small_vram_snapshot -- "$written"
         diff -u tests/snapshots/small-vram.json "$written"
+        cargo run -p ftlproxy-vendors-tests --example nvidia_snapshot -- "$written"
+        diff -u tests/snapshots/nvidia.json "$written"
       '';
     };
 
