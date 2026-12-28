@@ -6,7 +6,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ftlproxy_core::driver::{Driver as _, DriverState};
 use ftlproxy_core::rewrite::ClockId;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
+use ftlproxy_core::walk::{
+    ArgumentSize, CallerMemory, Completion, DeviceFact, FactObject, MemoryObject, ObjectFact,
+    Queue, Registry as _,
+};
 use ftlproxy_guest::session::FileSession;
 use ftlproxy_guest::share;
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
@@ -18,7 +21,7 @@ use ftlproxy_vendors::Vendor;
 use ftlproxy_vm::{Bindings, List, Mapping};
 use ftlproxy_wire::session::{Fence, ObjectId, QueueId, QueueWatch, SessionVm, Watch, WatchId};
 use ftlproxy_wire::{
-    pages, Buffer, Errno, OutOfMemory, Reply, Request, SessionId, SessionObject, REPLY_LEN,
+    pages, Buffer, Errno, OutOfMemory, Reply, Request, SessionFile, SessionId, SessionObject,
 };
 use kernel::alloc::KVVec;
 use kernel::bindings;
@@ -29,6 +32,7 @@ use kernel::sync::{Arc, CondVar, CondVarTimeoutResult, Mutex};
 use kernel::uaccess::{UserPtr, UserSlice};
 use kernel::{new_condvar, new_mutex};
 
+use crate::character::{self, CharacterDevices};
 use crate::drm::{self, DrmFile, Registration};
 use crate::errno::{errno, error};
 use crate::fence::{classify, FenceRef, ProxyRoom};
@@ -42,21 +46,45 @@ use crate::user_pages::UserPages;
 pub(crate) struct Presented {
     pub(crate) version: drm::Version,
     pub(crate) vendor: Vendor,
+    pub(crate) character_minors: KVec<u32>,
     pub(crate) link: Arc<Link>,
 }
 
-impl Probe for Presented {
-    type Bound = Registration;
+/// The DRM device and the character devices of a presented GPU, which go in this order.
+pub(crate) struct PresentedDevices {
+    _drm: Registration,
+    _characters: CharacterDevices,
+}
 
-    unsafe fn probe(&self, dev: *mut sys::device) -> Result<Registration> {
+impl Probe for Presented {
+    type Bound = PresentedDevices;
+
+    unsafe fn probe(&self, dev: *mut sys::device) -> Result<PresentedDevices> {
+        let (ram, used) = (ram()?, Arc::new(AtomicU64::new(0), GFP_KERNEL)?);
+        // SAFETY: the caller passes a valid device, which the function keeps while it is bound.
+        let characters = unsafe {
+            CharacterDevices::register(
+                dev,
+                self.vendor,
+                &self.character_minors,
+                &self.link,
+                ram,
+                &used,
+            )
+        }?;
         let forwarder = Forwarder {
             vendor: self.vendor,
             link: self.link.clone(),
-            ram: ram()?,
-            used: Arc::new(AtomicU64::new(0), GFP_KERNEL)?,
+            ram,
+            used,
         };
         // SAFETY: the caller passes a valid device.
-        unsafe { Registration::new(dev, &self.version, forwarder, self.vendor.commands()) }
+        let drm =
+            unsafe { Registration::new(dev, &self.version, forwarder, self.vendor.commands()) }?;
+        Ok(PresentedDevices {
+            _drm: drm,
+            _characters: characters,
+        })
     }
 }
 
@@ -104,6 +132,10 @@ impl drm::Files for Forwarder {
         }? Error)
     }
 
+    fn is_caller_sized(&self, nr: u32) -> bool {
+        self.vendor.argument_size(nr) == Some(ArgumentSize::CallerSized)
+    }
+
     fn ioctl(&self, file: &File, drm_file: DrmFile<'_>, nr: u32, args: &mut [u8]) -> Result {
         let mut calls = self.calls(file);
         let mut names = Names {
@@ -135,7 +167,7 @@ impl drm::Files for Forwarder {
     }
 
     fn exporting(&self, file: &File, drm_file: DrmFile<'_>, handle: u32) -> Result {
-        // SAFETY: the file is open while its export runs.
+        // SAFETY: the file is open while the export from it runs.
         let object = unsafe { ObjectRef::lookup(drm_file.file(), handle) }.map_err(error)?;
         object.prepare_mmap()?;
         let from = file.session.lock().current().ok().flatten();
@@ -177,34 +209,55 @@ impl Forwarder {
     fn calls<'a>(&'a self, file: &'a File) -> Calls<'a> {
         Calls {
             link: &self.link,
-            file,
+            file: SessionFile::Render,
+            session: &file.session,
+            memory: Some(&*file.memory),
             frame: None,
         }
     }
 }
 
-struct Calls<'a> {
-    link: &'a Link,
-    file: &'a File,
-    frame: Option<ReplyFrame>,
+/// The calls of one guest file on the host file `file`, in the session `session`, with the objects
+/// of memory of the caller `memory` of a file that has them.
+pub(crate) struct Calls<'a> {
+    pub(crate) link: &'a Link,
+    pub(crate) file: SessionFile,
+    pub(crate) session: &'a Mutex<FileSession>,
+    pub(crate) memory: Option<&'a CallerObjects>,
+    pub(crate) frame: Option<ReplyFrame>,
+}
+
+/// The session of a guest file with the session state `session` on the host file `file`, which
+/// opens over `link` for a file without one yet.
+///
+/// # Errors
+///
+/// Fails with the error of opening the session, or with `ECANCELED` for a session that ended or
+/// that the host lost.
+pub(crate) fn session_of(
+    link: &Link,
+    file: SessionFile,
+    session: &Mutex<FileSession>,
+) -> Result<SessionId, Errno> {
+    let current = session.lock().current()?;
+    let id = match current {
+        Some(id) => id,
+        None => {
+            let opened = link.open_session(file).map_err(errno)?;
+            let opened = session.lock().opened(opened);
+            if let Some(unused) = opened.close {
+                link.close_session(unused);
+            }
+            opened.session
+        }
+    };
+    link.check(id).map_err(errno)?;
+    Ok(id)
 }
 
 impl Backend for Calls<'_> {
     fn session(&mut self) -> Result<SessionId, Errno> {
-        let current = self.file.session.lock().current()?;
-        let session = match current {
-            Some(session) => session,
-            None => {
-                let opened = self.link.open_session().map_err(errno)?;
-                let opened = self.file.session.lock().opened(opened);
-                if let Some(unused) = opened.close {
-                    self.link.close_session(unused);
-                }
-                opened.session
-            }
-        };
-        self.link.check(session).map_err(errno)?;
-        Ok(session)
+        session_of(self.link, self.file, self.session)
     }
 
     fn call(
@@ -216,7 +269,7 @@ impl Backend for Calls<'_> {
         let frame = match self.link.call(request, reply_len, wait) {
             Ok(frame) => frame,
             Err(Unanswered::Abandoned(cause)) if wait == Wait::Killable => {
-                if let Some(session) = self.file.session.lock().end() {
+                if let Some(session) = self.session.lock().end() {
                     self.link.close_session(session);
                 }
                 return Err(errno(cause));
@@ -233,7 +286,7 @@ impl Backend for Calls<'_> {
 
 impl Waits for Calls<'_> {
     fn opened(&mut self) -> Result<Option<SessionId>, Errno> {
-        self.file.session.lock().current()
+        self.session.lock().current()
     }
 
     fn woken(&mut self) -> u64 {
@@ -265,21 +318,21 @@ impl Waits for Calls<'_> {
 
     fn mapped(&mut self, addr: u64) -> Option<(SessionObject, u64)> {
         let mapped = ObjectRef::mapped(addr);
-        let (object, offset) = mapped.or_else(|| self.file.memory.value_at(addr))?;
-        let session = self.file.session.lock().current().ok().flatten();
+        let in_memory = || self.memory.and_then(|memory| memory.value_at(addr));
+        let (object, offset) = mapped.or_else(in_memory)?;
+        let session = self.session.lock().current().ok().flatten();
         Some((object.home_for(session)?, offset))
     }
 
     fn watch(&mut self, target: Target) -> Result<WatchId, Errno> {
         let session = target.session();
-        let watch = self.link.start_watch(session)?;
-        let request = match target {
+        let request = |watch| match target {
             Target::Value {
                 object,
                 offset,
                 condition,
                 queue,
-            } => Request::<&[u8]>::Watch {
+            } => Request::Watch {
                 session,
                 watch: Watch {
                     watch,
@@ -296,23 +349,7 @@ impl Waits for Calls<'_> {
                 watch: QueueWatch { watch, queue },
             },
         };
-        let refused = match self.link.call(&request, REPLY_LEN, Wait::Interruptible) {
-            Ok(mut frame) => match frame.reply() {
-                Ok(Reply::Done) => return Ok(watch),
-                Ok(Reply::Failed(refused)) => refused,
-                _ => {
-                    self.link.cancel_watch(session, watch);
-                    return Err(Errno::EIO);
-                }
-            },
-            Err(Unanswered::Abandoned(cause)) => {
-                self.link.cancel_watch(session, watch);
-                return Err(errno(cause));
-            }
-            Err(Unanswered::Failed(failed)) => errno(failed),
-        };
-        self.link.forget_watch(session, watch);
-        Err(refused)
+        self.link.watch(session, request, Wait::Interruptible)
     }
 
     fn state(&mut self, session: SessionId, watch: WatchId) -> Option<WatchState> {
@@ -358,7 +395,7 @@ impl Names<'_> {
 
     fn syncobj_fence(&self, handle: u32, point: Option<u64>) -> Result<FenceRef, Errno> {
         let mut found = core::ptr::null_mut();
-        // SAFETY: the file is open while its ioctl runs. A fence that the lookup finds has a
+        // SAFETY: the file is open while the ioctl on it runs. A fence that the lookup finds has a
         // reference, which the `FenceRef` drops.
         unsafe {
             let looked_up = sys::drm_syncobj_find_fence(
@@ -407,7 +444,7 @@ impl ftlproxy_guest::File for Names<'_> {
     }
 
     fn object(&mut self, handle: u32) -> Result<ObjectId, Errno> {
-        // SAFETY: the file is open while its ioctl runs.
+        // SAFETY: the file is open while the ioctl on it runs.
         let object = unsafe { ObjectRef::lookup(self.drm_file.file(), handle) }?;
         let id = object.id(self.session())?;
         self.held
@@ -424,7 +461,7 @@ impl ftlproxy_guest::File for Names<'_> {
 
     fn allocate<B: Buffer>(&mut self, new: NewObject, list: &mut B) -> Result<(), Errno> {
         let forwarder = self.forwarder;
-        // SAFETY: the device of the file is valid while its ioctl runs.
+        // SAFETY: the device of the file is valid while the ioctl on the file runs.
         let object = unsafe {
             ObjectRef::new(
                 self.drm_file.drm(),
@@ -471,7 +508,7 @@ impl ftlproxy_guest::File for Names<'_> {
         let pages = UserPages::pin(memory).map_err(errno)?;
         pages::push(list, &pages.runs().map_err(errno)?).map_err(|_| Errno::ENOMEM)?;
         let forwarder = self.forwarder;
-        // SAFETY: the device of the file is valid while its ioctl runs.
+        // SAFETY: the device of the file is valid while the ioctl on the file runs.
         let object = unsafe {
             NewCallerObject::new(
                 self.drm_file.drm(),
@@ -515,15 +552,35 @@ impl ftlproxy_guest::File for Names<'_> {
 
     fn handle(&mut self) -> Result<u32, Errno> {
         let object = self.new.take().ok_or(Errno::EIO)?;
-        // SAFETY: the file is open while its ioctl runs. Dropping the reference of the ioctl
+        // SAFETY: the file is open while the ioctl on it runs. Dropping the reference of the ioctl
         // leaves the handle the only one.
         unsafe { object.handle(self.drm_file.file()) }.map_err(errno)
     }
 
-    fn mmap_offset(&mut self, handle: u32) -> Result<u64, Errno> {
-        // SAFETY: the file is open while its ioctl runs.
-        let object = unsafe { ObjectRef::lookup(self.drm_file.file(), handle) }?;
-        object.mmap_offset().map_err(errno)
+    fn object_fact(&mut self, object: FactObject, fact: ObjectFact) -> Result<u64, Errno> {
+        match object {
+            FactObject::New => self.new.as_ref().ok_or(Errno::EIO)?.fact(fact),
+            FactObject::Handle(handle) => {
+                // SAFETY: the file is open while the ioctl on it runs.
+                unsafe { ObjectRef::lookup(self.drm_file.file(), handle) }?.fact(fact)
+            }
+        }
+    }
+
+    fn device_fact(&mut self, fact: DeviceFact) -> Result<u32, Errno> {
+        match fact {
+            DeviceFact::PrimaryIndex => {
+                // SAFETY: the device is valid while an ioctl on it runs, and a DRM device that is no
+                // accelerator has its primary minor from its initialization on (`drm_dev_init` in
+                // `drivers/gpu/drm/drm_drv.c` of Linux 7.3.5, checked on 2026-12-18).
+                let index = unsafe { (*(*self.drm_file.drm()).primary).index };
+                u32::try_from(index).map_err(|_| Errno::EIO)
+            }
+        }
+    }
+
+    fn character_file(&mut self, fd: u32) -> Result<Option<SessionId>, Errno> {
+        character::session_of_descriptor(&self.forwarder.link, fd)
     }
 
     fn queue(&mut self, queue: QueueId) -> Result<Queue, Errno> {
@@ -553,14 +610,12 @@ impl ftlproxy_guest::File for Names<'_> {
 
     fn add_queue(&mut self, id: QueueId, queue: Queue) -> Result<(), Errno> {
         let (room, session) = self.queue.take().zip(self.session()).ok_or(Errno::EIO)?;
-        self.forwarder.link.add_queue(session, id, queue, room);
-        Ok(())
+        self.forwarder.link.add_queue(session, id, queue, room)
     }
 
     fn add_bind_queue(&mut self, id: QueueId) -> Result<(), Errno> {
         let (room, session) = self.queue.take().zip(self.session()).ok_or(Errno::EIO)?;
-        self.forwarder.link.add_bind_queue(session, id, room);
-        Ok(())
+        self.forwarder.link.add_bind_queue(session, id, room)
     }
 
     fn idle(&mut self, queue: QueueId) -> Result<(), Errno> {
@@ -602,7 +657,7 @@ impl ftlproxy_guest::File for Names<'_> {
     }
 
     fn signal(&mut self, handle: u32, point: Option<u64>) -> Result<(), Errno> {
-        // SAFETY: the file is open while its ioctl runs; the lookup takes a reference.
+        // SAFETY: the file is open while the ioctl on it runs; the lookup takes a reference.
         let syncobj = unsafe { sys::drm_syncobj_find(self.drm_file.file(), handle) };
         let syncobj = NonNull::new(syncobj).ok_or(Errno::ENOENT)?;
         let mut signal = Signal {
@@ -778,9 +833,9 @@ fn user(addr: u64, len: usize) -> Result<UserSlice, Fault> {
     Ok(UserSlice::new(UserPtr::from_addr(addr), len))
 }
 
-struct Guest<'a> {
-    ram: u64,
-    used: &'a AtomicU64,
+pub(crate) struct Guest<'a> {
+    pub(crate) ram: u64,
+    pub(crate) used: &'a AtomicU64,
 }
 
 impl Facts for Guest<'_> {

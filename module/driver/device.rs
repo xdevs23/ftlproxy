@@ -5,6 +5,7 @@
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use ftlproxy_core::character::Memory;
 use ftlproxy_guest::Wait;
 use ftlproxy_vendors::Vendor;
 use ftlproxy_wire::{
@@ -306,12 +307,22 @@ impl Transport {
         if !matches!(*self.presence.lock(), Presence::Asking) {
             return;
         }
+        let maps_device = host
+            .vendor
+            .character_nodes()
+            .any(|(_, node)| node.maps == Memory::Device);
         let payload = Presented {
             version: host.version,
             vendor: host.vendor,
+            character_minors: host.character_minors,
             link: self.link.clone(),
         };
-        match self.presenter.get().present(&host.header, payload) {
+        let presented = self
+            .link
+            .region()
+            .map_or(Ok(()), |region| region.set_typing(maps_device))
+            .and_then(|()| self.presenter.get().present(&host.header, payload));
+        match presented {
             Ok(presentation) => self.settle(Presence::Presented(presentation)),
             Err(error) => {
                 pr_err!("{label}: the host device cannot be presented: {error:?}\n");
@@ -431,6 +442,7 @@ struct HostDevice {
     header: PciConfigHeader,
     version: drm::Version,
     vendor: Vendor,
+    character_minors: KVec<u32>,
 }
 
 enum HelloError {
@@ -466,7 +478,9 @@ impl fmt::Display for HelloError {
                 "the backend presents a device of the DRM driver {name:?}, \
                  for which the module has no vendor"
             ),
-            HelloError::NoMemory => f.write_str("the DRM version does not fit into memory"),
+            HelloError::NoMemory => {
+                f.write_str("the DRM version or the character minors do not fit into memory")
+            }
         }
     }
 }
@@ -498,11 +512,18 @@ fn hello(link: &Link) -> Result<HostDevice, HelloError> {
     let Some(vendor) = Vendor::from_drm_name(version.name.to_bytes()) else {
         return Err(HelloError::ForeignDriver(version.name));
     };
+    let mut character_minors = KVec::new();
+    for minor in identity.device.character_minors.minors() {
+        character_minors
+            .push(minor, GFP_KERNEL)
+            .map_err(|_| HelloError::NoMemory)?;
+    }
     Ok(HostDevice {
         protocol: identity.version,
         header: identity.device.pci_config,
         version,
         vendor,
+        character_minors,
     })
 }
 

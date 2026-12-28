@@ -42,6 +42,7 @@ quiet_cmd_ftlproxy_bindgen = BINDGEN $@
 	--allowlist-function 'arch_io_(reserve|free)_memtype_wc' \
 	--allowlist-function 'wait_for_completion_(interruptible|killable|killable_timeout)|complete_all' \
 	--allowlist-function 'drm_gem_(private_object_init|object_release|object_lookup)' \
+	--allowlist-function 'drm_(ioctl|compat_ioctl|ioctl_kernel)' \
 	--allowlist-function 'drm_gem_(handle_create|create_mmap_offset|vm_open|vm_close|prime_handle_to_fd)' \
 	--allowlist-function '__register_virtio_driver|unregister_virtio_driver|virtio_reset_device' \
 	--allowlist-function 'virtio_device_shutdown' \
@@ -51,6 +52,7 @@ quiet_cmd_ftlproxy_bindgen = BINDGEN $@
 	--allowlist-type 'virtio_(device|device_id|driver|config_ops|map|shm_region)' \
 	--allowlist-var 'VIRTIO_DEV_ANY_ID' \
 	--allowlist-type 'virtio_map_ops|vringh_config_ops|vduse_vq_group|drm_syncobj' \
+	--allowlist-function 'cdev_device_(add|del)' --allowlist-type 'cdev' \
 	--allowlist-type 'dma_fence_chain' \
 	--opaque-type 'virtio_map_ops|vringh_config_ops|vduse_vq_group|drm_syncobj' \
 	--opaque-type 'dma_fence_chain' --blocklist-type 'dma_fence_chain__.*' \
@@ -67,8 +69,9 @@ export FTLPROXY_SYS_BINDINGS = $(abspath $(obj)/ftlproxy_sys.rs)
 $(obj)/ftlproxy_driver.o: private ftlproxy_crate_flags = --edition=2021 \
 	--extern kernel --extern pin_init $(ftlproxy-vendor-free-externs) \
 	$(call ftlproxy_extern,ftlproxy_zerocopy)
-$(obj)/ftlproxy_driver.o: $(ftlproxy_driver_dir)/lib.rs $(wildcard $(ftlproxy_driver_dir)/*.rs) \
-		$(obj)/ftlproxy_sys.rs $(ftlproxy-crate-targets) FORCE
+$(obj)/ftlproxy_driver.o: $(ftlproxy_driver_dir)/lib.rs \
+		$(call ftlproxy_rust_files,$(ftlproxy_driver_dir)) $(obj)/ftlproxy_sys.rs \
+		$(ftlproxy-crate-targets) FORCE
 	$(call if_changed,ftlproxy_crate)
 
 $(obj)/ftlproxy_shim.o: $(ftlproxy_driver_dir)/shim.c FORCE

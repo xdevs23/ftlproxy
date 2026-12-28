@@ -6,7 +6,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ftlproxy_core::drm::{close_object, GemCloseArgs, GEM_CLOSE};
-use ftlproxy_core::walk::{CallerMemory, Residence};
+use ftlproxy_core::walk::{CallerMemory, ObjectFact, Residence};
 use ftlproxy_guest::share::{Home, HomeList, Homes, Liveness};
 use ftlproxy_guest::{shared, NewObject, Shared};
 use ftlproxy_wire::pages::PageRun;
@@ -24,7 +24,10 @@ use zerocopy::IntoBytes;
 
 use crate::drm;
 use crate::errno::errno;
-use crate::link::{Close, Link, Registered, Resumed, ShmRegion};
+use crate::frame_fault::{insert, OOM, SIGBUS};
+use crate::link::{Close, Link, Registered, Resumed};
+use crate::region::{Caching, Placed};
+use crate::static_ops::StaticOps;
 use crate::sys;
 use crate::user_pages::UserPages;
 
@@ -341,10 +344,9 @@ struct Mapping {
     releasing: bool,
 }
 
-#[derive(Clone, Copy)]
 struct Mapped {
     home: SessionObject,
-    offset: u64,
+    placed: Placed,
 }
 
 pub(crate) struct RegisteredObject(NonNull<Object>);
@@ -552,11 +554,18 @@ impl ObjectRef {
         discard(&self.object().link, kept);
     }
 
-    pub(crate) fn mmap_offset(&self) -> Result<u64> {
+    fn mmap_offset(&self) -> Result<u64> {
         self.prepare_mmap()?;
         // SAFETY: the offset node of the object was set up above, and remains until the object
         // is released.
         Ok(unsafe { sys::drm_vma_node_offset_addr(&raw mut (*self.gem()).vma_node) })
+    }
+
+    pub(crate) fn fact(&self, fact: ObjectFact) -> Result<u64, Errno> {
+        match fact {
+            ObjectFact::MmapOffset => self.mmap_offset().map_err(errno),
+            ObjectFact::Size => u64::try_from(self.object().gem.size).map_err(|_| Errno::EIO),
+        }
     }
 
     pub(crate) fn prepare_mmap(&self) -> Result {
@@ -652,13 +661,7 @@ fn close_request(session: SessionId, args: &GemCloseArgs) -> Request<&[u8]> {
     })
 }
 
-#[repr(transparent)]
-struct Table<T>(T);
-
-// SAFETY: the table is never written.
-unsafe impl<T> Sync for Table<T> {}
-
-static FUNCS: Table<sys::drm_gem_object_funcs> = Table(sys::drm_gem_object_funcs {
+static FUNCS: StaticOps<sys::drm_gem_object_funcs> = StaticOps(sys::drm_gem_object_funcs {
     free: Some(free),
     open: Some(drm::object_opened),
     mmap: Some(mmap),
@@ -666,7 +669,7 @@ static FUNCS: Table<sys::drm_gem_object_funcs> = Table(sys::drm_gem_object_funcs
     ..pin_init::zeroed()
 });
 
-static VM_OPS: Table<sys::vm_operations_struct> = Table(sys::vm_operations_struct {
+static VM_OPS: StaticOps<sys::vm_operations_struct> = StaticOps(sys::vm_operations_struct {
     open: Some(sys::drm_gem_vm_open),
     close: Some(sys::drm_gem_vm_close),
     fault: Some(fault),
@@ -707,8 +710,6 @@ unsafe extern "C" fn mmap(gem: *mut sys::drm_gem_object, vma: *mut sys::vm_area_
     // SAFETY: the object and the mapping are valid.
     unsafe { mappable.mmap()(gem, vma) }
 }
-
-const SIGBUS: sys::vm_fault_t = sys::vm_fault_reason_VM_FAULT_SIGBUS as sys::vm_fault_t;
 
 unsafe extern "C" fn fault(vmf: *mut sys::vm_fault) -> sys::vm_fault_t {
     // SAFETY: the kernel passes a valid fault of a mapping of an object, whose private data
@@ -787,7 +788,26 @@ unsafe fn fault_host(
             if state.releasing || state.releases != releases {
                 continue;
             }
-            state.mapped = Some(Mapped { home, offset });
+            if state.mapped.is_none() {
+                let size = u64::try_from(object.gem.size);
+                let placed = match size
+                    .map_err(|_| ERANGE)
+                    .and_then(|size| region.place(offset, size, Caching::WriteCombined))
+                {
+                    Ok(placed) => placed,
+                    Err(error) if error == ENOMEM => return OOM,
+                    Err(error) => {
+                        pr_err!(
+                            "cannot place object {} ({} bytes at {offset:#x}) in the shared \
+                             memory region: {error:?}\n",
+                            home.object.0.get(),
+                            object.gem.size
+                        );
+                        return SIGBUS;
+                    }
+                };
+                state.mapped = Some(Mapped { home, placed });
+            }
         }
         drop(state);
         let Ok((resumed, ())) = object.resumed(|_, _| ()) else {
@@ -799,10 +819,10 @@ unsafe fn fault_host(
             drop(resumed);
             continue;
         }
-        let Some(Mapped { offset, .. }) = state.mapped else {
+        let Some(mapped) = &state.mapped else {
             continue;
         };
-        let Some((pfn, left)) = frames(region, offset, object, page) else {
+        let Some((pfn, left)) = mapped.placed.frames(page) else {
             return SIGBUS;
         };
         drop(state);
@@ -811,36 +831,6 @@ unsafe fn fault_host(
         // shared memory region.
         return unsafe { insert(sys::vmf_insert_pfn, vma, address, pfn, left.min(room)) };
     }
-}
-
-fn frames(region: &ShmRegion, offset: u64, object: &Object, page: usize) -> Option<(usize, usize)> {
-    let pages = object.gem.size >> PAGE_SHIFT;
-    let left = pages.checked_sub(page).filter(|left| *left > 0)?;
-    if offset.checked_add(object.gem.size as u64)? > region.len {
-        return None;
-    }
-    let first = usize::try_from((region.addr + offset) >> PAGE_SHIFT).ok()?;
-    Some((first.checked_add(page)?, left))
-}
-
-/// # Safety
-///
-/// `insert_one` fits the mapping, and the `count` pages from `address` on lie in it, each with the
-/// frame of the object that the mapping maps there.
-unsafe fn insert(
-    insert_one: unsafe extern "C" fn(*mut sys::vm_area_struct, usize, usize) -> sys::vm_fault_t,
-    vma: *mut sys::vm_area_struct,
-    address: usize,
-    pfn: usize,
-    count: usize,
-) -> sys::vm_fault_t {
-    // SAFETY: the caller vouches for the first page.
-    let hit = unsafe { insert_one(vma, address, pfn) };
-    for next in 1..count {
-        // SAFETY: the caller vouches for the pages.
-        unsafe { insert_one(vma, address + (next << PAGE_SHIFT), pfn + next) };
-    }
-    hit
 }
 
 impl Object {
@@ -867,19 +857,22 @@ impl RegisteredObject {
     ///
     /// The object is registered as `home`, as it is until its release removes it from the
     /// registry while the link is locked, which the caller has locked.
-    pub(crate) unsafe fn begin_release(&self, home: SessionObject) -> bool {
+    pub(crate) unsafe fn begin_release(&self, home: SessionObject) -> Option<Placed> {
         // SAFETY: the object is valid while it is registered.
         let object = unsafe { self.0.as_ref() };
         if let Place::Host(mapping) = &object.place {
             let mut state = mapping.lock();
             state.releases = state.releases.wrapping_add(1);
             state.releasing = true;
-            if state.mapped.is_some_and(|mapped| mapped.home == home) {
-                state.mapped = None;
-                return true;
+            if state
+                .mapped
+                .as_ref()
+                .is_some_and(|mapped| mapped.home == home)
+            {
+                return state.mapped.take().map(|mapped| mapped.placed);
             }
         }
-        false
+        None
     }
 
     /// # Safety
@@ -896,18 +889,21 @@ impl RegisteredObject {
     /// # Safety
     ///
     /// As for [`RegisteredObject::begin_release`].
-    pub(crate) unsafe fn detach(&self, home: SessionObject) -> bool {
+    pub(crate) unsafe fn detach(&self, home: SessionObject) -> Option<Placed> {
         // SAFETY: the object is valid while it is registered.
         let object = unsafe { self.0.as_ref() };
         if let Place::Host(mapping) = &object.place {
             let mut state = mapping.lock();
             state.releases = state.releases.wrapping_add(1);
-            if state.mapped.is_some_and(|mapped| mapped.home == home) {
-                state.mapped = None;
-                return true;
+            if state
+                .mapped
+                .as_ref()
+                .is_some_and(|mapped| mapped.home == home)
+            {
+                return state.mapped.take().map(|mapped| mapped.placed);
             }
         }
-        false
+        None
     }
 
     /// # Safety

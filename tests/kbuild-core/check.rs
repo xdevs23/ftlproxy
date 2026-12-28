@@ -8,7 +8,9 @@ use core::ops::{Deref, DerefMut};
 
 use ftlproxy_core::driver::DriverState;
 use ftlproxy_core::rewrite::ClockId;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
+use ftlproxy_core::walk::{
+    CallerMemory, Completion, DeviceFact, FactObject, MemoryObject, ObjectFact, Queue,
+};
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{
     forward, Backend, CallerObject, Facts, Fault, File, NewObject, Submitted, UserMemory, Vm,
@@ -195,8 +197,16 @@ impl File for NoFile {
         Err(Errno::ENOMEM)
     }
 
-    fn mmap_offset(&mut self, _handle: u32) -> Result<u64, Errno> {
+    fn object_fact(&mut self, _object: FactObject, _fact: ObjectFact) -> Result<u64, Errno> {
         Err(Errno::ENOENT)
+    }
+
+    fn device_fact(&mut self, _fact: DeviceFact) -> Result<u32, Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    fn character_file(&mut self, _fd: u32) -> Result<Option<SessionId>, Errno> {
+        Ok(None)
     }
 
     fn queue(&mut self, _queue: QueueId) -> Result<Queue, Errno> {

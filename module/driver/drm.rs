@@ -14,6 +14,8 @@ use kernel::str::CString;
 
 use crate::sys;
 
+mod ioctl_entry;
+
 /// The identity of a DRM driver, as `DRM_IOCTL_VERSION` reports it.
 pub struct Version {
     /// The name, by which userspace selects its driver.
@@ -35,6 +37,10 @@ pub trait Files: Send + Sync + 'static {
 
     /// The state of a file that userspace opens. An error fails the open.
     fn open(&self) -> impl PinInit<Self::File, Error>;
+
+    /// Whether the callee of the ioctl `nr` in the ioctl table of the device uses as many argument
+    /// bytes as the command of the call encodes.
+    fn is_caller_sized(&self, nr: u32) -> bool;
 
     /// Handles the ioctl `nr` of `file`.
     fn ioctl(&self, file: &Self::File, drm_file: DrmFile<'_>, nr: u32, args: &mut [u8]) -> Result;
@@ -85,6 +91,8 @@ const FEATURES: u32 = sys::drm_driver_feature_DRIVER_GEM
     | sys::drm_driver_feature_DRIVER_SYNCOBJ_TIMELINE;
 
 const MAX_COMMANDS: usize = (DRM_COMMAND_END - DRM_COMMAND_BASE) as usize;
+
+const IOCTL_FLAGS: sys::drm_ioctl_flags = sys::drm_ioctl_flags_DRM_RENDER_ALLOW;
 
 /// A registered DRM device. Dropping it unplugs the device.
 pub struct Registration(NonNull<sys::drm_device>);
@@ -192,7 +200,32 @@ type ObjectOpened =
 struct Head {
     raw: sys::drm_driver,
     object_opened: ObjectOpened,
+    caller_sized: ioctl_entry::CallerSized,
     type_id: TypeId,
+}
+
+impl Head {
+    /// # Safety
+    ///
+    /// `drm` is a device that `alloc` allocated.
+    unsafe fn of<'a>(drm: *const sys::drm_device) -> &'a Head {
+        // SAFETY: safe code cannot read through raw pointers from the kernel. The caller
+        // guarantees that `alloc` allocated the device, so the `driver` field of the device points
+        // to the `raw` field at the start of the `Head` at the start of a `Driver`, which lives as
+        // long as the device.
+        unsafe { &*(*drm).driver.cast::<Head>() }
+    }
+}
+
+/// # Safety
+///
+/// `file` is an open DRM file.
+unsafe fn device_of(file: *const sys::drm_file) -> *mut sys::drm_device {
+    // SAFETY: safe code cannot read through raw pointers from the kernel. An open DRM file points
+    // to a minor, which points to the device, and both live while the file is open
+    // (`drm_minor_acquire` and `drm_minor_release` in `drivers/gpu/drm/drm_drv.c` of Linux 7.3.5,
+    // checked on 2026-12-17).
+    unsafe { (*(*file).minor).dev }
 }
 
 #[repr(C)]
@@ -222,7 +255,7 @@ impl<F: Files> Driver<F> {
     fn new(version: &Version, files: F, commands: &'static [Option<Ioctl>]) -> Result<KBox<Self>> {
         let name = CString::try_from(&*version.name)?;
         let desc = CString::try_from(&*version.desc)?;
-        let ioctls = Self::ioctl_table(commands)?;
+        let (ioctls, caller_sized) = Self::ioctl_tables(commands, &files)?;
         let raw = sys::drm_driver {
             driver_features: FEATURES,
             num_ioctls: c_int::try_from(ioctls.len())?,
@@ -244,6 +277,7 @@ impl<F: Files> Driver<F> {
                 head: Head {
                     raw,
                     object_opened: object_opened_by::<F>,
+                    caller_sized,
                     type_id: TypeId::of::<F>(),
                 },
                 ioctls,
@@ -260,24 +294,30 @@ impl<F: Files> Driver<F> {
         )?)
     }
 
-    fn ioctl_table(commands: &[Option<Ioctl>]) -> Result<KVec<sys::drm_ioctl_desc>> {
+    fn ioctl_tables(
+        commands: &[Option<Ioctl>],
+        files: &F,
+    ) -> Result<(KVec<sys::drm_ioctl_desc>, ioctl_entry::CallerSized)> {
         if commands.len() > MAX_COMMANDS || !is_indexed(commands) {
             return Err(EINVAL);
         }
         let mut ioctls = KVec::with_capacity(commands.len(), GFP_KERNEL)?;
+        let mut caller_sized = KVec::with_capacity(commands.len(), GFP_KERNEL)?;
         for (command, call) in commands.iter().zip(Self::CALLS) {
+            let sized_by_caller = command.is_some_and(|command| files.is_caller_sized(command.nr));
             let desc = match command {
-                Some(command) => sys::drm_ioctl_desc {
+                Some(command) if !sized_by_caller => sys::drm_ioctl_desc {
                     cmd: command.cmd,
-                    flags: sys::drm_ioctl_flags_DRM_RENDER_ALLOW,
+                    flags: IOCTL_FLAGS,
                     func: call,
                     name: command.name.as_ptr().cast(),
                 },
-                None => sys::drm_ioctl_desc::default(),
+                Some(_) | None => sys::drm_ioctl_desc::default(),
             };
             ioctls.push(desc, GFP_KERNEL)?;
+            caller_sized.push(sized_by_caller, GFP_KERNEL)?;
         }
-        Ok(ioctls)
+        Ok((ioctls, ioctl_entry::CallerSized::new::<F>(caller_sized)))
     }
 
     /// # Safety
@@ -339,25 +379,51 @@ unsafe extern "C" fn postclose<F: Files>(drm: *mut sys::drm_device, file: *mut s
     unsafe { Driver::<F>::of(drm) }.files.close(&state);
 }
 
+/// # Safety
+///
+/// `drm` is a device that `alloc` allocated with files `F`, and `file` an open file of `drm`
+/// during an ioctl call that passes `data`, which points to at least as many bytes as the command
+/// at `INDEX` in the ioctl table encodes.
 unsafe extern "C" fn call<F: Files, const INDEX: usize>(
     drm: *mut sys::drm_device,
     data: *mut c_void,
     file: *mut sys::drm_file,
 ) -> c_int {
-    // SAFETY: the file is open, so `open` stored its state, and its device has the driver.
-    let (driver, state) = unsafe { Driver::<F>::file(drm, file) };
-    let Some(ioctl) = driver.commands[INDEX] else {
+    // SAFETY: the DRM core passes the device as a raw pointer, and the caller guarantees that
+    // `alloc` allocated it with files `F`.
+    let Some(ioctl) = unsafe { Driver::<F>::of(drm) }.commands[INDEX] else {
         return EINVAL.to_errno();
     };
-    // SAFETY: the DRM core copied in at least as many bytes as the command of the table entry
-    // encodes, and owns them until the call returns.
+    // SAFETY: the DRM core passes the argument bytes as an untyped pointer, and the caller
+    // guarantees that it points to at least as many bytes as `ioctl.cmd` encodes. `drm_ioctl`
+    // reads them again only after this function returns (`drm_ioctl` in
+    // `drivers/gpu/drm/drm_ioctl.c` of Linux 7.3.5, checked on 2026-12-17).
     let args = unsafe { core::slice::from_raw_parts_mut(data.cast::<u8>(), ioc_size(ioctl.cmd)) };
+    // SAFETY: the device and the file are raw pointers, and the caller guarantees that `alloc`
+    // allocated `drm` with files `F` and that `file` is an open file of `drm` during an ioctl call.
+    unsafe { run_ioctl::<F>(drm, file, ioctl.nr, args) }
+}
+
+/// # Safety
+///
+/// `drm` is a device that `alloc` allocated with files `F`, and `file` an open file of `drm`
+/// during an ioctl call.
+unsafe fn run_ioctl<F: Files>(
+    drm: *mut sys::drm_device,
+    file: *mut sys::drm_file,
+    nr: u32,
+    args: &mut [u8],
+) -> c_int {
+    // SAFETY: the device and the file are raw pointers. The caller guarantees that `alloc`
+    // allocated `drm` with files `F` and that `file` is an open file of `drm`, so `open` stored the
+    // state.
+    let (driver, state) = unsafe { Driver::<F>::file(drm, file) };
     let drm_file = DrmFile {
         drm,
         file,
         ioctl: PhantomData,
     };
-    match driver.files.ioctl(state, drm_file, ioctl.nr, args) {
+    match driver.files.ioctl(state, drm_file, nr, args) {
         Ok(()) => 0,
         Err(error) => error.to_errno(),
     }
@@ -431,12 +497,11 @@ unsafe fn object_opened_by<F: Files>(
 /// `file` is a valid open DRM file of a device created by this module, whose `file_operations`
 /// match `ftlproxy_gem_fops`. The returned reference is valid only while `file` remains open.
 pub(crate) unsafe fn files_of<'a, F: Files>(file: *mut sys::drm_file) -> Option<&'a F> {
-    // SAFETY: the caller vouches for `file`, whose `minor`, `dev`, and `driver` live while the
-    // DRM file is open; every DRM driver of this module starts with a `Head`.
-    unsafe {
-        let minor = NonNull::new((*file).minor)?;
-        let drm = NonNull::new((*minor.as_ptr()).dev)?;
-        let head = &*(*drm.as_ptr()).driver.cast::<Head>();
-        (head.type_id == TypeId::of::<F>()).then(|| &Driver::<F>::of(drm.as_ptr()).files)
-    }
+    // SAFETY: the file is a raw pointer, and the caller guarantees that it is an open DRM file.
+    let drm = unsafe { device_of(file) };
+    // SAFETY: the device is a raw pointer, and the caller guarantees that `alloc` allocated it.
+    let head = unsafe { Head::of(drm) };
+    // SAFETY: the device is a raw pointer. `Driver::<F>::new` stores the type id of `F` only in the
+    // head of a `Driver<F>`, so `alloc` allocated `drm` with files `F`.
+    (head.type_id == TypeId::of::<F>()).then(|| unsafe { &Driver::<F>::of(drm).files })
 }

@@ -12,8 +12,8 @@ use ftlproxy_guest::Wait;
 use ftlproxy_wire::session::{Executed, Fence, QueueId, WatchId};
 use ftlproxy_wire::{
     Buffer, Called, DisplayToken, Errno, Event, Loss, OutOfMemory, Reply, Request, RequestId,
-    SessionId, SessionObject, ShareId, CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN,
-    OBJECT_REQUEST_LEN, REPLY_LEN, SHM_ID,
+    SessionFile, SessionId, SessionObject, ShareId, CANCEL_WATCH_LEN, EVENT_LEN, HOLD_ACK_LEN,
+    OBJECT_REQUEST_LEN, REPLY_LEN,
 };
 use kernel::alloc::KVVec;
 use kernel::device::Device;
@@ -25,12 +25,16 @@ use kernel::types::Opaque;
 use kernel::workqueue::{impl_has_work, new_work, Queue, Work, WorkItem};
 use kernel::{new_condvar, new_mutex};
 
+use crate::character::RegisteredFile;
 use crate::display_fence::{DisplayWatchRoom, DisplayWatches};
 use crate::errno::{errno, error};
 use crate::fence::{self, FenceRef, ProxyRoom, Track};
 use crate::gem::RegisteredObject;
 use crate::queue::{Buffers, Queues};
+use crate::region::{Placed, ShmRegion};
 use crate::sys;
+
+mod watching;
 
 // An accepted limit of QEMU 11.1.2: its guest gets no signal when the backend disconnects
 // (hw/virtio/vhost-user-base.c, hw/virtio/vhost.c, hw/virtio/virtio.c, read 2026-11-25), so only a
@@ -84,6 +88,7 @@ struct State {
     closing: KVec<KBox<InFlight>>,
     prepared: usize,
     objects: RBTree<SessionObject, Registered>,
+    files: RBTree<SessionId, RegisteredFile>,
     active_faults: usize,
     draining_faults: usize,
     region_released: bool,
@@ -119,38 +124,6 @@ pub(crate) struct Registered {
     object: RegisteredObject,
     acks: KVec<KBox<InFlight>>,
     in_flight: usize,
-}
-
-pub(crate) struct ShmRegion {
-    pub(crate) addr: u64,
-    pub(crate) len: u64,
-}
-
-impl ShmRegion {
-    /// # Safety
-    ///
-    /// `vdev` is a valid device.
-    unsafe fn find(vdev: NonNull<sys::virtio_device>) -> Result<Option<ShmRegion>> {
-        let mut region: sys::virtio_shm_region = pin_init::zeroed();
-        // SAFETY: the caller vouches for the device; the shim fills the region it is passed.
-        if !unsafe { sys::ftlproxy_virtio_get_shm_region(vdev.as_ptr(), &mut region, SHM_ID) } {
-            return Ok(None);
-        }
-        // SAFETY: the range is the region of the device, which no other mapping types.
-        let reserved = unsafe { sys::arch_io_reserve_memtype_wc(region.addr, region.len) };
-        kernel::error::to_result(reserved)?;
-        Ok(Some(ShmRegion {
-            addr: region.addr,
-            len: region.len,
-        }))
-    }
-}
-
-impl Drop for ShmRegion {
-    fn drop(&mut self) {
-        // SAFETY: `find` reserved the range.
-        unsafe { sys::arch_io_free_memtype_wc(self.addr, self.len) };
-    }
 }
 
 #[pin_data]
@@ -253,6 +226,7 @@ impl Link {
                     closing: KVec::new(),
                     prepared: 0,
                     objects: RBTree::new(),
+                    files: RBTree::new(),
                     active_faults: 0,
                     draining_faults: 0,
                     region_released: false,
@@ -302,7 +276,7 @@ impl Link {
         let mut guard = self.state.lock();
         let queues = guard.queues.take();
         guard.region_released = true;
-        self.unmap_objects(&mut guard, |_| true);
+        self.unmap(&mut guard, None);
         let holds = core::mem::replace(&mut guard.holds, RBTree::new());
         let stored = holds.values().filter(|holds| holds.ack.is_some()).count();
         guard.prepared = guard.prepared.saturating_sub(stored);
@@ -375,14 +349,15 @@ impl Link {
             .map_err(|errno| failed(error(errno)))
     }
 
-    pub(crate) fn open_session(&self) -> Result<SessionId> {
+    pub(crate) fn open_session(&self, file: SessionFile) -> Result<SessionId> {
         let node = RBTreeNodeReservation::new(GFP_KERNEL)?;
         let mut ack = self.prepare_detached(HOLD_ACK_LEN, REPLY_LEN)?;
         let mut guard = self.state.lock();
         let state = &mut *guard;
         reserve_prepared(&mut state.closing, &mut state.prepared)?;
         drop(guard);
-        let opened = self.call(&Request::OpenSession, REPLY_LEN, Wait::Interruptible);
+        let request = Request::OpenSession { file };
+        let opened = self.call(&request, REPLY_LEN, Wait::Interruptible);
         let opened = opened.map_err(Unanswered::error).and_then(|mut frame| {
             match frame.reply().map_err(error)? {
                 Reply::SessionOpened { session } => Ok(session),
@@ -464,6 +439,22 @@ impl Link {
         }
     }
 
+    /// Maps the first `len` bytes of the host file of `session` into the shared memory region, and
+    /// returns where they lie in it and whether the host maps them for writes.
+    pub(crate) fn map_file(&self, session: SessionId, len: u64) -> Result<(u64, bool)> {
+        let called = self.call(
+            &Request::MapFile { session, len },
+            REPLY_LEN,
+            Wait::Killable,
+        );
+        let mut frame = called.map_err(Unanswered::error)?;
+        match frame.reply().map_err(error)? {
+            Reply::FileMapped { offset, writable } => Ok((offset, writable)),
+            Reply::Failed(errno) => Err(error(errno)),
+            _ => Err(EIO),
+        }
+    }
+
     pub(crate) fn release_region(&self) -> Result {
         if self.region.is_none() {
             return Ok(());
@@ -471,7 +462,7 @@ impl Link {
         let limit = Msecs::try_from(RELEASE_LIMIT.as_millis()).map_err(|_| ERANGE)?;
         let mut state = self.state.lock();
         state.region_released = true;
-        self.unmap_objects(&mut state, |_| true);
+        self.unmap(&mut state, None);
         if !state.backend_may_map_objects() {
             return Ok(());
         }
@@ -488,6 +479,27 @@ impl Link {
 
     pub(crate) fn register(&self, node: RBTreeNode<SessionObject, Registered>) {
         self.state.lock().objects.insert(node);
+    }
+
+    /// Registers `file`, whose mappings map the host file of `session`, until
+    /// [`Link::unregister_file`].
+    pub(crate) fn register_file(&self, session: SessionId, file: RegisteredFile) -> Result {
+        let node = RBTreeNode::new(session, file, GFP_KERNEL)?;
+        let replaced = self.state.lock().files.insert(node);
+        if replaced.is_some() {
+            self.warn(format_args!("a second file of session {}", session.0));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unregister_file(&self, session: SessionId) {
+        let removed = self.state.lock().files.remove(&session);
+        if removed.is_none() {
+            self.warn(format_args!(
+                "no file of session {} to unregister",
+                session.0
+            ));
+        }
     }
 
     pub(crate) fn unregister(&self, object: SessionObject) {
@@ -554,16 +566,33 @@ impl Link {
         id: QueueId,
         queue: WalkQueue,
         room: QueueRoom,
-    ) {
-        self.insert_queue(session, id, QueueKind::User(queue), room);
+    ) -> Result<(), Errno> {
+        self.insert_queue(session, id, QueueKind::User(queue), room)
     }
 
-    pub(crate) fn add_bind_queue(&self, session: SessionId, id: QueueId, room: QueueRoom) {
-        self.insert_queue(session, id, QueueKind::VmBind, room);
+    pub(crate) fn add_bind_queue(
+        &self,
+        session: SessionId,
+        id: QueueId,
+        room: QueueRoom,
+    ) -> Result<(), Errno> {
+        self.insert_queue(session, id, QueueKind::VmBind, room)
     }
 
-    fn insert_queue(&self, session: SessionId, id: QueueId, kind: QueueKind, room: QueueRoom) {
+    /// # Errors
+    ///
+    /// Fails with `EIO` when the session already has a queue with the id `id`, which it keeps.
+    fn insert_queue(
+        &self,
+        session: SessionId,
+        id: QueueId,
+        kind: QueueKind,
+        room: QueueRoom,
+    ) -> Result<(), Errno> {
         let mut state = self.state.lock();
+        if state.session_queues.get(&(session, id)).is_some() {
+            return Err(Errno::EIO);
+        }
         let mut track = Track::new();
         if state.sessions.check(session).is_err() {
             track.end(Errno::ECANCELED);
@@ -573,9 +602,11 @@ impl Link {
             track,
             banned: false,
         };
-        state
+        let replaced = state
             .session_queues
             .insert(room.into_node((session, id), added));
+        debug_assert!(replaced.is_none());
+        Ok(())
     }
 
     pub(crate) fn remove_queue(&self, session: SessionId, queue: QueueId) {
@@ -668,7 +699,7 @@ impl Link {
         }
     }
 
-    pub(crate) fn start_watch(&self, session: SessionId) -> Result<WatchId, Errno> {
+    fn start_watch(&self, session: SessionId) -> Result<WatchId, Errno> {
         let mut cancel = self
             .prepare_detached(CANCEL_WATCH_LEN, REPLY_LEN)
             .map_err(errno)?;
@@ -704,7 +735,7 @@ impl Link {
         }
     }
 
-    pub(crate) fn forget_watch(&self, session: SessionId, watch: WatchId) {
+    fn forget_watch(&self, session: SessionId, watch: WatchId) {
         let mut state = self.state.lock();
         state.watches.forget(session, watch);
         if state.cancels.remove(&(session, watch)).is_some() {
@@ -847,7 +878,7 @@ impl Link {
                 frame: frame.0,
                 reply: KVVec::from_elem(0, reply_len, GFP_KERNEL)?,
                 pending,
-                opens: matches!(request, Request::OpenSession),
+                opens: matches!(request, Request::OpenSession { .. }),
                 maps: match request {
                     Request::MapRegion(object) => Some(*object),
                     _ => None,
@@ -880,28 +911,37 @@ impl Link {
         }
     }
 
-    fn unmap_objects(
+    fn unmap(&self, state: &mut MutexGuard<'_, State>, of: Option<SessionId>) {
+        self.unmap_in(
+            state,
+            |state| &state.objects,
+            |object| of.is_none_or(|session| object.session == session),
+        );
+        self.unmap_in(
+            state,
+            |state| &state.files,
+            |session| of.is_none_or(|ended| *session == ended),
+        );
+    }
+
+    fn unmap_in<K, V: Mapped<K>>(
         &self,
         state: &mut MutexGuard<'_, State>,
-        mut ends: impl FnMut(&SessionObject) -> bool,
+        tree: impl Fn(&State) -> &RBTree<K, V>,
+        ends: impl Fn(&K) -> bool,
     ) {
-        let mut matched = false;
-        let mut detached = false;
-        for (object, registered) in state.objects.iter() {
-            if ends(object) {
-                matched = true;
-                // SAFETY: the object is registered, and the link is locked.
-                detached |= unsafe { registered.object.detach(*object) };
-            }
-        }
-        if !matched || (!detached && state.active_faults == 0) {
+        if !tree(state).keys().any(&ends) {
             return;
         }
         self.wait_faults(state);
-        for (object, registered) in state.objects.iter() {
-            if ends(object) {
-                // SAFETY: the object is registered, and the link is locked.
-                unsafe { registered.object.zap() };
+        for (key, entry) in tree(state).iter() {
+            if ends(key) {
+                // SAFETY: the entry is registered, and the link is locked.
+                if let Some(placed) = unsafe { entry.detach(key) } {
+                    // SAFETY: the entry is registered, and the link is locked.
+                    unsafe { entry.zap() };
+                    drop(placed);
+                }
             }
         }
     }
@@ -966,7 +1006,7 @@ impl Link {
 
     fn close(&self, state: &mut MutexGuard<'_, State>, session: SessionId) {
         if state.sessions.close(session) {
-            self.unmap_objects(state, |object| object.session == session);
+            self.unmap(state, Some(session));
             self.send_close_session(state, session);
         }
     }
@@ -981,7 +1021,7 @@ impl Link {
                         unsafe { registered.object.mark_lost() };
                     }
                 }
-                self.unmap_objects(state, |object| object.session == session);
+                self.unmap(state, Some(session));
                 state.end(|ended| ended == session);
                 state.display_watches.cancel_session(session);
                 self.resume(state, session);
@@ -991,7 +1031,7 @@ impl Link {
                     // SAFETY: the object is registered, and the link is locked.
                     unsafe { registered.object.mark_lost() };
                 }
-                self.unmap_objects(state, |_| true);
+                self.unmap(state, None);
                 state.end(|_| true);
                 state.display_watches.cancel_all();
                 for holds in state.holds.values_mut() {
@@ -1108,18 +1148,21 @@ impl Link {
     }
 
     fn release(&self, state: &mut MutexGuard<'_, State>, object: SessionObject) {
-        let Some(registered) = state.objects.get(&object) else {
+        if state.objects.get(&object).is_none() {
             return;
-        };
-        // SAFETY: the object is registered, and the link is locked.
-        let detached = unsafe { registered.object.begin_release(object) };
-        let needs_zap = detached || state.active_faults > 0;
+        }
         self.wait_faults(state);
-        let ack = if let Some(registered) = state.objects.get_mut(&object) {
-            if needs_zap {
+        let ack = {
+            let Some(registered) = state.objects.get_mut(&object) else {
+                return;
+            };
+            // SAFETY: the object is registered, and the link is locked.
+            let placed = unsafe { registered.object.begin_release(object) };
+            if placed.is_some() {
                 // SAFETY: the object is registered, and the link is locked.
                 unsafe { registered.object.zap() };
             }
+            drop(placed);
             let ack = registered.acks.pop();
             if ack.is_none() {
                 self.warn(format_args!(
@@ -1128,8 +1171,6 @@ impl Link {
                 ));
             }
             ack
-        } else {
-            None
         };
         if let Some(ack) = ack {
             self.send_prepared(state, ack, &Request::ReleaseAck(object), None);
@@ -1307,6 +1348,42 @@ fn reserve_prepared(closing: &mut KVec<KBox<InFlight>>, prepared: &mut usize) ->
     closing.reserve(room, GFP_KERNEL)?;
     *prepared = room;
     Ok(())
+}
+
+trait Mapped<K> {
+    /// # Safety
+    ///
+    /// The entry is registered, and the link is locked.
+    unsafe fn detach(&self, key: &K) -> Option<Placed>;
+
+    /// # Safety
+    ///
+    /// The entry is registered, and the link is locked.
+    unsafe fn zap(&self);
+}
+
+impl Mapped<SessionObject> for Registered {
+    unsafe fn detach(&self, key: &SessionObject) -> Option<Placed> {
+        // SAFETY: the caller vouches for registration and the link lock.
+        unsafe { self.object.detach(*key) }
+    }
+
+    unsafe fn zap(&self) {
+        // SAFETY: the caller vouches for registration and the link lock.
+        unsafe { self.object.zap() };
+    }
+}
+
+impl Mapped<SessionId> for RegisteredFile {
+    unsafe fn detach(&self, _: &SessionId) -> Option<Placed> {
+        // SAFETY: the caller vouches for registration and the link lock.
+        unsafe { RegisteredFile::detach(self) }
+    }
+
+    unsafe fn zap(&self) {
+        // SAFETY: the caller vouches for registration and the link lock.
+        unsafe { RegisteredFile::zap(self) };
+    }
 }
 
 impl Registered {

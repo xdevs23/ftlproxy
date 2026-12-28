@@ -14,7 +14,7 @@ use ftlproxy_guest::display::{self, ExportedBuffer};
 use ftlproxy_guest::share;
 use ftlproxy_guest::timeline::WaitChoice;
 use ftlproxy_guest::{Backend, Wait};
-use ftlproxy_wire::{Errno, Reply, Request, SessionId};
+use ftlproxy_wire::{Errno, Reply, Request, SessionFile, SessionId};
 use kernel::error::{from_err_ptr, to_result};
 use kernel::new_mutex;
 use kernel::prelude::*;
@@ -25,6 +25,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::display_fence::{self, ChainNode, DisplayWatchRoom, SyncobjRef};
 use crate::errno::{errno, error};
 use crate::fence::{self, FenceRef};
+use crate::file_ref::FileRef;
 use crate::forward;
 use crate::gem::ObjectRef;
 use crate::link::{Link, ReplyFrame, Unanswered};
@@ -121,7 +122,7 @@ impl DisplayFile {
                 return Ok(bound.session);
             }
         }
-        let opened = link.open_session()?;
+        let opened = link.open_session(SessionFile::Render)?;
         let mut state = self.state.lock();
         if let Some(existing) = &state.bound {
             let matches = existing.link.id() == link.id();
@@ -355,28 +356,6 @@ impl Backend for DisplayBackend<'_> {
     }
 }
 
-struct FileRef(NonNull<sys::file>);
-
-impl FileRef {
-    fn get(fd: i32) -> Result<Self> {
-        let fd = c_uint::try_from(fd).map_err(|_| EBADF)?;
-        // SAFETY: `fget` validates `fd` and returns null or a referenced `struct file`.
-        let file = unsafe { sys::fget(fd) };
-        NonNull::new(file).map(Self).ok_or(EBADF)
-    }
-
-    fn as_ptr(&self) -> *mut sys::file {
-        self.0.as_ptr()
-    }
-}
-
-impl Drop for FileRef {
-    fn drop(&mut self) {
-        // SAFETY: `FileRef` owns the reference acquired by `fget`.
-        unsafe { sys::fput(self.0.as_ptr()) };
-    }
-}
-
 fn dmabuf_object(fd: i32) -> Result<ObjectRef> {
     // SAFETY: `dma_buf_get` validates `fd` and returns an `ERR_PTR` or a referenced `dma_buf`.
     let dmabuf = from_err_ptr(unsafe { sys::dma_buf_get(fd) })?;
@@ -390,7 +369,7 @@ fn dmabuf_object(fd: i32) -> Result<ObjectRef> {
 }
 
 fn lookup_syncobj(drm_fd: i32, handle: u32) -> Result<(Arc<Link>, Arc<SyncobjRef>)> {
-    let file = FileRef::get(drm_fd)?;
+    let file = FileRef::get(c_uint::try_from(drm_fd).map_err(|_| EBADF)?)?;
     // SAFETY: `file` is a live `struct file` reference for the duration of this call.
     let drm_file =
         NonNull::new(unsafe { sys::ftlproxy_drm_file_of(file.as_ptr()) }).ok_or(EINVAL)?;

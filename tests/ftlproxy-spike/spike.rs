@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Presents a fixed Intel Arc B580 through the ftlproxy driver crate.
+//! Presents a synthetic DRM GPU through the ftlproxy driver crate, with the ioctls of xe and one
+//! caller-sized ioctl of its own.
 
 use core::ptr::NonNull;
 
 use ftlproxy_driver::drm::{self, DrmFile, Files, Registration};
 use ftlproxy_driver::function::Function;
 use ftlproxy_driver::pci_driver::{Driver, Probe};
+use ftlproxy_uapi::drm::{
+    _IOC_READ, _IOC_WRITE, DRM_COMMAND_BASE, DRM_COMMAND_END, DRM_IOCTL_BASE,
+};
+use ftlproxy_uapi::{ioc, with_ioctl, Ioctl};
+use ftlproxy_uapi_xe::XE_IOCTLS;
 use ftlproxy_wire::{PciConfigHeader, PCI_CONFIG_HEADER_LEN};
 use kernel::prelude::*;
 use kernel::str::CString;
@@ -65,6 +71,32 @@ const fn concatenated(rows: [[u8; 4]; PCI_CONFIG_HEADER_LEN / 4]) -> [u8; PCI_CO
     bytes
 }
 
+const LAST_DRIVER_IOCTL: u8 = {
+    let [nr, 0, 0, 0] = (DRM_COMMAND_END - 1).to_le_bytes() else {
+        panic!("a driver ioctl number beyond 8 bits");
+    };
+    nr
+};
+
+/// The caller-sized ioctl of the spike. Its callee reverses the argument bytes after the first
+/// one, and then fails with `EIO` unless the first byte is 0.
+const REVERSE: Ioctl = Ioctl::new(
+    ioc(_IOC_READ | _IOC_WRITE, DRM_IOCTL_BASE, LAST_DRIVER_IOCTL, 1),
+    c"SPIKE_REVERSE",
+);
+
+const DRIVER_IOCTLS: usize = (DRM_COMMAND_END - DRM_COMMAND_BASE) as usize;
+
+const SPIKE_IOCTLS: [Option<Ioctl>; DRIVER_IOCTLS] = {
+    let mut table = [None; DRIVER_IOCTLS];
+    let mut index = 0;
+    while index < XE_IOCTLS.len() {
+        table[index] = XE_IOCTLS[index];
+        index += 1;
+    }
+    with_ioctl(table, REVERSE)
+};
+
 struct Fixed(drm::Version);
 
 impl Probe for Fixed {
@@ -72,7 +104,7 @@ impl Probe for Fixed {
 
     unsafe fn probe(&self, dev: *mut kernel::bindings::device) -> Result<Registration> {
         // SAFETY: the caller passes a valid device.
-        unsafe { Registration::new(dev, &self.0, Unforwarded, &ftlproxy_uapi_xe::XE_IOCTLS) }
+        unsafe { Registration::new(dev, &self.0, Unforwarded, &SPIKE_IOCTLS) }
     }
 }
 
@@ -85,8 +117,21 @@ impl Files for Unforwarded {
         Ok(())
     }
 
-    fn ioctl(&self, _file: &(), _drm_file: DrmFile<'_>, _nr: u32, _args: &mut [u8]) -> Result {
-        Err(EINVAL)
+    fn is_caller_sized(&self, nr: u32) -> bool {
+        nr == REVERSE.nr
+    }
+
+    fn ioctl(&self, _file: &(), _drm_file: DrmFile<'_>, nr: u32, args: &mut [u8]) -> Result {
+        if nr != REVERSE.nr {
+            return Err(EINVAL);
+        }
+        let (first, rest) = args.split_first_mut().ok_or(EINVAL)?;
+        rest.reverse();
+        if *first == 0 {
+            Ok(())
+        } else {
+            Err(EIO)
+        }
     }
 
     fn exporting(&self, _file: &(), _drm_file: DrmFile<'_>, _handle: u32) -> Result {

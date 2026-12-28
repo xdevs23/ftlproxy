@@ -69,6 +69,32 @@ name = "xe ioctls"
 action.drm_ioctls = { node = "/dev/dri/by-path/pci-0001:00:00.0-render", errno = 22, driver = "xe" }
 
 [[step]]
+name = "caller-sized ioctl copies back"
+[step.action.caller_sized_ioctl]
+node = "/dev/dri/by-path/pci-0001:00:00.0-render"
+nr = 0x9f
+argument = [0, 1, 2, 3, 4, 5]
+after = [0, 5, 4, 3, 2, 1]
+
+[[step]]
+name = "failed caller-sized ioctl leaves its argument"
+[step.action.caller_sized_ioctl]
+node = "/dev/dri/by-path/pci-0001:00:00.0-render"
+nr = 0x9f
+argument = [1, 2, 3]
+errno = 5
+after = [1, 2, 3]
+
+[[step]]
+name = "caller-sized ioctl without argument bytes"
+[step.action.caller_sized_ioctl]
+node = "/dev/dri/by-path/pci-0001:00:00.0-render"
+nr = 0x9f
+argument = []
+errno = 22
+after = []
+
+[[step]]
 name = "xe present and unbound"
 action.run = { command = ["ls", "/sys/bus/pci/drivers/xe"] }
 exists = ["/sys/module/xe", "/sys/bus/pci/drivers/ftlproxy/0001:00:00.0"]
