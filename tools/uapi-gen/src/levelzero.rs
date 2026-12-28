@@ -17,6 +17,7 @@ use syn::{
 
 use crate::error::GenerateError;
 use crate::names::{snake_case, upper_camel_case};
+use crate::search::HeaderSearch;
 use crate::{header_bindings, write_bindings};
 
 const HEADER: &str = "level_zero/ze_api.h";
@@ -50,11 +51,11 @@ impl Selection {
 }
 
 pub(crate) fn generate_levelzero(
-    include: &str,
+    search: &HeaderSearch,
     selection: &Selection,
     out: &Path,
 ) -> Result<(), GenerateError> {
-    let builder = header_bindings(include, HEADER)
+    let builder = header_bindings(search, HEADER)?
         .allowlist_type(RESULT_ENUM)
         .rustified_enum(RESULT_ENUM)
         .blocklist_type(RESULT)

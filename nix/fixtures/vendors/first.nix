@@ -10,7 +10,7 @@
   };
 
   guest = {
-    kernelModule = "first";
+    kernelModules = [ "first" ];
     mesa = {
       galliumDrivers = [ "first-gallium" ];
       vulkanDrivers = [ "first-vulkan" ];
@@ -27,6 +27,10 @@
       }
     ];
     media.packages = [ (pkgs.writeText "first-media" "") ];
+    environment = {
+      SHARED = "same";
+      FIRST = "first";
+    };
     copyingEnvironment = {
       SHARED = "same";
       FIRST = "first";

@@ -5,11 +5,14 @@
 mod arguments;
 mod comments;
 mod error;
+mod layouts;
 mod levelzero;
 mod lint_clean;
 mod names;
+mod search;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,20 +21,25 @@ use std::{env, fs, process};
 
 use bindgen::callbacks::{IntKind, ItemInfo, ParseCallbacks};
 use ftlproxy_causes::causes;
-use proc_macro2::Literal;
+use proc_macro2::{Literal, TokenStream, TokenTree};
 use quote::{format_ident, quote};
+use syn::punctuated::Punctuated;
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Expr, ExprLit, File, GenericArgument, Item, ItemStruct, Lit, PathArguments, PathSegment, Type,
-    parse_quote,
+    Attribute, Expr, ExprLit, File, GenericArgument, ImplItem, Item, ItemStruct, Lit,
+    PathArguments, PathSegment, Token, Type, parse_quote,
 };
 
-use arguments::{Arguments, DRM_FILE, DRM_IOCTL_PREFIX, LINUX_FILE, Sources, Vendor};
+use arguments::{
+    Arguments, DRM_FILE, DRM_IOCTL_PREFIX, LINUX_FILE, LayoutsInput, OutputFiles, Sources, Vendor,
+};
 use comments::TextBlockComments;
 use error::GenerateError;
+use layouts::{LayoutSelection, generate_layouts};
 use levelzero::{Selection, generate_levelzero};
 use lint_clean::satisfy_lints;
-use names::{UpperCamelCaseTypes, alias_name};
+use names::{RustNames, alias_name};
+use search::HeaderSearch;
 
 const ARG_TYPEDEF_PREFIX: &str = "ftlproxy_arg_";
 const LINUX_HEADERS: [&str; 3] = ["asm-generic/errno.h", "linux/time.h", "linux/pci_regs.h"];
@@ -50,21 +58,39 @@ fn main() -> ExitCode {
 fn run() -> Result<(), GenerateError> {
     let Arguments { out, sources } = Arguments::parse(env::args_os().skip(1))?;
     match sources {
-        Sources::Uapi { include, vendors } => generate_uapi(utf8(&include)?, &out, &vendors),
+        Sources::Uapi {
+            include,
+            vendors,
+            layouts: selected,
+            files,
+        } => generate_uapi(
+            &HeaderSearch::in_directory(include),
+            &out,
+            &vendors,
+            &selected,
+            files,
+        ),
         Sources::LevelZero { include, selection } => {
             let selection = Selection::read(&selection)?;
             create_directory(&out)?;
-            generate_levelzero(utf8(&include)?, &selection, &out)
+            let search = HeaderSearch::in_directory(include);
+            generate_levelzero(&search, &selection, &out)
         }
     }
 }
 
-fn generate_uapi(include: &str, out: &Path, vendors: &[Vendor]) -> Result<(), GenerateError> {
+fn generate_uapi(
+    search: &HeaderSearch,
+    out: &Path,
+    vendors: &[Vendor],
+    selected: &[LayoutsInput],
+    mut files: OutputFiles,
+) -> Result<(), GenerateError> {
     let scratch = env::temp_dir().join(format!("ftlproxy-uapi-gen-{}", process::id()));
     create_directory(&scratch)?;
     create_directory(out)?;
 
-    let drm = layouts(include, "drm/drm.h", &scratch)?
+    let drm = layouts(search, "drm/drm.h", &scratch)?
         .allowlist_var("_IOC_.*")
         .allowlist_type("drm_mode_(create|map)_dumb");
     let encoding = write_bindings(drm, "drm/drm.h", out, DRM_FILE, |generated| {
@@ -72,7 +98,13 @@ fn generate_uapi(include: &str, out: &Path, vendors: &[Vendor]) -> Result<(), Ge
     })?;
 
     for vendor in vendors {
-        generate_vendor(include, &scratch, out, vendor, encoding)?;
+        generate_vendor(&scratch, out, vendor, encoding)?;
+    }
+
+    for input in selected {
+        let selection = LayoutSelection::read(&input.selection)?;
+        files.claim(selection.file.clone())?;
+        generate_layouts(&input.root, &selection, out, &scratch)?;
     }
 
     let linux_header = LINUX_HEADERS
@@ -80,7 +112,7 @@ fn generate_uapi(include: &str, out: &Path, vendors: &[Vendor]) -> Result<(), Ge
         .concat();
     let linux = bindgen::Builder::default()
         .header_contents("ftlproxy_linux.h", &linux_header)
-        .clang_arg(format!("-I{include}"))
+        .clang_args(search.clang_args()?)
         .allowlist_var(
             "E[A-Z0-9]+|CLOCK_[A-Z_]+|PCI_STD_HEADER_SIZEOF|PCI_(VENDOR|DEVICE|REVISION)_ID|\
              PCI_CLASS_PROG|PCI_SUBSYSTEM_(VENDOR_)?ID",
@@ -103,14 +135,13 @@ fn generate_uapi(include: &str, out: &Path, vendors: &[Vendor]) -> Result<(), Ge
 }
 
 fn generate_vendor(
-    include: &str,
     scratch: &Path,
     out: &Path,
     vendor: &Vendor,
     encoding: IoctlEncoding,
 ) -> Result<(), GenerateError> {
     let commands = Rc::new(RefCell::new(Vec::new()));
-    let builder = layouts(include, vendor.header(), scratch)?
+    let builder = layouts(vendor.search(), vendor.header(), scratch)?
         .flexarray_dst(true)
         .disable_untagged_union()
         .explicit_padding(true)
@@ -134,30 +165,40 @@ fn generate_vendor(
         });
     }
     let table_len = encoding.table_len(&commands)?;
-    let names: Vec<String> = commands.into_iter().map(|command| command.name).collect();
+    let commands: Vec<TableCommand> = commands
+        .into_iter()
+        .map(|command| TableCommand {
+            has_argument: encoding.has_argument(&command),
+            name: command.name,
+        })
+        .collect();
     write(
         &out.join(vendor.ioctls_file()),
-        &ioctl_table(include, vendor, &names, table_len)?,
+        &ioctl_table(vendor, &commands, table_len)?,
     )?;
     Ok(())
 }
 
-fn header_bindings(include: &str, header: &str) -> bindgen::Builder {
-    bindgen::Builder::default()
-        .header(format!("{include}/{header}"))
-        .clang_arg(format!("-I{include}"))
+fn header_bindings(search: &HeaderSearch, header: &str) -> Result<bindgen::Builder, GenerateError> {
+    Ok(bindgen::Builder::default()
+        .header(utf8(&search.locate(header)?)?)
+        .clang_args(search.clang_args()?)
         .use_core()
         .ctypes_prefix("core::ffi")
         .prepend_enum_name(false)
-        .parse_callbacks(Box::new(TextBlockComments))
+        .parse_callbacks(Box::new(TextBlockComments)))
 }
 
-fn layouts(include: &str, header: &str, scratch: &Path) -> Result<bindgen::Builder, GenerateError> {
-    Ok(header_bindings(include, header)
+fn layouts(
+    search: &HeaderSearch,
+    header: &str,
+    scratch: &Path,
+) -> Result<bindgen::Builder, GenerateError> {
+    Ok(header_bindings(search, header)?
         .allowlist_file(format!(".*/{}", header.replace('.', r"\.")))
         .derive_default(true)
         .anon_fields_prefix("anon_")
-        .parse_callbacks(Box::new(UpperCamelCaseTypes))
+        .parse_callbacks(Box::new(RustNames))
         .clang_macro_fallback()
         .clang_macro_fallback_build_dir(utf8(scratch)?)
         .formatter(bindgen::Formatter::Prettyplease))
@@ -169,6 +210,8 @@ struct IoctlEncoding {
     command_end: u32,
     nr_shift: u32,
     nr_mask: u32,
+    size_shift: u32,
+    size_mask: u32,
 }
 
 impl IoctlEncoding {
@@ -178,6 +221,8 @@ impl IoctlEncoding {
             command_end: u32_const(file, "DRM_COMMAND_END")?,
             nr_shift: u32_const(file, "_IOC_NRSHIFT")?,
             nr_mask: u32_const(file, "_IOC_NRMASK")?,
+            size_shift: u32_const(file, "_IOC_SIZESHIFT")?,
+            size_mask: u32_const(file, "_IOC_SIZEMASK")?,
         })
     }
 
@@ -193,6 +238,10 @@ impl IoctlEncoding {
         }
         let offset = nr.checked_sub(self.command_base).ok_or_else(invalid)?;
         usize::try_from(offset).map_err(|_| invalid())
+    }
+
+    fn has_argument(self, command: &Command) -> bool {
+        (command.cmd >> self.size_shift) & i64::from(self.size_mask) != 0
     }
 
     fn table_len(self, commands: &[Command]) -> Result<usize, GenerateError> {
@@ -232,6 +281,12 @@ struct Command {
     cmd: i64,
 }
 
+/// A command of the ioctl table, which has an argument type unless its command encodes no size.
+struct TableCommand {
+    name: String,
+    has_argument: bool,
+}
+
 #[derive(Debug)]
 struct CollectIoctls {
     prefix: String,
@@ -250,64 +305,290 @@ impl ParseCallbacks for CollectIoctls {
     }
 }
 
+const OPAQUE_ARRAY8: &str = "__BindgenOpaqueArray8";
+const OPAQUE_ARRAY: &str = "__BindgenOpaqueArray";
+const BITFIELD_UNIT: &str = "__BindgenBitfieldUnit";
+const UNION_ARM: &str = "__BindgenUnionField";
+const WORD: usize = 8;
+
+#[derive(Default)]
+struct ZerocopyTransform {
+    error: Option<syn::Error>,
+    current_struct: Option<String>,
+    current_field: Option<String>,
+    bitfield_fields: BTreeMap<String, Vec<String>>,
+    no_default: Vec<String>,
+}
+
+impl ZerocopyTransform {
+    fn fail(&mut self, error: syn::Error) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
+}
+
+impl VisitMut for ZerocopyTransform {
+    fn visit_file_mut(&mut self, file: &mut File) {
+        file.items.retain(|item| {
+            !concerns(item, OPAQUE_ARRAY8)
+                && !concerns(item, OPAQUE_ARRAY)
+                && !concerns(item, BITFIELD_UNIT)
+                && !concerns(item, UNION_ARM)
+        });
+        visit_mut::visit_file_mut(self, file);
+    }
+
+    fn visit_item_struct_mut(&mut self, item: &mut ItemStruct) {
+        self.current_struct = Some(item.ident.to_string());
+        visit_mut::visit_item_struct_mut(self, item);
+        self.current_struct = None;
+        let into_bytes = item.generics.params.is_empty() || item.fields.len() <= 1;
+        item.attrs.push(if into_bytes {
+            parse_quote!(#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout)])
+        } else {
+            parse_quote!(#[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::KnownLayout)])
+        });
+    }
+
+    fn visit_item_impl_mut(&mut self, _item: &mut syn::ItemImpl) {}
+
+    fn visit_field_mut(&mut self, field: &mut syn::Field) {
+        self.current_field = field.ident.as_ref().map(ToString::to_string);
+        visit_mut::visit_field_mut(self, field);
+        self.current_field = None;
+    }
+
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if let Some(segment) = last_segment(ty).filter(|segment| segment.ident == UNION_ARM) {
+            let arguments = &segment.arguments;
+            *ty = parse_quote!(::core::marker::PhantomData #arguments);
+        }
+        if let Some(inner) = single_type_arg(ty, BITFIELD_UNIT) {
+            match inner {
+                Ok(inner) => {
+                    if let (Some(struct_name), Some(field_name)) =
+                        (&self.current_struct, &self.current_field)
+                    {
+                        let fields = self.bitfield_fields.entry(struct_name.clone()).or_default();
+                        if !fields.contains(field_name) {
+                            fields.push(field_name.clone());
+                        }
+                    }
+                    *ty = inner;
+                }
+                Err(error) => self.fail(error),
+            }
+        } else if let Some(inner) = single_type_arg(ty, OPAQUE_ARRAY) {
+            match inner {
+                Ok(inner) => {
+                    if !supports_derived_default(&inner)
+                        && let Some(struct_name) = &self.current_struct
+                        && !self.no_default.contains(struct_name)
+                    {
+                        self.no_default.push(struct_name.clone());
+                    }
+                    *ty = inner;
+                }
+                Err(error) => self.fail(error),
+            }
+        }
+        match opaque_array_length(ty, OPAQUE_ARRAY8) {
+            None => visit_mut::visit_type_mut(self, ty),
+            Some(Ok(bytes)) if bytes % WORD == 0 => {
+                let words = bytes / WORD;
+                *ty = parse_quote!([u64; #words]);
+            }
+            Some(Ok(bytes)) => {
+                let message = format!("{bytes} bytes are not a multiple of {WORD}");
+                self.fail(syn::Error::new_spanned(&*ty, message));
+            }
+            Some(Err(error)) => self.fail(error),
+        }
+    }
+}
+
 fn with_zerocopy_derives(file: &mut File) -> syn::Result<()> {
-    const OPAQUE_ARRAY: &str = "__BindgenOpaqueArray8";
-    const UNION_ARM: &str = "__BindgenUnionField";
-    const WORD: usize = 8;
-
-    #[derive(Default)]
-    struct Transform {
-        error: Option<syn::Error>,
-    }
-
-    impl VisitMut for Transform {
-        fn visit_file_mut(&mut self, file: &mut File) {
-            file.items
-                .retain(|item| !concerns(item, OPAQUE_ARRAY) && !concerns(item, UNION_ARM));
-            visit_mut::visit_file_mut(self, file);
-        }
-
-        fn visit_item_struct_mut(&mut self, item: &mut ItemStruct) {
-            visit_mut::visit_item_struct_mut(self, item);
-            let into_bytes = item.generics.params.is_empty() || item.fields.len() <= 1;
-            item.attrs.push(if into_bytes {
-                parse_quote!(#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout)])
-            } else {
-                parse_quote!(#[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::KnownLayout)])
-            });
-        }
-
-        fn visit_type_mut(&mut self, ty: &mut Type) {
-            if let Some(segment) = last_segment(ty).filter(|segment| segment.ident == UNION_ARM) {
-                let arguments = &segment.arguments;
-                *ty = parse_quote!(::core::marker::PhantomData #arguments);
-            }
-            match opaque_array_length(ty, OPAQUE_ARRAY) {
-                None => visit_mut::visit_type_mut(self, ty),
-                Some(Ok(bytes)) if bytes % WORD == 0 => {
-                    let words = bytes / WORD;
-                    *ty = parse_quote!([u64; #words]);
-                }
-                Some(Ok(bytes)) => {
-                    let message = format!("{bytes} bytes are not a multiple of {WORD}");
-                    self.fail(syn::Error::new_spanned(&*ty, message));
-                }
-                Some(Err(error)) => self.fail(error),
-            }
-        }
-    }
-
-    impl Transform {
-        fn fail(&mut self, error: syn::Error) {
-            if self.error.is_none() {
-                self.error = Some(error);
-            }
-        }
-    }
-
-    let mut transform = Transform::default();
+    let mut transform = ZerocopyTransform::default();
     transform.visit_file_mut(file);
-    transform.error.map_or(Ok(()), Err)
+    if let Some(error) = transform.error {
+        return Err(error);
+    }
+
+    strip_bitfield_accessors(file, &transform.bitfield_fields, BITFIELD_UNIT);
+    propagate_no_default(file, &mut transform.no_default);
+    strip_default_derives(file, &transform.no_default)?;
+    Ok(())
+}
+
+fn single_type_arg(ty: &Type, name: &str) -> Option<syn::Result<Type>> {
+    let segment = last_segment(ty).filter(|segment| segment.ident == name)?;
+    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return Some(Err(syn::Error::new_spanned(segment, "no type argument")));
+    };
+    let Some(GenericArgument::Type(inner)) = arguments.args.first() else {
+        return Some(Err(syn::Error::new_spanned(arguments, "not a type")));
+    };
+    Some(Ok(inner.clone()))
+}
+
+fn supports_derived_default(ty: &Type) -> bool {
+    const MAX_DERIVED_DEFAULT_ARRAY: usize = 32;
+    match ty {
+        Type::Array(array) => {
+            let Expr::Lit(ExprLit {
+                lit: Lit::Int(length),
+                ..
+            }) = &array.len
+            else {
+                return false;
+            };
+            length
+                .base10_parse::<usize>()
+                .is_ok_and(|len| len <= MAX_DERIVED_DEFAULT_ARRAY)
+        }
+        _ => true,
+    }
+}
+
+fn strip_bitfield_accessors(
+    file: &mut File,
+    bitfield_fields: &BTreeMap<String, Vec<String>>,
+    bitfield_unit: &str,
+) {
+    if bitfield_fields.is_empty() {
+        return;
+    }
+    file.items.retain_mut(|item| {
+        let Item::Impl(item_impl) = item else {
+            return true;
+        };
+        let Some(fields) = last_segment(&item_impl.self_ty)
+            .and_then(|s| bitfield_fields.get(&s.ident.to_string()))
+        else {
+            return true;
+        };
+        item_impl.items.retain(|impl_item| {
+            let ImplItem::Fn(method) = impl_item else {
+                return true;
+            };
+            !tokens_mention(quote!(#method), fields, bitfield_unit)
+        });
+        !item_impl.items.is_empty()
+    });
+}
+
+fn tokens_mention(tokens: TokenStream, fields: &[String], bitfield_unit: &str) -> bool {
+    tokens.into_iter().any(|tree| match tree {
+        TokenTree::Ident(ident) => {
+            ident == bitfield_unit || fields.iter().any(|field| ident == field)
+        }
+        TokenTree::Group(group) => tokens_mention(group.stream(), fields, bitfield_unit),
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+    })
+}
+
+fn propagate_no_default(file: &File, no_default: &mut Vec<String>) {
+    while !no_default.is_empty() {
+        let mut changed = false;
+        for item in &file.items {
+            match item {
+                Item::Struct(item_struct) => {
+                    let name = item_struct.ident.to_string();
+                    if !no_default.contains(&name)
+                        && item_struct
+                            .fields
+                            .iter()
+                            .any(|field| type_mentions(&field.ty, no_default))
+                    {
+                        no_default.push(name);
+                        changed = true;
+                    }
+                }
+                Item::Type(item_type) => {
+                    let name = item_type.ident.to_string();
+                    if !no_default.contains(&name) && type_mentions(&item_type.ty, no_default) {
+                        no_default.push(name);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn type_mentions(ty: &Type, types: &[String]) -> bool {
+    match ty {
+        Type::Path(path) => {
+            let Some(segment) = path.path.segments.last() else {
+                return false;
+            };
+            if segment.ident == "PhantomData" {
+                return false;
+            }
+            if types.iter().any(|name| segment.ident == name) {
+                return true;
+            }
+            match &segment.arguments {
+                PathArguments::AngleBracketed(args) => args.args.iter().any(|arg| match arg {
+                    GenericArgument::Type(inner) => type_mentions(inner, types),
+                    _ => false,
+                }),
+                _ => false,
+            }
+        }
+        Type::Array(array) => type_mentions(&array.elem, types),
+        Type::Slice(slice) => type_mentions(&slice.elem, types),
+        Type::Tuple(tuple) => tuple.elems.iter().any(|elem| type_mentions(elem, types)),
+        Type::Paren(paren) => type_mentions(&paren.elem, types),
+        Type::Group(group) => type_mentions(&group.elem, types),
+        Type::Reference(reference) => type_mentions(&reference.elem, types),
+        Type::Ptr(ptr) => type_mentions(&ptr.elem, types),
+        _ => false,
+    }
+}
+
+fn strip_default_derives(file: &mut File, no_default: &[String]) -> syn::Result<()> {
+    if no_default.is_empty() {
+        return Ok(());
+    }
+    for item in &mut file.items {
+        let Item::Struct(item_struct) = item else {
+            continue;
+        };
+        if !no_default.contains(&item_struct.ident.to_string()) {
+            continue;
+        }
+        let mut kept = Vec::with_capacity(item_struct.attrs.len());
+        for attr in item_struct.attrs.drain(..) {
+            if let Some(updated) = remove_default_from_derive(attr)? {
+                kept.push(updated);
+            }
+        }
+        item_struct.attrs = kept;
+    }
+    Ok(())
+}
+
+fn remove_default_from_derive(attr: Attribute) -> syn::Result<Option<Attribute>> {
+    if !attr.path().is_ident("derive") {
+        return Ok(Some(attr));
+    }
+    let derives: Punctuated<syn::Path, Token![,]> =
+        attr.parse_args_with(Punctuated::parse_terminated)?;
+    let filtered: Punctuated<syn::Path, Token![,]> = derives
+        .into_iter()
+        .filter(|path| !path.is_ident("Default"))
+        .collect();
+    if filtered.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parse_quote!(#[derive(#filtered)])))
+    }
 }
 
 fn concerns(item: &Item, name: &str) -> bool {
@@ -349,14 +630,14 @@ fn last_segment(ty: &Type) -> Option<&PathSegment> {
 }
 
 fn ioctl_table(
-    include: &str,
     vendor: &Vendor,
-    commands: &[String],
+    commands: &[TableCommand],
     table_len: usize,
 ) -> Result<String, GenerateError> {
     let typedefs = commands
         .iter()
-        .map(|command| format!("typedef {command} {ARG_TYPEDEF_PREFIX}{command};\n"))
+        .filter(|command| command.has_argument)
+        .map(|TableCommand { name, .. }| format!("typedef {name} {ARG_TYPEDEF_PREFIX}{name};\n"))
         .collect::<Vec<_>>()
         .concat();
     let header = format!(
@@ -370,11 +651,11 @@ fn ioctl_table(
     );
     let aliases = bindgen::Builder::default()
         .header_contents("ftlproxy_ioctl_args.h", &header)
-        .clang_arg(format!("-I{include}"))
+        .clang_args(vendor.search().clang_args()?)
         .allowlist_type(format!("{ARG_TYPEDEF_PREFIX}.*"))
         .allowlist_recursively(false)
         .generate_comments(false)
-        .parse_callbacks(Box::new(UpperCamelCaseTypes))
+        .parse_callbacks(Box::new(RustNames))
         .parse_callbacks(Box::new(StripArgPrefix))
         .formatter(bindgen::Formatter::None)
         .generate()
@@ -395,14 +676,17 @@ fn ioctl_table(
 fn render_ioctl_table(
     vendor: &Vendor,
     aliases: &[Item],
-    commands: &[String],
+    commands: &[TableCommand],
     table_len: usize,
 ) -> Result<String, GenerateError> {
     let mut entries = Vec::with_capacity(commands.len());
     let mut asserts = Vec::with_capacity(commands.len());
-    for command in commands {
+    for TableCommand {
+        name: command,
+        has_argument,
+    } in commands
+    {
         let cmd = format_ident!("{command}");
-        let alias = format_ident!("{}", alias_name(command));
         let name = CString::new(&command[DRM_IOCTL_PREFIX.len()..]).map_err(|source| {
             GenerateError::CommandName {
                 command: command.clone(),
@@ -411,6 +695,10 @@ fn render_ioctl_table(
         })?;
         let name = Literal::c_string(&name);
         entries.push(quote!(::ftlproxy_uapi::Ioctl::new(#cmd, #name)));
+        if !has_argument {
+            continue;
+        }
+        let alias = format_ident!("{}", alias_name(command));
         asserts.push(quote! {
             const _: () = assert!(
                 ::core::mem::size_of::<arg::#alias>() == ::ftlproxy_uapi::ioc_size(#cmd)
@@ -543,7 +831,10 @@ mod tests {
         let aliases = syn::parse_file("pub type DrmIoctlXeExec = super::DrmXeExec;")
             .unwrap()
             .items;
-        let commands = ["DRM_IOCTL_XE_EXEC".to_owned()];
+        let commands = [TableCommand {
+            name: "DRM_IOCTL_XE_EXEC".to_owned(),
+            has_argument: true,
+        }];
 
         let table = render_ioctl_table(&vendors[0], &aliases, &commands, 1).unwrap();
 
@@ -637,6 +928,7 @@ mod tests {
         #define DRM_IOCTL_BASE 'd'
         #define DRM_COMMAND_BASE 0x40
         #define DRM_IOWR(nr, type) _IOC(3U, DRM_IOCTL_BASE, (nr), sizeof(type))
+        #define DRM_IO(nr) _IOC(0U, DRM_IOCTL_BASE, (nr), 0)
 
         struct drm_sample_padded {
             unsigned long long wide;
@@ -649,6 +941,7 @@ mod tests {
 
         #define DRM_IOCTL_SAMPLE_LATE  DRM_IOWR(DRM_COMMAND_BASE + 3, struct drm_sample_second)
         #define DRM_IOCTL_SAMPLE_FIRST DRM_IOWR(DRM_COMMAND_BASE + 0, struct drm_sample_padded)
+        #define DRM_IOCTL_SAMPLE_PING  DRM_IO(DRM_COMMAND_BASE + 1)
     ";
 
     #[test]
@@ -665,7 +958,7 @@ mod tests {
             [
                 "out",
                 "uapi",
-                "include",
+                include.to_str().unwrap(),
                 "--vendor",
                 "sample",
                 "drm/sample_drm.h",
@@ -682,15 +975,10 @@ mod tests {
             command_end: 0xa0,
             nr_shift: 0,
             nr_mask: 0xff,
+            size_shift: 16,
+            size_mask: 0x3fff,
         };
-        generate_vendor(
-            utf8(&include).unwrap(),
-            &scratch,
-            &out,
-            &vendors[0],
-            encoding,
-        )
-        .unwrap();
+        generate_vendor(&scratch, &out, &vendors[0], encoding).unwrap();
 
         let layouts = syn::parse_file(&fs::read_to_string(out.join("sample.rs")).unwrap()).unwrap();
         let padded = layouts
@@ -745,9 +1033,31 @@ mod tests {
         let Expr::Array(entries) = &*entries.expr else {
             panic!("the entries are not an array expression");
         };
-        assert_eq!(entries.elems.len(), 2);
+        assert_eq!(entries.elems.len(), 3);
+        let aliases = argument_types(&ioctls);
+        assert_eq!(
+            aliases.len(),
+            2,
+            "no argument type for SAMPLE_PING: {aliases:?}"
+        );
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn argument_types(ioctls: &File) -> Vec<String> {
+        ioctls
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Mod(module) => module.content.as_ref(),
+                _ => None,
+            })
+            .flat_map(|(_, items)| items)
+            .filter_map(|item| match item {
+                Item::Type(alias) => Some(alias.ident.to_string()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -757,6 +1067,8 @@ mod tests {
             ("DRM_COMMAND_END", "pub const DRM_COMMAND_END: u32 = 160;"),
             ("_IOC_NRSHIFT", "pub const _IOC_NRSHIFT: u32 = 0;"),
             ("_IOC_NRMASK", "pub const _IOC_NRMASK: u32 = 255;"),
+            ("_IOC_SIZESHIFT", "pub const _IOC_SIZESHIFT: u32 = 16;"),
+            ("_IOC_SIZEMASK", "pub const _IOC_SIZEMASK: u32 = 16383;"),
         ];
         let full = defs.map(|(_, line)| line).join("\n");
         let parsed = IoctlEncoding::from_drm(&syn::parse_file(&full).unwrap()).unwrap();
@@ -767,6 +1079,8 @@ mod tests {
                 command_end: 0xa0,
                 nr_shift: 0,
                 nr_mask: 0xff,
+                size_shift: 16,
+                size_mask: 0x3fff,
             }
         );
 
@@ -792,6 +1106,8 @@ mod tests {
             command_end: 0xa0,
             nr_shift: 0,
             nr_mask: 0xff,
+            size_shift: 16,
+            size_mask: 0x3fff,
         };
         let command = |cmd| Command {
             name: "DRM_IOCTL_SAMPLE_CMD".to_owned(),
@@ -857,6 +1173,98 @@ mod tests {
         assert_eq!(names, ["drm.rs"], "no partial file stays");
 
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn opaque_array_unwraps_and_drops_default_transitively() {
+        let mut file = syn::parse_file(
+            r"
+            pub struct __BindgenOpaqueArray<T>(pub T);
+            impl<T> Default for __BindgenOpaqueArray<T> { fn default() -> Self { todo!() } }
+            #[derive(Debug, Default, Copy, Clone)]
+            pub struct Inner {
+                pub raw: __BindgenOpaqueArray<[u32; 40usize]>,
+            }
+            #[derive(Debug, Default, Copy, Clone)]
+            pub struct Outer {
+                pub inner: Inner,
+            }
+            #[derive(Debug, Default, Copy, Clone)]
+            pub struct Small {
+                pub raw: __BindgenOpaqueArray<[u32; 4usize]>,
+            }
+            #[derive(Debug, Default, Copy, Clone)]
+            pub struct Marker {
+                pub ghost: ::core::marker::PhantomData<Inner>,
+            }
+            ",
+        )
+        .unwrap();
+
+        with_zerocopy_derives(&mut file).unwrap();
+        let text = prettyplease::unparse(&file);
+        assert!(!text.contains("__BindgenOpaqueArray"), "{text}");
+        assert!(text.contains("pub raw: [u32; 40usize]"), "{text}");
+
+        for (name, expect_default) in [
+            ("Inner", false),
+            ("Outer", false),
+            ("Small", true),
+            ("Marker", true),
+        ] {
+            let item = file
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    Item::Struct(s) if s.ident == name => Some(s),
+                    _ => None,
+                })
+                .unwrap();
+            let attrs = item
+                .attrs
+                .iter()
+                .map(|attr| quote!(#attr).to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(attrs.contains("Default"), expect_default, "{name}: {attrs}");
+            assert!(attrs.contains("zerocopy :: IntoBytes"), "{name}: {attrs}");
+        }
+    }
+
+    #[test]
+    fn bitfield_unit_unwraps_and_drops_unsafe_accessors() {
+        let mut file = syn::parse_file(
+            r"
+            pub struct __BindgenBitfieldUnit<Storage> { storage: Storage }
+            impl<Storage> __BindgenBitfieldUnit<Storage> {
+                pub const fn new(storage: Storage) -> Self { Self { storage } }
+            }
+            #[derive(Debug, Copy, Clone)]
+            pub struct Caps {
+                pub _bitfield_1: __BindgenBitfieldUnit<[u8; 1usize]>,
+                pub flags: u32,
+            }
+            impl Caps {
+                #[allow(unnecessary_transmutes)]
+                pub fn flag(&self) -> u8 {
+                    unsafe { ::core::mem::transmute(self._bitfield_1.get_const::<0usize, 1u8>() as u8) }
+                }
+                pub fn new_bitfield_1(flag: u8) -> __BindgenBitfieldUnit<[u8; 1usize]> {
+                    __BindgenBitfieldUnit::new([flag])
+                }
+            }
+            ",
+        )
+        .unwrap();
+
+        with_zerocopy_derives(&mut file).unwrap();
+        let text = prettyplease::unparse(&file);
+        assert!(!text.contains("__BindgenBitfieldUnit"), "{text}");
+        assert!(!text.contains("unsafe"), "{text}");
+        assert!(!text.contains("allow"), "{text}");
+        assert!(text.contains("pub _bitfield_1: [u8; 1usize]"), "{text}");
+        assert!(text.contains("zerocopy::IntoBytes"), "{text}");
+        assert!(!text.contains("impl Caps"), "{text}");
     }
 
     fn type_path(ty: &Type) -> &syn::Path {

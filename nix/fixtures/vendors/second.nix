@@ -10,7 +10,7 @@
   };
 
   guest = {
-    kernelModule = "second";
+    kernelModules = [ "second" ];
     mesa = {
       galliumDrivers = [ "second-gallium" ];
       vulkanDrivers = [ "second-vulkan" ];
@@ -27,6 +27,10 @@
       }
     ];
     media.packages = [ (pkgs.writeText "second-media" "") ];
+    environment = {
+      SHARED = "same";
+      SECOND = "second";
+    };
     copyingEnvironment = {
       SHARED = "same";
       SECOND = "second";

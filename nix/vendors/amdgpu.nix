@@ -13,7 +13,7 @@
   };
 
   guest = {
-    kernelModule = "amdgpu";
+    kernelModules = [ "amdgpu" ];
     mesa = {
       galliumDrivers = [ "radeonsi" ];
       vulkanDrivers = [ "amd" ];

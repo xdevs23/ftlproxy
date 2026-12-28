@@ -3,6 +3,7 @@
 {
   pkgs,
   lib,
+  source,
   crates,
   cargo,
   ftlproxy,
@@ -11,19 +12,40 @@
 let
   vendors = lib.mapAttrs (_: vendor: vendor.uapi) ftlproxy.lib.vendors;
 
+  flagged =
+    flag:
+    lib.concatMap (value: [
+      flag
+      value
+    ]);
+
+  layouts = lib.concatMap (vendor: vendor.layouts) (lib.attrValues vendors);
+
+  selections = map (layout: layout.selection) layouts;
+
   uapiArguments = lib.escapeShellArgs (
     [
       "uapi"
       "${uapiHeaders}/include"
     ]
     ++ lib.concatLists (
-      lib.mapAttrsToList (module: vendor: [
-        "--vendor"
-        module
-        vendor.header
-        vendor.ioctlPrefix
-      ]) vendors
+      lib.mapAttrsToList (
+        module: vendor:
+        [
+          "--vendor"
+          module
+          vendor.header
+          vendor.ioctlPrefix
+        ]
+        ++ flagged "--include" vendor.include
+        ++ flagged "--define" vendor.defines
+      ) vendors
     )
+    ++ lib.concatMap (layout: [
+      "--layouts"
+      layout.root
+      layout.selection
+    ]) layouts
   );
 
   # nixpkgs moves linuxHeaders to the series of linux_latest
@@ -62,16 +84,18 @@ in
   uapi-src =
     pkgs.runCommand "ftlproxy-uapi-src-${uapiHeaders.version}"
       {
+        src = source.only "ftlproxy-uapi-selections" selections;
         nativeBuildInputs = [
           generator
           pkgs.rustPlatform.bindgenHook
         ];
         passthru = {
           generatorArguments = uapiArguments;
-          repositoryInputs = [ ];
+          repositoryInputs = selections;
         };
       }
       ''
+        cd "$src"
         ftlproxy-uapi-gen "$out" ${uapiArguments}
       '';
 }

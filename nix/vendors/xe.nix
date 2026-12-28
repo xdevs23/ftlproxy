@@ -24,7 +24,7 @@ in
   };
 
   guest = {
-    kernelModule = "xe";
+    kernelModules = [ "xe" ];
     mesa = {
       galliumDrivers = [ "iris" ];
       vulkanDrivers = [ "intel" ];

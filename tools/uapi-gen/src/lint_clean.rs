@@ -9,6 +9,8 @@ use syn::{
     Visibility, parse_quote,
 };
 
+use crate::names::snake_case;
+
 const MIN_DIGITS_TO_SEPARATE: usize = 6;
 
 pub(crate) fn satisfy_lints(file: &mut File) -> syn::Result<()> {
@@ -53,6 +55,10 @@ impl VisitMut for Rewrite {
                 }
             }
         } else {
+            let name = item.ident.to_string();
+            if name.chars().any(char::is_lowercase) {
+                item.ident = Ident::new(&snake_case(&name).to_uppercase(), item.ident.span());
+            }
             document(&mut item.attrs, &item.vis, "constant", &item.ident);
         }
         visit_mut::visit_item_const_mut(self, item);
@@ -324,6 +330,20 @@ mod tests {
             #[doc = " The struct `A`."]
             pub struct A;
             impl Clone for B { fn clone(&self) -> Self { Self } }
+        "#;
+        assert_eq!(rewritten(code), parsed(expected));
+    }
+
+    #[test]
+    fn mixed_case_constants_are_renamed_to_upper_snake_case() {
+        let code = "pub const SampleSurfaceLayoutBlockLinear: u32 = 0; pub const SampleY8___U8V8: u32 = 1; pub const ALREADY_UPPER: u32 = 2;";
+        let expected = r#"
+            #[doc = " The constant `SAMPLE_SURFACE_LAYOUT_BLOCK_LINEAR`."]
+            pub const SAMPLE_SURFACE_LAYOUT_BLOCK_LINEAR: u32 = 0;
+            #[doc = " The constant `SAMPLE_Y8___U8_V8`."]
+            pub const SAMPLE_Y8___U8_V8: u32 = 1;
+            #[doc = " The constant `ALREADY_UPPER`."]
+            pub const ALREADY_UPPER: u32 = 2;
         "#;
         assert_eq!(rewritten(code), parsed(expected));
     }

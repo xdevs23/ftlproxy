@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use bindgen::callbacks::{ItemInfo, ItemKind, ParseCallbacks};
+use bindgen::callbacks::{FieldInfo, ItemInfo, ItemKind, ParseCallbacks};
 
+/// Names the types in upper camel case and the fields in snake case, as Rust names them.
 #[derive(Debug)]
-pub(crate) struct UpperCamelCaseTypes;
+pub(crate) struct RustNames;
 
-impl ParseCallbacks for UpperCamelCaseTypes {
+impl ParseCallbacks for RustNames {
     fn item_name(&self, item: ItemInfo) -> Option<String> {
         (item.kind == ItemKind::Type).then(|| upper_camel_case(item.name))
+    }
+
+    fn field_name(&self, field: FieldInfo) -> Option<String> {
+        Some(snake_case(field.field_name))
     }
 }
 

@@ -32,6 +32,14 @@ pub(crate) enum GenerateError {
         path: PathBuf,
         source: toml::de::Error,
     },
+    LayoutSelection {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    HeaderNotFound {
+        header: String,
+        directories: Vec<PathBuf>,
+    },
     Bindgen {
         header: String,
         source: bindgen::BindgenError,
@@ -86,6 +94,18 @@ impl fmt::Display for GenerateError {
                 "{} does not list the functions and the enums of the Level Zero bindings",
                 path.display()
             ),
+            Self::LayoutSelection { path, .. } => write!(
+                f,
+                "{} does not select the headers, the layouts and the constants to generate",
+                path.display()
+            ),
+            Self::HeaderNotFound {
+                header,
+                directories,
+            } => write!(
+                f,
+                "none of the include directories {directories:?} has the header {header}"
+            ),
             Self::Bindgen { header, .. } => write!(f, "bindgen cannot generate {header}"),
             Self::Syntax { file, .. } => {
                 write!(
@@ -124,12 +144,13 @@ impl Error for GenerateError {
             | Self::RemoveDirectory { source, .. }
             | Self::WriteFile { source, .. }
             | Self::ReadFile { source, .. } => Some(source),
-            Self::Selection { source, .. } => Some(source),
+            Self::Selection { source, .. } | Self::LayoutSelection { source, .. } => Some(source),
             Self::Bindgen { source, .. } => Some(source),
             Self::Syntax { source, .. } => Some(source),
             Self::CommandName { source, .. } => Some(source),
             Self::LevelZero(source) => Some(source),
             Self::NotUtf8Path(_)
+            | Self::HeaderNotFound { .. }
             | Self::NoCommands { .. }
             | Self::MissingConstant(_)
             | Self::CommandNumber { .. } => None,

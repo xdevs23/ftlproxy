@@ -10,7 +10,7 @@
   };
 
   guest = {
-    kernelModule = "misspelled";
+    kernelModules = [ "misspelled" ];
     mesa = {
       galliumDrivers = [ ];
       vulkanDrivers = [ ];

@@ -12,6 +12,12 @@ let
       inherit (lib) mkOption types;
       strings = mkOption { type = types.listOf types.str; };
       packages = mkOption { type = types.listOf types.package; };
+      layoutSelection = types.submodule {
+        options = {
+          root = mkOption { type = types.str; };
+          selection = mkOption { type = types.str; };
+        };
+      };
       levelZeroDriver = types.submodule {
         options = {
           package = mkOption { type = types.package; };
@@ -25,9 +31,21 @@ let
         uapi = {
           header = mkOption { type = types.str; };
           ioctlPrefix = mkOption { type = types.str; };
+          include = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+          };
+          defines = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+          };
+          layouts = mkOption {
+            type = types.listOf layoutSelection;
+            default = [ ];
+          };
         };
         guest = {
-          kernelModule = mkOption { type = types.str; };
+          kernelModules = strings;
           mesa = {
             galliumDrivers = strings;
             vulkanDrivers = strings;
@@ -39,6 +57,10 @@ let
           blender = mkOption { type = types.package; };
           levelZeroDrivers = mkOption { type = types.listOf levelZeroDriver; };
           media = { inherit packages; };
+          environment = mkOption {
+            type = types.attrsOf types.str;
+            default = { };
+          };
           copyingEnvironment = mkOption { type = types.attrsOf types.str; };
         };
       };
@@ -113,7 +135,7 @@ let
       join = field: lib.concatMap field guests;
     in
     {
-      kernelModules = map (guest: guest.kernelModule) guests;
+      kernelModules = join (guest: guest.kernelModules);
       mesa = {
         galliumDrivers = join (guest: guest.mesa.galliumDrivers);
         vulkanDrivers = join (guest: guest.mesa.vulkanDrivers);
@@ -127,6 +149,7 @@ let
         guest: map (driver: "${driver.package}/${driver.library}") guest.levelZeroDrivers
       );
       media.packages = join (guest: guest.media.packages);
+      environment = joinEnvironments (map (guest: guest.environment) guests);
       copyingEnvironment = joinEnvironments (map (guest: guest.copyingEnvironment) guests);
     };
 
@@ -212,6 +235,11 @@ joinPackages vendors
           "first-media"
           "second-media"
         ];
+        environment = {
+          SHARED = "same";
+          FIRST = "first";
+          SECOND = "second";
+        };
         copyingEnvironment = {
           SHARED = "same";
           FIRST = "first";
