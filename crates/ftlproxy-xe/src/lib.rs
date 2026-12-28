@@ -14,8 +14,9 @@
 #![forbid(unsafe_code)]
 
 use ftlproxy_core::DrmName;
+use ftlproxy_core::character::{CharacterDevice, CharacterDevices, NoCharacterDevices};
 use ftlproxy_core::drm::GemClose;
-use ftlproxy_core::walk::{Feature, Ioctl, Operation, Registry, Rule, Visitor};
+use ftlproxy_core::walk::{Feature, Ioctl, Operation, Registry, Rule, Visitor, report_bits};
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi_xe::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_IOCTL_XE_EXEC, DRM_IOCTL_XE_EXEC_QUEUE_CREATE,
@@ -127,6 +128,12 @@ impl DrmName for Xe {
     const DRM_NAME: &'static str = DRIVER_NAME;
 }
 
+impl CharacterDevices for Xe {
+    type Registry = NoCharacterDevices;
+
+    const CHARACTER_DEVICES: &'static [CharacterDevice<NoCharacterDevices>] = &[];
+}
+
 impl Registry for Xe {
     fn ioctl<V: Visitor>(&self, nr: u32) -> Option<Ioctl<V>> {
         [
@@ -167,12 +174,7 @@ fn flags<V: Visitor>(
     if *field & !known != 0 {
         return v.deny(&Refusal::UnknownFlag);
     }
-    let mut rest = *field;
-    while rest != 0 {
-        let flag = rest.isolate_lowest_one();
-        v.uses(used(flag))?;
-        rest &= !flag;
-    }
+    report_bits(v, *field, used)?;
     v.scalar(field)
 }
 

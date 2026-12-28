@@ -17,7 +17,7 @@ use ftlproxy_uapi::drm::{
 
 use super::kmsg::{Kmsg, KmsgError, Reading};
 use super::{Evidence, IoctlResult};
-use crate::{DrmIoctls, IoctlCommand};
+use crate::{CallerSizedIoctl, DrmIoctls, IoctlCommand};
 
 pub(super) fn syncobj(node: &Path) -> (Evidence, Vec<DrmFailure>) {
     match syncobj_handle(node) {
@@ -29,10 +29,28 @@ pub(super) fn syncobj(node: &Path) -> (Evidence, Vec<DrmFailure>) {
 #[derive(Debug)]
 pub(super) enum DrmFailure {
     Syncobj(SyncobjError),
-    IoctlsNotFilled { driver: String },
+    IoctlsNotFilled {
+        driver: String,
+    },
     Ioctls(DrmIoctlsError),
-    IoctlErrno { ioctl: String, errno: Option<i32> },
-    IoctlNotLogged { ioctl: String },
+    IoctlErrno {
+        ioctl: String,
+        errno: Option<i32>,
+    },
+    IoctlNotLogged {
+        ioctl: String,
+    },
+    NodeNotOpened(NodeOpenError),
+    CallerSizedErrno {
+        cmd: u32,
+        errno: Option<i32>,
+        expected: Option<i32>,
+    },
+    CallerSizedBytes {
+        cmd: u32,
+        after: Vec<u8>,
+        expected: Vec<u8>,
+    },
 }
 
 impl fmt::Display for DrmFailure {
@@ -50,6 +68,26 @@ impl fmt::Display for DrmFailure {
                 write!(f, "{ioctl} ended with errno {errno:?}")
             }
             DrmFailure::IoctlNotLogged { ioctl } => write!(f, "the DRM core did not log {ioctl}"),
+            DrmFailure::NodeNotOpened(error) => error.fmt(f),
+            DrmFailure::CallerSizedErrno {
+                cmd,
+                errno,
+                expected,
+            } => write!(
+                f,
+                "the ioctl {cmd:#010x} {}, and the plan expects that it {}",
+                Ending(*errno),
+                Ending(*expected)
+            ),
+            DrmFailure::CallerSizedBytes {
+                cmd,
+                after,
+                expected,
+            } => write!(
+                f,
+                "the ioctl {cmd:#010x} leaves the argument bytes {after:?}, and the plan expects \
+                 {expected:?}"
+            ),
         }
     }
 }
@@ -59,18 +97,29 @@ impl Error for DrmFailure {
         match self {
             DrmFailure::Syncobj(error) => error.source(),
             DrmFailure::Ioctls(error) => error.source(),
+            DrmFailure::NodeNotOpened(error) => error.source(),
             DrmFailure::IoctlsNotFilled { .. }
             | DrmFailure::IoctlErrno { .. }
-            | DrmFailure::IoctlNotLogged { .. } => None,
+            | DrmFailure::IoctlNotLogged { .. }
+            | DrmFailure::CallerSizedErrno { .. }
+            | DrmFailure::CallerSizedBytes { .. } => None,
+        }
+    }
+}
+
+struct Ending(Option<i32>);
+
+impl fmt::Display for Ending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(errno) => write!(f, "fails with errno {errno}"),
+            None => f.write_str("succeeds"),
         }
     }
 }
 
 fn syncobj_handle(node: &Path) -> Result<u32, SyncobjError> {
-    let file = open(node).map_err(|error| SyncobjError::Open {
-        node: node.to_owned(),
-        error,
-    })?;
+    let file = open(node).map_err(SyncobjError::Open)?;
     let failed = |ioctl: &'static str| move |error| SyncobjError::Ioctl { ioctl, error };
     let mut create = DrmSyncobjCreate {
         flags: DRM_SYNCOBJ_CREATE_SIGNALED,
@@ -94,10 +143,7 @@ fn syncobj_handle(node: &Path) -> Result<u32, SyncobjError> {
 
 #[derive(Debug)]
 pub(super) enum SyncobjError {
-    Open {
-        node: PathBuf,
-        error: io::Error,
-    },
+    Open(NodeOpenError),
     Ioctl {
         ioctl: &'static str,
         error: io::Error,
@@ -107,7 +153,7 @@ pub(super) enum SyncobjError {
 impl fmt::Display for SyncobjError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SyncobjError::Open { node, .. } => write!(f, "{} does not open", node.display()),
+            SyncobjError::Open(error) => error.fmt(f),
             SyncobjError::Ioctl { ioctl, .. } => write!(f, "{ioctl} fails"),
         }
     }
@@ -116,7 +162,8 @@ impl fmt::Display for SyncobjError {
 impl Error for SyncobjError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            SyncobjError::Open { error, .. } | SyncobjError::Ioctl { error, .. } => Some(error),
+            SyncobjError::Open(error) => error.source(),
+            SyncobjError::Ioctl { error, .. } => Some(error),
         }
     }
 }
@@ -156,10 +203,7 @@ fn issue_drm_ioctls(
     node: &Path,
     commands: &[IoctlCommand],
 ) -> Result<(Vec<IoctlResult>, Vec<String>), DrmIoctlsError> {
-    let file = open(node).map_err(|error| DrmIoctlsError::Open {
-        node: node.to_owned(),
-        error,
-    })?;
+    let file = open(node).map_err(DrmIoctlsError::Open)?;
     let mut kmsg = Kmsg::from_end(Reading::Ends)?;
     let before = fs::read_to_string(DRM_DEBUG).map_err(DrmIoctlsError::ReadDebug)?;
     fs::write(DRM_DEBUG, "1").map_err(DrmIoctlsError::WriteDebug)?;
@@ -186,7 +230,7 @@ fn issue_drm_ioctls(
 
 #[derive(Debug)]
 pub(super) enum DrmIoctlsError {
-    Open { node: PathBuf, error: io::Error },
+    Open(NodeOpenError),
     Kmsg(KmsgError),
     ReadDebug(io::Error),
     WriteDebug(io::Error),
@@ -201,7 +245,7 @@ impl From<KmsgError> for DrmIoctlsError {
 impl fmt::Display for DrmIoctlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DrmIoctlsError::Open { node, .. } => write!(f, "{} does not open", node.display()),
+            DrmIoctlsError::Open(error) => error.fmt(f),
             DrmIoctlsError::Kmsg(error) => error.fmt(f),
             DrmIoctlsError::ReadDebug(_) => write!(f, "{DRM_DEBUG} cannot be read"),
             DrmIoctlsError::WriteDebug(_) => write!(f, "{DRM_DEBUG} cannot be written"),
@@ -212,16 +256,61 @@ impl fmt::Display for DrmIoctlsError {
 impl Error for DrmIoctlsError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            DrmIoctlsError::Open { error, .. }
-            | DrmIoctlsError::ReadDebug(error)
-            | DrmIoctlsError::WriteDebug(error) => Some(error),
+            DrmIoctlsError::ReadDebug(error) | DrmIoctlsError::WriteDebug(error) => Some(error),
+            DrmIoctlsError::Open(error) => error.source(),
             DrmIoctlsError::Kmsg(error) => error.source(),
         }
     }
 }
 
-fn open(node: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).write(true).open(node)
+pub(super) fn caller_sized_ioctl(expected: &CallerSizedIoctl) -> (Evidence, Vec<DrmFailure>) {
+    let file = match open(&expected.node) {
+        Ok(file) => file,
+        Err(error) => return (Evidence::None, vec![DrmFailure::NodeNotOpened(error)]),
+    };
+    let cmd = expected.cmd();
+    let mut after = expected.argument.clone();
+    let errno = ioctl(&file, cmd, after.as_mut_slice())
+        .err()
+        .and_then(|error| error.raw_os_error());
+    let ended = (errno != expected.errno).then_some(DrmFailure::CallerSizedErrno {
+        cmd,
+        errno,
+        expected: expected.errno,
+    });
+    let left = (after != expected.after).then(|| DrmFailure::CallerSizedBytes {
+        cmd,
+        after: after.clone(),
+        expected: expected.after.clone(),
+    });
+    let failures = ended.into_iter().chain(left).collect();
+    (Evidence::CallerSizedIoctl { errno, after }, failures)
+}
+
+#[derive(Debug)]
+pub(super) struct NodeOpenError {
+    pub(super) node: PathBuf,
+    pub(super) error: io::Error,
+}
+
+impl fmt::Display for NodeOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} does not open", self.node.display())
+    }
+}
+
+impl Error for NodeOpenError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+fn open(node: &Path) -> Result<File, NodeOpenError> {
+    let opened = OpenOptions::new().read(true).write(true).open(node);
+    opened.map_err(|error| NodeOpenError {
+        node: node.to_owned(),
+        error,
+    })
 }
 
 fn ioctl<T: ?Sized>(file: &File, cmd: u32, argument: &mut T) -> io::Result<()> {

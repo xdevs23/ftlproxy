@@ -114,9 +114,20 @@ pub enum Event {
         offset: Option<u64>,
         error: Option<String>,
     },
+    FileMapping {
+        session: u32,
+        len: u64,
+        writable: Option<bool>,
+        error: Option<String>,
+    },
     Region {
         session: u32,
         object: u32,
+        #[serde(flatten)]
+        step: RegionStep,
+    },
+    FileRegion {
+        session: u32,
         #[serde(flatten)]
         step: RegionStep,
     },
@@ -283,17 +294,38 @@ pub enum CompletionStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Requested {
-    Read { bytes: ObjectBytes },
-    Write { bytes: Vec<ObjectBytes> },
-    ReadChanged { bytes: Vec<ObjectBytes> },
+    Read {
+        bytes: ObjectBytes,
+    },
+    Write {
+        bytes: Vec<ObjectBytes>,
+    },
+    ReadChanged {
+        bytes: Vec<ObjectBytes>,
+    },
     Watch,
     WatchQueue,
+    WatchFile,
     CancelWatch,
-    Export { object: u32 },
-    Import { export: u32 },
+    Export {
+        object: u32,
+    },
+    Import {
+        export: u32,
+    },
     ExportTimeline,
-    SignalTimeline { timeline: u32, point: u64 },
-    WatchTimeline { timeline: u32, point: u64 },
+    SignalTimeline {
+        timeline: u32,
+        point: u64,
+    },
+    WatchTimeline {
+        timeline: u32,
+        point: u64,
+    },
+    DefaultBindQueue {
+        #[serde(with = "bound_vm")]
+        vm: SessionVm,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,7 +350,9 @@ impl Event {
             | Event::MemoryBound { session, .. }
             | Event::MemoryUnbound { session, .. }
             | Event::ObjectFile { session, .. }
+            | Event::FileMapping { session, .. }
             | Event::Region { session, .. }
+            | Event::FileRegion { session, .. }
             | Event::SessionClosed { session }
             | Event::EngineBusy { session, .. }
             | Event::SessionFailed { session, .. } => Scope::Session(*session),

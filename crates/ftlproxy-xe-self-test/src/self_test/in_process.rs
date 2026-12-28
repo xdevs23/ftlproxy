@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::fs::File;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use ftlproxy_core::drm::GemCloseArgs;
@@ -11,7 +10,7 @@ use ftlproxy_host_driver::page_size;
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi::{narrow, narrow_usize};
 use ftlproxy_uapi_xe::{DRM_IOCTL_XE_GEM_CREATE, DRM_XE_GEM_CPU_CACHING_WC, DrmXeGemCreate};
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm, VmId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId};
 use rustix::fs::{MemfdFlags, memfd_create};
 use vm_memory::{FileOffset, MmapRegion, VolatileMemory};
 
@@ -19,7 +18,7 @@ use super::failure::{ReadBackPlace, SelfTestFailed, StepFailure};
 use super::found::hex_list;
 use super::ioctl::NO_EXTENSIONS;
 use super::region::{Region, placement};
-use super::setup::{Bind, Vm};
+use super::setup::{Bind, Vm, vm_id};
 use super::{ADDRESS, DONE, FENCE, FENCE_AT, SIZE, STORED, STORED_AT, SelfTest, VALUE};
 
 const MEMORY_PAGES: u64 = 3;
@@ -302,13 +301,6 @@ impl SelfTest<'_> {
         let _closed = self.call(DRM_IOCTL_GEM_CLOSE, &close, &[])?;
         Ok(((), Found::VramGone(object).into()))
     }
-}
-
-fn vm_id(vm: Vm) -> Result<SessionVm, StepFailure> {
-    let created = NonZeroU32::new(vm.0)
-        .map(VmId)
-        .ok_or(StepFailure::VmIdZero)?;
-    Ok(SessionVm::Created(created))
 }
 
 fn memory_stored(memory: &MmapRegion) -> Result<((), super::Found), StepFailure> {

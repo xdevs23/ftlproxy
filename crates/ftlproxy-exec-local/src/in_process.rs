@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::{mem, slice};
 
 use ftlproxy_executor::{
-    BindCall, CallError, CallOutcome, GpuAccess, InProcess, MemoryBind, MemoryChange, MemoryError,
-    MemoryRun, MemoryWatch, ObjectFile, ObjectFileError, RunFault, whole_pages,
+    BindCall, CallError, CallOutcome, FileMapping, GpuAccess, InProcess, MemoryBind, MemoryChange,
+    MemoryError, MemoryRun, MemoryWatch, ObjectFile, ObjectFileError, RunFault, whole_pages,
 };
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError, MemoryBinder, MemoryMap};
 use ftlproxy_host_driver::{HostVendorDriver, Mapped, Node};
@@ -16,8 +16,10 @@ use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
 use vm_memory::{Bytes, MmapRegion, VolatileMemory};
 
-use super::LocalSession;
-use super::call::{MemoryRequest, execute_with_memory_deferred, execute_with_memory_sync};
+use super::call::{
+    CallInput, MemoryRequest, execute_with_memory_deferred, execute_with_memory_sync,
+};
+use super::{LocalSession, file_mapping};
 
 impl<V: HostVendorDriver> InProcess for LocalSession<V> {
     fn bind_memory(&mut self, request: MemoryBind) -> Result<(), MemoryError> {
@@ -55,15 +57,14 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
             return Err(CallError::Lost);
         }
         let request = memory_request(call.vm, call.changes);
-        let outcome = execute_with_memory_sync(
-            &self.vendor,
-            call.nr,
-            call.args,
-            call.segments,
-            &mut self.state,
-            Some(request),
-        )
-        .map_err(CallError::from);
+        let input = CallInput {
+            nr: call.nr,
+            args: call.args,
+            segments: call.segments,
+            max_return_segments: call.max_return_segments,
+        };
+        let outcome = execute_with_memory_sync(&self.vendor, input, &mut self.state, Some(request))
+            .map_err(CallError::from);
         if matches!(outcome, Err(CallError::Lost)) {
             self.state.mark_lost();
         }
@@ -75,15 +76,15 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
             return Err(CallError::Lost);
         }
         let request = memory_request(call.vm, call.changes);
-        let outcome = execute_with_memory_deferred(
-            &self.vendor,
-            call.nr,
-            call.args,
-            call.segments,
-            &mut self.state,
-            Some(request),
-        )
-        .map_err(CallError::from);
+        let input = CallInput {
+            nr: call.nr,
+            args: call.args,
+            segments: call.segments,
+            max_return_segments: call.max_return_segments,
+        };
+        let outcome =
+            execute_with_memory_deferred(&self.vendor, input, &mut self.state, Some(request))
+                .map_err(CallError::from);
         if matches!(outcome, Err(CallError::Lost)) {
             self.state.mark_lost();
         }
@@ -135,9 +136,20 @@ impl<V: HostVendorDriver> InProcess for LocalSession<V> {
         let offset = (self.vendor.mmap_offset(&*self.state.node, handle))
             .map_err(ObjectFileError::Offset)?;
         Ok(ObjectFile {
-            file: self.file.clone(),
+            file: self.file.file().clone(),
             offset,
             len: objects.size(object).map_err(unknown)?,
+        })
+    }
+
+    fn file_mapping(&mut self, len: u64) -> Result<FileMapping, CallError> {
+        if self.lost() {
+            return Err(CallError::Lost);
+        }
+        let writable = file_mapping::writable(self.file.file(), len).map_err(CallError::Refused)?;
+        Ok(FileMapping {
+            file: self.file.file().clone(),
+            writable,
         })
     }
 }
@@ -158,7 +170,7 @@ impl<V: HostVendorDriver> LocalSession<V> {
         if self.lost() {
             return Err(MemoryError::Lost);
         }
-        if !self.state.vms.contains_key(&vm) {
+        if !self.state.vms.contains(vm) {
             return Err(MemoryError::UnknownVm(vm));
         }
         Ok(vm)

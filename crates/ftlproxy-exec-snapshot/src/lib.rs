@@ -2,20 +2,21 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use ftlproxy_executor::{
-    CallError, DisplayFiles, Events, Executor, Session, discard_events, io_error,
+    CallError, DisplayFiles, Events, Executor, Session, SessionGroup, discard_events, io_error,
 };
 use ftlproxy_host_driver::SessionCall;
 use ftlproxy_host_driver::sweep::{Recorded, Replied};
 use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
 use ftlproxy_wire::{
-    Called, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId,
+    Called, CharacterMinors, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader,
+    SessionFile, SessionId, SessionIds,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -30,6 +31,10 @@ pub struct Snapshot {
     pub origin: Origin,
     pub identity: SnapshotIdentity,
     pub calls: Vec<Recorded>,
+    /// The calls of the files of the character devices, by the index that
+    /// [`SessionFile::Character`] gives the device.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub character_calls: BTreeMap<u8, Vec<Recorded>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +55,8 @@ pub struct SnapshotIdentity {
     #[serde(with = "pci_config")]
     pub pci_config: PciConfigHeader,
     pub drm: SnapshotDrm,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub character_minors: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +106,13 @@ impl Snapshot {
         sweep: impl FnOnce(&mut SessionCall<'_>),
     ) -> io::Result<Snapshot> {
         let identity = SnapshotIdentity::of(executor.identity().map_err(io_error)?)?;
-        let mut session = executor.open(discard_events()).map_err(io_error)?;
+        let mut session = executor
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .map_err(io_error)?;
         let mut calls = Vec::new();
         sweep(&mut |nr, args, segments| {
             let called = session
@@ -118,7 +131,23 @@ impl Snapshot {
             origin,
             identity,
             calls,
+            character_calls: BTreeMap::new(),
         })
+    }
+
+    /// The recorded calls of `file`, or `None` for a character device without them.
+    #[must_use]
+    pub fn calls_of(&self, file: SessionFile) -> Option<&[Recorded]> {
+        match file {
+            SessionFile::Render => Some(&self.calls),
+            SessionFile::Character(index) => self.character_calls.get(&index).map(Vec::as_slice),
+        }
+    }
+
+    fn all_calls(&self) -> impl Iterator<Item = &Recorded> {
+        self.calls
+            .iter()
+            .chain(self.character_calls.values().flatten())
     }
 }
 
@@ -139,6 +168,7 @@ impl SnapshotIdentity {
                 date: text(drm.date)?,
                 desc: text(drm.desc)?,
             },
+            character_minors: device.character_minors.minors().collect(),
         })
     }
 
@@ -154,6 +184,7 @@ impl SnapshotIdentity {
                 date: drm.date.clone().into_bytes(),
                 desc: drm.desc.clone().into_bytes(),
             },
+            character_minors: CharacterMinors::from_minors(self.character_minors.iter().copied()),
         }
     }
 }
@@ -218,9 +249,11 @@ mod pci_config {
     }
 }
 
+/// The executor of a snapshot, which answers each file with the calls that the snapshot records of
+/// it, and refuses to open a character device without recorded calls.
 pub struct Replay {
     snapshot: Arc<Snapshot>,
-    sessions: AtomicU32,
+    sessions: SessionIds,
 }
 
 impl Replay {
@@ -228,7 +261,7 @@ impl Replay {
     pub fn new(snapshot: Snapshot) -> Replay {
         Replay {
             snapshot: Arc::new(snapshot),
-            sessions: AtomicU32::new(0),
+            sessions: SessionIds::default(),
         }
     }
 }
@@ -238,11 +271,20 @@ impl Executor for Replay {
         Ok(self.snapshot.identity.device())
     }
 
-    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
-        let id = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
+    fn open(
+        &self,
+        _: SessionGroup,
+        _: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        if self.snapshot.calls_of(file).is_none() {
+            return Err(Errno::ENODEV);
+        }
+        let id = self.sessions.next().ok_or(Errno::ENOMEM)?;
         Ok(Box::new(ReplaySession {
             id,
             snapshot: self.snapshot.clone(),
+            file,
         }))
     }
 
@@ -251,10 +293,7 @@ impl Executor for Replay {
     }
 
     fn replies(&self) -> bool {
-        self.snapshot
-            .calls
-            .iter()
-            .any(|call| called(&call.reply).is_ok())
+        (self.snapshot.all_calls()).any(|call| called(&call.reply).is_ok())
     }
 
     fn release_export(&self, _: ExportId) -> Result<(), Errno> {
@@ -269,6 +308,7 @@ impl Executor for Replay {
 struct ReplaySession {
     id: SessionId,
     snapshot: Arc<Snapshot>,
+    file: SessionFile,
 }
 
 impl Session for ReplaySession {
@@ -277,10 +317,14 @@ impl Session for ReplaySession {
     }
 
     fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
-        let SessionRequest::Call { nr, args, segments } = request else {
+        let SessionRequest::Call {
+            nr, args, segments, ..
+        } = request
+        else {
             return Err(CallError::Refused(Errno::ENOENT));
         };
-        let call = (self.snapshot.calls.iter())
+        let calls = (self.snapshot.calls_of(self.file)).ok_or(CallError::Refused(Errno::ENODEV))?;
+        let call = (calls.iter())
             .find(|call| call.nr == nr && call.args == args && call.segments == segments)
             .ok_or(CallError::Refused(Errno::EIO))?;
         let called = called(&call.reply)?;
@@ -288,7 +332,6 @@ impl Session for ReplaySession {
             called: called.into_owned(),
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         }))
     }
 

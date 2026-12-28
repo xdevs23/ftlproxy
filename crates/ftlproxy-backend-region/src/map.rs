@@ -8,15 +8,16 @@ use ftlproxy_wire::{Errno, SessionId, SessionObject};
 use crate::frontend::Sent;
 use crate::guarded::Locked;
 use crate::map_error::MapError;
-use crate::state::{Counts, MapStep, Mapping, RetryTicket, State};
+use crate::state::{Counts, Holder, Kept, MapStep, Mapping, RetryTicket, State};
 use crate::table::SourceId;
 use crate::{Queues, Region};
 
-struct Request<'a> {
-    generation: u64,
-    executor: SessionId,
-    object: SessionObject,
-    queues: &'a dyn Queues,
+pub(crate) struct Request<'a> {
+    pub(crate) generation: u64,
+    pub(crate) executor: SessionId,
+    pub(crate) holder: Holder,
+    pub(crate) writable: bool,
+    pub(crate) queues: &'a dyn Queues,
 }
 
 #[derive(Clone, Copy)]
@@ -79,27 +80,88 @@ impl Region {
         let request = Request {
             generation,
             executor,
-            object,
+            holder: Holder::Object(object),
+            writable: true,
             queues,
         };
-        let mapped = self.try_map(&request, source);
-        mapped.map_err(|error| {
-            let failed = RegionMapOutcome::Failed {
-                errno: error.errno().get(),
-                cause: (&error).into(),
-            };
-            self.log_step(executor, object, RegionStep::Map(failed));
-            error.errno()
-        })
+        self.map_for(&request, source)
+    }
+
+    pub(crate) fn map_for(&self, request: &Request<'_>, source: &Source) -> Result<u64, Errno> {
+        let mapped = self.try_map(request, source);
+        mapped.map_err(|error| self.failed(request.executor, request.holder, &error))
+    }
+
+    /// The offset and writability of the mapping of `holder`, if the guest maps it already,
+    /// without a new mapping of `len` bytes.
+    pub(crate) fn kept(
+        &self,
+        generation: u64,
+        executor: SessionId,
+        holder: Holder,
+        len: u64,
+    ) -> Result<Option<(u64, bool)>, Errno> {
+        let len = self
+            .whole_pages(len)
+            .map_err(|error| self.failed(executor, holder, &error))?;
+        let state = self.state.lock();
+        let found = state
+            .ensure_current(generation)
+            .map(|()| state.kept(holder, len));
+        let kept = found.map_err(MapError::from).and_then(|found| {
+            found
+                .map(|kept| self.keep(executor, holder, len, kept))
+                .transpose()
+        });
+        kept.map_err(|error| self.failed(executor, holder, &error))
+    }
+
+    fn failed(&self, executor: SessionId, holder: Holder, error: &MapError) -> Errno {
+        let failed = RegionMapOutcome::Failed {
+            errno: error.errno().get(),
+            cause: error.into(),
+        };
+        self.log_step(executor, holder, RegionStep::Map(failed));
+        error.errno()
+    }
+
+    fn keep(
+        &self,
+        executor: SessionId,
+        holder: Holder,
+        len: u64,
+        kept: Kept,
+    ) -> Result<(u64, bool), MapError> {
+        match kept {
+            Kept::Same { offset, writable } => {
+                let kept = RegionMapOutcome::Kept { offset };
+                self.log_step(executor, holder, RegionStep::Map(kept));
+                Ok((offset, writable))
+            }
+            Kept::OtherLength(kept) => Err(MapError::KeptWithOtherLength { len, kept }),
+        }
+    }
+
+    fn whole_pages(&self, len: u64) -> Result<u64, MapError> {
+        len.checked_next_multiple_of(self.page.get())
+            .ok_or(MapError::LargerThanRegion {
+                len,
+                size: self.size,
+            })
     }
 
     fn try_map(&self, request: &Request<'_>, source: &Source) -> Result<u64, MapError> {
         if lock(&self.frontend).is_none() {
             return Err(MapError::NoFrontend);
         }
-        let metadata = source.file.metadata().map_err(MapError::Source)?;
-        let id = SourceId::of(&metadata, source.offset);
-        let len = source.len.next_multiple_of(self.page.get());
+        let id = match request.holder {
+            Holder::Object(_) => {
+                let metadata = source.file.metadata().map_err(MapError::Source)?;
+                Some(SourceId::of(&metadata, source.offset))
+            }
+            Holder::File(_) => None,
+        };
+        let len = self.whole_pages(source.len)?;
         if len > self.size {
             return Err(MapError::LargerThanRegion {
                 len,
@@ -115,7 +177,7 @@ impl Region {
                 Claimed::Free(claim) => claim,
             };
             let sent = self.send(request.queues, |frontend| {
-                frontend.map(claim.mapping.offset, len, source)
+                frontend.map(claim.mapping.offset, len, source, request.writable)
             });
             match self.finish(request, claim, attempt, &mut retry_slot, sent)? {
                 Finish::Mapped => return Ok(claim.mapping.offset),
@@ -127,20 +189,19 @@ impl Region {
     fn claim(
         &self,
         request: &Request<'_>,
-        id: SourceId,
+        id: Option<SourceId>,
         len: u64,
         retry: Option<RetryTicket>,
     ) -> Result<Claimed, MapError> {
         let mut state = self.state.lock();
         loop {
             state.ensure_current(request.generation)?;
-            match state.next_map_step(request.object, id, len, retry) {
+            match state.next_map_step(request.holder, id, len, retry) {
                 MapStep::RemoveAbandoned(abandoned, mapping) => {
                     state = self.remove(state, abandoned, mapping, request.queues);
                 }
-                MapStep::Kept(offset) => {
-                    let kept = RegionMapOutcome::Kept { offset };
-                    self.log_step(request.executor, request.object, RegionStep::Map(kept));
+                MapStep::Kept(kept) => {
+                    let (offset, _) = self.keep(request.executor, request.holder, len, kept)?;
                     return Ok(Claimed::Mapped(offset));
                 }
                 MapStep::Wait => state = state.wait(),
@@ -151,9 +212,9 @@ impl Region {
                         .ok_or(MapError::NoFreeRange { len })?;
                 }
                 MapStep::Claim(offset) => {
-                    let mapping = Mapping::new(offset, len, id, request.executor);
+                    let mapping = Mapping::new(offset, len, id, request.executor, request.writable);
                     let counts = state.counts();
-                    state.change(|state| state.claim(request.object, mapping));
+                    state.change(|state| state.claim(request.holder, mapping));
                     return Ok(Claimed::Free(Claim { mapping, counts }));
                 }
             }
@@ -171,20 +232,20 @@ impl Region {
         let mut state = self.state.lock();
         match sent {
             Sent::Done => {
-                state.change(|state| state.complete(request.object, request.generation))?;
+                state.change(|state| state.complete(request.holder, request.generation))?;
                 let added = RegionMapOutcome::Added {
                     offset: claim.mapping.offset,
                     len: claim.mapping.len,
                 };
                 self.log_step(
                     claim.mapping.executor,
-                    request.object,
+                    request.holder,
                     RegionStep::Map(added),
                 );
                 Ok(Finish::Mapped)
             }
             Sent::Refused(error) => {
-                state.change(|state| state.free_mapping(request.object));
+                state.change(|state| state.free_mapping(request.holder));
                 state.ensure_current(request.generation)?;
                 if attempt == Attempt::AfterEviction {
                     return Err(MapError::Refused {
@@ -209,7 +270,7 @@ impl Region {
                 }
             }
             Sent::Cancelled => {
-                state.change(|state| state.free_mapping(request.object));
+                state.change(|state| state.free_mapping(request.holder));
                 Err(MapError::Cancelled)
             }
         }

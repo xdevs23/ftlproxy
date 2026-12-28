@@ -9,8 +9,11 @@ use super::{
 #[cfg(doc)]
 use super::{Event, Reply};
 use crate::frame::{HEADER_LEN, Payload, encode, len32, split};
-use crate::session::{Fence, ObjectId, QueueWatch, Watch, WatchId};
-use crate::{Buffer, DisplayToken, OutOfMemory, RequestId, SessionId, ShareId, WireError};
+use crate::session::{Fence, ObjectId, QueueWatch, SessionVm, Watch, WatchId};
+use crate::session_file::SessionFileBody;
+use crate::{
+    Buffer, DisplayToken, OutOfMemory, RequestId, SessionFile, SessionId, ShareId, WireError,
+};
 
 /// A request of the guest protocol. Every request gets exactly one [`Reply`].
 #[derive(Debug, PartialEq, Eq)]
@@ -21,8 +24,11 @@ pub enum Request<B> {
         /// The protocol version of the guest.
         version: u32,
     },
-    /// Opens a session. The reply is a [`Reply::SessionOpened`].
-    OpenSession,
+    /// Opens a session on a host file. The reply is a [`Reply::SessionOpened`].
+    OpenSession {
+        /// The host file of the session.
+        file: SessionFile,
+    },
     /// Ends a session and frees everything the host has for it. The reply is a
     /// [`Reply::SessionClosed`].
     CloseSession {
@@ -34,6 +40,25 @@ pub enum Request<B> {
     /// Maps a host object into the shared memory region, where the CPU of the guest accesses it.
     /// The reply is a [`Reply::Mapped`].
     MapRegion(SessionObject),
+    /// Maps the host file of a session from its start into the shared memory region, where the CPU
+    /// of the guest accesses it. The mapping stays until a [`Request::UnmapFile`] of the session or
+    /// the end of the session, and the backend never asks for its release, since a host file maps
+    /// only what the calls of its session prepared. The reply is a [`Reply::FileMapped`]. A
+    /// session whose file is mapped already keeps that mapping, and one of another length fails
+    /// the request with `EBUSY`. A host file that the host kernel refuses to map fails it with the
+    /// error of the host kernel.
+    MapFile {
+        /// The session.
+        session: SessionId,
+        /// The length of the mapping in bytes.
+        len: u64,
+    },
+    /// Removes the mapping of the host file of a session from the shared memory region, after the
+    /// guest maps none of its pages any more. The reply is a [`Reply::Done`].
+    UnmapFile {
+        /// The session.
+        session: SessionId,
+    },
     /// Confirms an [`Event::Release`] of a host object: the guest maps none of its pages from the
     /// shared memory region any more, and maps them again only after a new
     /// [`Request::MapRegion`]. The reply is a [`Reply::Released`].
@@ -64,6 +89,16 @@ pub enum Request<B> {
         session: SessionId,
         /// The watch.
         watch: QueueWatch,
+    },
+    /// Starts a watch of the host file of a session, whose id the guest chooses under the rules of
+    /// the executor protocol, as
+    /// [`SessionRequest::WatchFile`](crate::session::SessionRequest::WatchFile) describes. The
+    /// reply is a [`Reply::Done`], and an [`Event::WatchFired`] follows once the watch ends.
+    WatchFile {
+        /// The session.
+        session: SessionId,
+        /// The watch.
+        watch: WatchId,
     },
     /// Cancels a watch of a session if it runs. The reply is a [`Reply::Done`], after which no
     /// [`Event::WatchFired`] of the watch comes. One may come before it.
@@ -155,12 +190,27 @@ pub enum Request<B> {
         /// The display token to release.
         token: DisplayToken,
     },
+    /// Gets the default bind queue of a VM in a session, as
+    /// [`SessionRequest::DefaultBindQueue`](crate::session::SessionRequest::DefaultBindQueue)
+    /// describes. The reply is a [`Reply::DefaultBindQueue`].
+    DefaultBindQueue {
+        /// The session that has the VM.
+        session: SessionId,
+        /// The VM that has the default bind queue.
+        vm: SessionVm,
+    },
 }
 
 /// The length of the frame of a [`Request::MapRegion`] or a [`Request::ReleaseAck`].
 pub const OBJECT_REQUEST_LEN: usize = HEADER_LEN + size_of::<ObjectBody>();
 
-/// The length of the frame of a [`Request::CancelWatch`].
+/// The length of the frame of a [`Request::MapFile`].
+pub const MAP_FILE_LEN: usize = HEADER_LEN + size_of::<MapFileBody>();
+
+/// The length of the frame of a [`Request::UnmapFile`].
+pub const UNMAP_FILE_LEN: usize = HEADER_LEN + size_of::<SessionBody>();
+
+/// The length of the frame of a [`Request::WatchFile`] or a [`Request::CancelWatch`].
 pub const CANCEL_WATCH_LEN: usize = HEADER_LEN + size_of::<SessionWatchIdBody>();
 
 /// The length of the frame of a [`Request::HoldAck`].
@@ -207,6 +257,41 @@ struct CallBody {
 
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
+struct MapFileBody {
+    session: u32,
+    reserved: u32,
+    len: u64,
+}
+
+impl MapFileBody {
+    fn encode(
+        session: SessionId,
+        len: u64,
+        request: RequestId,
+        out: &mut impl Buffer,
+    ) -> Result<(), OutOfMemory> {
+        let body = MapFileBody {
+            session: session.0,
+            reserved: 0,
+            len,
+        };
+        encode(out, Kind::MapFile, request, &[body.as_bytes()])
+    }
+
+    fn read<B>(payload: &mut Payload<'_>) -> Result<Request<B>, WireError> {
+        let body: MapFileBody = payload.head()?;
+        if body.reserved != 0 {
+            return Err(WireError::Malformed);
+        }
+        Ok(Request::MapFile {
+            session: SessionId(body.session),
+            len: body.len,
+        })
+    }
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
 struct SessionWatchIdBody {
     session: u32,
     watch: u32,
@@ -226,6 +311,13 @@ struct SessionShareBody {
     session: u32,
     reserved: u32,
     share: u64,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct SessionVmBody {
+    session: u32,
+    vm: u32,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -319,6 +411,27 @@ impl SignalDisplayTimelineBody {
     }
 }
 
+impl SessionWatchIdBody {
+    fn encode(
+        session: SessionId,
+        watch: WatchId,
+        kind: Kind,
+        request: RequestId,
+        out: &mut impl Buffer,
+    ) -> Result<(), OutOfMemory> {
+        let body = SessionWatchIdBody {
+            session: session.0,
+            watch: watch.0,
+        };
+        encode(out, kind, request, &[body.as_bytes()])
+    }
+
+    fn read(payload: &mut Payload<'_>) -> Result<(SessionId, WatchId), WireError> {
+        let body: SessionWatchIdBody = payload.head()?;
+        Ok((SessionId(body.session), WatchId(body.watch)))
+    }
+}
+
 impl SessionShareBody {
     fn new(session: SessionId, share: ShareId) -> SessionShareBody {
         SessionShareBody {
@@ -337,6 +450,29 @@ impl SessionShareBody {
     }
 }
 
+impl SessionVmBody {
+    fn new(session: SessionId, vm: SessionVm) -> SessionVmBody {
+        SessionVmBody {
+            session: session.0,
+            vm: vm.raw(),
+        }
+    }
+
+    fn encode(
+        &self,
+        kind: Kind,
+        request: RequestId,
+        out: &mut impl Buffer,
+    ) -> Result<(), OutOfMemory> {
+        encode(out, kind, request, &[self.as_bytes()])
+    }
+
+    fn read(payload: &mut Payload<'_>) -> Result<(SessionId, SessionVm), WireError> {
+        let body: SessionVmBody = payload.head()?;
+        Ok((SessionId(body.session), SessionVm::from_raw(body.vm)))
+    }
+}
+
 impl<B: AsRef<[u8]>> Request<B> {
     /// # Errors
     ///
@@ -347,7 +483,7 @@ impl<B: AsRef<[u8]>> Request<B> {
                 let body = VersionBody { version: *version };
                 encode(out, Kind::Hello, request, &[body.as_bytes()])
             }
-            Request::OpenSession => encode(out, Kind::OpenSession, request, &[]),
+            Request::OpenSession { file } => file.encode(Kind::OpenSession, request, out),
             Request::CloseSession { session } => {
                 let body = SessionBody { session: session.0 };
                 encode(out, Kind::CloseSession, request, &[body.as_bytes()])
@@ -364,6 +500,8 @@ impl<B: AsRef<[u8]>> Request<B> {
                 encode(out, Kind::Call, request, &parts)
             }
             Request::MapRegion(of) => of.encode(Kind::MapRegion, request, out),
+            Request::MapFile { session, len } => MapFileBody::encode(*session, *len, request, out),
+            Request::UnmapFile { session } => session.encode(Kind::UnmapFile, request, out),
             Request::ReleaseAck(of) => of.encode(Kind::ReleaseAck, request, out),
             Request::ReleaseRegion => encode(out, Kind::ReleaseRegion, request, &[]),
             Request::Watch { session, watch } => {
@@ -378,12 +516,11 @@ impl<B: AsRef<[u8]>> Request<B> {
                 let parts = [head.as_bytes(), body.as_bytes()];
                 encode(out, Kind::WatchSessionQueue, request, &parts)
             }
+            Request::WatchFile { session, watch } => {
+                SessionWatchIdBody::encode(*session, *watch, Kind::WatchSessionFile, request, out)
+            }
             Request::CancelWatch { session, watch } => {
-                let body = SessionWatchIdBody {
-                    session: session.0,
-                    watch: watch.0,
-                };
-                encode(out, Kind::CancelSessionWatch, request, &[body.as_bytes()])
+                SessionWatchIdBody::encode(*session, *watch, Kind::CancelSessionWatch, request, out)
             }
             Request::HoldAck(session) => session.encode(Kind::HoldAck, request, out),
             Request::Export { object, share } => {
@@ -432,6 +569,11 @@ impl<B: AsRef<[u8]>> Request<B> {
             Request::ReleaseDisplay { session, token } => {
                 SessionTokenBody::encode(*session, *token, Kind::ReleaseDisplay, request, out)
             }
+            Request::DefaultBindQueue { session, vm } => SessionVmBody::new(*session, *vm).encode(
+                Kind::SessionDefaultBindQueue,
+                request,
+                out,
+            ),
         }
     }
 }
@@ -446,7 +588,9 @@ impl<'a> Request<&'a mut [u8]> {
             Kind::Hello => Request::Hello {
                 version: payload.head::<VersionBody>()?.version,
             },
-            Kind::OpenSession => Request::OpenSession,
+            Kind::OpenSession => Request::OpenSession {
+                file: payload.head::<SessionFileBody>()?.try_into()?,
+            },
             Kind::CloseSession => Request::CloseSession {
                 session: SessionId(payload.head::<SessionBody>()?.session),
             },
@@ -461,6 +605,10 @@ impl<'a> Request<&'a mut [u8]> {
                 })
             }
             Kind::MapRegion => Request::MapRegion(SessionObject::read(&mut payload)?),
+            Kind::MapFile => MapFileBody::read(&mut payload)?,
+            Kind::UnmapFile => Request::UnmapFile {
+                session: SessionId::read(&mut payload)?,
+            },
             Kind::ReleaseAck => Request::ReleaseAck(SessionObject::read(&mut payload)?),
             Kind::ReleaseRegion => Request::ReleaseRegion,
             Kind::WatchSession => Request::Watch {
@@ -471,12 +619,13 @@ impl<'a> Request<&'a mut [u8]> {
                 session: SessionId(payload.head::<SessionBody>()?.session),
                 watch: QueueWatch::read(&mut payload)?,
             },
+            Kind::WatchSessionFile => {
+                let (session, watch) = SessionWatchIdBody::read(&mut payload)?;
+                Request::WatchFile { session, watch }
+            }
             Kind::CancelSessionWatch => {
-                let body: SessionWatchIdBody = payload.head()?;
-                Request::CancelWatch {
-                    session: SessionId(body.session),
-                    watch: WatchId(body.watch),
-                }
+                let (session, watch) = SessionWatchIdBody::read(&mut payload)?;
+                Request::CancelWatch { session, watch }
             }
             Kind::HoldAck => Request::HoldAck(SessionId::read(&mut payload)?),
             Kind::ExportShare => {
@@ -519,6 +668,10 @@ impl<'a> Request<&'a mut [u8]> {
             Kind::ReleaseDisplay => {
                 let (session, token) = SessionTokenBody::read(&mut payload)?;
                 Request::ReleaseDisplay { session, token }
+            }
+            Kind::SessionDefaultBindQueue => {
+                let (session, vm) = SessionVmBody::read(&mut payload)?;
+                Request::DefaultBindQueue { session, vm }
             }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };

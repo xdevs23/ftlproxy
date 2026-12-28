@@ -26,7 +26,6 @@ fn ok_executed() -> Executed<Vec<u8>> {
         },
         fence: None,
         banned_queue: None,
-        bind_queue: None,
     }
 }
 

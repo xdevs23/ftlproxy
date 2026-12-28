@@ -81,10 +81,10 @@ fn run(command: Command) -> Result<bool, ProbeUnfinished> {
     match command {
         Command::Queries { executor } => {
             let captured = capture(&executor)?;
-            println!(
-                "{}",
-                decode::snapshot(&captured.snapshot, captured.vendor).to_json()
-            );
+            let decoded = decode::snapshot(&captured.snapshot, captured.vendor)
+                .and_then(|decoded| decoded.to_json())
+                .map_err(ProbeUnfinished::QueriesUnwritten)?;
+            println!("{decoded}");
             Ok(true)
         }
         Command::Capture { executor, out } => {

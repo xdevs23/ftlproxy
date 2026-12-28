@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicU64, Ordering};
@@ -14,6 +15,7 @@ use ftlproxy_thread_join::join;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Compare, QueueId, SessionEvent, Watch, WatchId};
 
+use crate::file_readiness::FileReadiness;
 use crate::{BannedQueues, query_queue_banned};
 
 static QUEUE_WATCH_WORD: AtomicU64 = AtomicU64::new(0);
@@ -35,9 +37,45 @@ pub(crate) struct Watches<V> {
 }
 
 struct Running {
-    waiting: Arc<dyn UserFenceWait>,
+    waiting: Waiting,
     stop: Sender<()>,
     thread: JoinHandle<()>,
+}
+
+/// What the thread of a watch waits for.
+#[derive(Clone)]
+enum Waiting {
+    /// A fence wait, which compares a `u64` of memory.
+    Fence(Arc<dyn UserFenceWait>),
+    /// A read of a host file finding data.
+    File(Arc<FileReadiness>),
+}
+
+impl Waiting {
+    fn arm(&self) {
+        match self {
+            Waiting::Fence(fence) => fence.arm(),
+            Waiting::File(_) => {}
+        }
+    }
+
+    fn disarm(&self) {
+        match self {
+            Waiting::Fence(fence) => fence.disarm(),
+            Waiting::File(file) => file.disarm(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The `u64` that a fence wait compares must remain readable for as long as the wait runs.
+    unsafe fn wait(&self, node: &dyn Node) -> WaitEnd {
+        match self {
+            // SAFETY: the caller keeps the `u64` readable.
+            Waiting::Fence(fence) => unsafe { fence.wait(node) },
+            Waiting::File(file) => file.wait(),
+        }
+    }
 }
 
 impl<V: HostVendorDriver> Watches<V> {
@@ -78,7 +116,7 @@ impl<V: HostVendorDriver> Watches<V> {
         let addr = mapping.address(offset);
         let host_handle = queue.map(|(_, handle)| handle);
         let waiting = self.vendor.user_fence_wait(addr, condition, host_handle)?;
-        self.spawn(watch.watch, waiting, Some(mapping), queue)
+        self.spawn(watch.watch, Waiting::Fence(waiting), Some(mapping), queue)
     }
 
     pub(crate) fn start_queue(
@@ -113,22 +151,32 @@ impl<V: HostVendorDriver> Watches<V> {
                 WaitEnd::Failed(errno) => return Err(CallError::Refused(errno)),
             }
         }
-        self.spawn(watch, waiting, None, Some((queue, host_handle)))
-            .map_err(CallError::Refused)
+        self.spawn(
+            watch,
+            Waiting::Fence(waiting),
+            None,
+            Some((queue, host_handle)),
+        )
+        .map_err(CallError::Refused)
+    }
+
+    pub(crate) fn start_file(&mut self, watch: WatchId, file: Arc<File>) -> Result<(), Errno> {
+        self.join_ended();
+        if self.running.values().any(Running::waits_for_file) {
+            return Err(Errno::EBUSY);
+        }
+        let readiness = Arc::new(FileReadiness::new(file)?);
+        self.spawn(watch, Waiting::File(readiness), None, None)
     }
 
     fn spawn(
         &mut self,
         id: WatchId,
-        waiting: Arc<dyn UserFenceWait>,
+        waiting: Waiting,
         mapping: Option<Arc<dyn Mapped>>,
         queue: Option<(QueueId, u32)>,
     ) -> Result<(), Errno> {
-        while let Ok(ended) = self.ended.try_recv() {
-            if let Some(running) = self.running.remove(&ended) {
-                join(running.thread);
-            }
-        }
+        self.join_ended();
         if self.running.contains_key(&id) {
             return Err(Errno::EBUSY);
         }
@@ -140,7 +188,7 @@ impl<V: HostVendorDriver> Watches<V> {
             .name(format!("watch {}", id.0))
             .spawn(move || {
                 let _mapping = mapping;
-                if let Some(outcome) = wait(&*node, &*shared, &stopped) {
+                if let Some(outcome) = wait(&*node, &shared, &stopped) {
                     let result = match outcome {
                         WatchResult::Met => Ok(()),
                         WatchResult::QueueEnded(errno) => {
@@ -179,6 +227,14 @@ impl<V: HostVendorDriver> Watches<V> {
         Ok(())
     }
 
+    fn join_ended(&mut self) {
+        while let Ok(ended) = self.ended.try_recv() {
+            if let Some(running) = self.running.remove(&ended) {
+                join(running.thread);
+            }
+        }
+    }
+
     pub(crate) fn cancel(&mut self, watch: WatchId) -> Result<(), Errno> {
         self.running
             .remove(&watch)
@@ -197,6 +253,10 @@ impl<V> Drop for Watches<V> {
 }
 
 impl Running {
+    fn waits_for_file(&self) -> bool {
+        matches!(self.waiting, Waiting::File(_))
+    }
+
     fn stop(self, node: &dyn Node) -> Result<(), Errno> {
         drop(self.stop);
         atomic::fence(Ordering::SeqCst);
@@ -213,18 +273,14 @@ enum WatchResult {
     Failed(Errno),
 }
 
-fn wait(
-    node: &dyn Node,
-    waiting: &dyn UserFenceWait,
-    stopped: &Receiver<()>,
-) -> Option<WatchResult> {
+fn wait(node: &dyn Node, waiting: &Waiting, stopped: &Receiver<()>) -> Option<WatchResult> {
     loop {
         waiting.arm();
         atomic::fence(Ordering::SeqCst);
         if stopped.try_recv() != Err(TryRecvError::Empty) {
             return None;
         }
-        // SAFETY: the wait is on a `u64` of the mapping that the thread owns, or on the static
+        // SAFETY: a fence wait compares a `u64` of the mapping that the thread owns, or the static
         // one.
         match unsafe { waiting.wait(node) } {
             WaitEnd::Woken | WaitEnd::Disarmed => {}

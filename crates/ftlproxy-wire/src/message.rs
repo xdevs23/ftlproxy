@@ -5,7 +5,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, TryFromBytes};
 use crate::frame::{HEADER_LEN, Payload, encode};
 use ftlproxy_uapi::linux;
 
-use crate::session::ObjectId;
+use crate::session::{ObjectId, QueueId};
 use crate::{Buffer, DisplayToken, Errno, OutOfMemory, RequestId, SessionId, WireError};
 
 mod event;
@@ -16,9 +16,11 @@ pub use event::{EVENT_LEN, Event, Loss};
 pub(crate) use reply::failed;
 pub use reply::{
     Called, DeviceIdentity, DrmVersion, HELLO_REPLY_LEN, Identity, REPLY_LEN, Reply, called_len,
+    max_called_segments,
 };
 pub use request::{
-    CANCEL_WATCH_LEN, Call, HOLD_ACK_LEN, OBJECT_REQUEST_LEN, Request, SHARE_REQUEST_LEN, call_len,
+    CANCEL_WATCH_LEN, Call, HOLD_ACK_LEN, MAP_FILE_LEN, OBJECT_REQUEST_LEN, Request,
+    SHARE_REQUEST_LEN, UNMAP_FILE_LEN, call_len,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable)]
@@ -95,6 +97,14 @@ pub(crate) enum Kind {
     TimelineSignalled = 69,
     QueueBanned = 70,
     SessionQueueBanned = 71,
+    DefaultBindQueue = 72,
+    SessionDefaultBindQueue = 73,
+    DefaultBindQueueId = 74,
+    MapFile = 75,
+    UnmapFile = 76,
+    FileMapped = 77,
+    WatchFile = 78,
+    WatchSessionFile = 79,
 }
 
 impl Kind {
@@ -153,6 +163,12 @@ struct ObjectBody {
 #[repr(C)]
 pub(crate) struct ObjectIdBody {
     pub(crate) object: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct QueueIdBody {
+    queue: u32,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -218,6 +234,20 @@ pub(crate) fn encode_object(
 
 pub(crate) fn read_object(payload: &mut Payload<'_>) -> Result<ObjectId, WireError> {
     ObjectId::read(payload.head::<ObjectIdBody>()?.object)
+}
+
+pub(crate) fn encode_queue(
+    queue: QueueId,
+    kind: Kind,
+    request: RequestId,
+    out: &mut impl Buffer,
+) -> Result<(), OutOfMemory> {
+    let body = QueueIdBody { queue: queue.get() };
+    encode(out, kind, request, &[body.as_bytes()])
+}
+
+pub(crate) fn read_queue(payload: &mut Payload<'_>) -> Result<QueueId, WireError> {
+    QueueId::read(payload.head::<QueueIdBody>()?.queue)
 }
 
 pub(crate) fn userspace_errno(value: u32) -> Result<Errno, WireError> {

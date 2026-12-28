@@ -142,6 +142,7 @@ pub(crate) enum StepFailure {
         cmd: u32,
         source: IoctlFailure,
     },
+    BindQueueRefused(CallError),
     WatchRefused(CallError),
     WriteRefused(CallError),
     ReadRefused(CallError),
@@ -213,6 +214,9 @@ impl fmt::Display for StepFailure {
             StepFailure::IdentityUnread(_) => f.write_str("cannot read the identity of the device"),
             StepFailure::SessionUnopened(_) => f.write_str("cannot open the session"),
             StepFailure::Ioctl { cmd, .. } => write!(f, "the ioctl {cmd:#x} failed"),
+            StepFailure::BindQueueRefused(_) => {
+                f.write_str("the session did not return the default bind queue")
+            }
             StepFailure::WatchRefused(_) => f.write_str("the session did not run the watch"),
             StepFailure::WriteRefused(_) => f.write_str("the session did not run the write"),
             StepFailure::ReadRefused(_) => f.write_str("the session did not run the read"),
@@ -311,7 +315,8 @@ impl Error for StepFailure {
             | StepFailure::WatchFailed(source)
             | StepFailure::SessionLost(source)
             | StepFailure::MemfdUnsized(source) => Some(source),
-            StepFailure::WatchRefused(source)
+            StepFailure::BindQueueRefused(source)
+            | StepFailure::WatchRefused(source)
             | StepFailure::WriteRefused(source)
             | StepFailure::ReadRefused(source)
             | StepFailure::ReadChangedRefused(source) => Some(source),

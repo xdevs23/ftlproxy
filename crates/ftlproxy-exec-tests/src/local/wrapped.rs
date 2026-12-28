@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ftlproxy_core::EngineClass;
-use ftlproxy_exec_local::{Exports, LocalSession, NodeFile, SessionTables};
+use ftlproxy_core::character::VendorFile;
+use ftlproxy_exec_local::{Exports, GroupFiles, LocalSession, NodeFile, SessionTables};
 use ftlproxy_exec_snapshot::{Origin, Snapshot};
 use ftlproxy_exec_wrappers::{Logged, Policed};
 use ftlproxy_executor::{
     BindCall, CallError, DisplayFiles, Events, Executor, GpuAccess, InProcessExecutor,
-    InProcessSession, MemoryBind, MemoryError, ObjectFileError, Session, discard_events,
+    InProcessSession, MemoryBind, MemoryError, ObjectFileError, Session, SessionGroup,
+    discard_events,
 };
 use ftlproxy_host_driver::sweep::{Recorded, Replied};
 use ftlproxy_host_driver::{HostDriver, page_size};
@@ -18,7 +20,10 @@ use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, LogFile};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::{ExportId, ObjectId, SessionVm, VmId};
-use ftlproxy_wire::{DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionId};
+use ftlproxy_wire::{
+    CharacterMinors, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, SessionFile,
+    SessionId,
+};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
 use ftlproxy_xe::nr::WAIT_USER_FENCE;
@@ -53,13 +58,21 @@ impl FakeXe {
             SessionTables {
                 exports,
                 timelines: Arc::default(),
+                character_files: GroupFiles::default(),
+                gpu: None,
             },
         )
+        .unwrap()
     }
 }
 
 impl InProcessExecutor for FakeXe {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
         Ok(Box::new(self.session(events)))
     }
 }
@@ -83,6 +96,7 @@ fn fake_identity() -> DeviceIdentity<Vec<u8>> {
             date: b"0".to_vec(),
             desc: b"Intel Xe2 Graphics".to_vec(),
         },
+        character_minors: CharacterMinors::from_minors([]),
     }
 }
 
@@ -91,7 +105,12 @@ impl Executor for FakeXe {
         Ok(fake_identity())
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(self.session(events)))
     }
 
@@ -119,7 +138,11 @@ fn policed(ioctl: fn(u32, &mut [u8]) -> Result<(), Errno>) -> Box<dyn Session> {
         exports: Arc::default(),
     };
     Policed::new(executor, xe_vendor())
-        .open(discard_events())
+        .open(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
         .unwrap()
 }
 
@@ -224,8 +247,14 @@ fn the_log_records_the_exec_queue_that_a_call_created_or_submitted_work_to() {
     let dir = tempfile::tempdir().unwrap();
     let file = LogFile::create(dir.path(), "test").unwrap();
     let log = file.log();
-    let executor = Logged::new(fake_xe(), log.clone(), Xe);
-    let mut session = executor.open(discard_events()).unwrap();
+    let executor = Logged::new(fake_xe(), log.clone(), VendorFile::render(Xe));
+    let mut session = executor
+        .open(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
     let mut call = |cmd, args: &[u8], segments: &[u8]| {
         let nr = ftlproxy_uapi::ioc_nr(cmd);
         let called = session.call(nr, args, segments).unwrap().called;
@@ -302,8 +331,18 @@ fn the_log_records_each_operation_for_a_backend_in_the_process_with_its_result()
     let dir = tempfile::tempdir().unwrap();
     let file = LogFile::create(dir.path(), "test").unwrap();
     let log = file.log();
-    let executor = Logged::new(Policed::new(fake_xe(), xe_vendor()), log.clone(), Xe);
-    let mut session = executor.open_in_process(discard_events()).unwrap();
+    let executor = Logged::new(
+        Policed::new(fake_xe(), xe_vendor()),
+        log.clone(),
+        VendorFile::render(Xe),
+    );
+    let mut session = executor
+        .open_in_process(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
     let vm = SessionVm::Created(VmId(NonZeroU32::new(9).unwrap()));
     let bind = MemoryBind {
         vm,
@@ -357,8 +396,14 @@ fn the_log_records_a_bind_call_by_the_ioctl_number_that_it_names() {
     let dir = tempfile::tempdir().unwrap();
     let file = LogFile::create(dir.path(), "test").unwrap();
     let log = file.log();
-    let executor = Logged::new(fake_xe(), log.clone(), Xe);
-    let mut session = executor.open_in_process(discard_events()).unwrap();
+    let executor = Logged::new(fake_xe(), log.clone(), VendorFile::render(Xe));
+    let mut session = executor
+        .open_in_process(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
     let nr = WAIT_USER_FENCE;
     let call = BindCall {
         nr,
@@ -366,6 +411,7 @@ fn the_log_records_a_bind_call_by_the_ioctl_number_that_it_names() {
         changes: Vec::new(),
         args: &[],
         segments: &[],
+        max_return_segments: u32::MAX,
     };
     let Some(CallError::Denied(denied)) = session.bind_call(call).err() else {
         panic!("the registry lacks the ioctl");
@@ -394,8 +440,9 @@ mod held {
     use std::thread;
 
     use ftlproxy_exec_held::{Held, HoldMessage, HoldStream};
-    use ftlproxy_executor::{BindCall, Executor, InProcessExecutor, discard_events};
+    use ftlproxy_executor::{BindCall, Executor, InProcessExecutor, SessionGroup, discard_events};
     use ftlproxy_uapi_xe::DRM_XE_DEVICE_QUERY_CONFIG;
+    use ftlproxy_wire::SessionFile;
     use ftlproxy_wire::session::{ObjectId, Range, SessionVm, VmId};
     use ftlproxy_xe::nr::DEVICE_QUERY;
     use ftlproxy_xe::nr::WAIT_USER_FENCE;
@@ -407,7 +454,13 @@ mod held {
     fn a_held_call_runs_once_its_peer_lets_it() {
         let (ours, mut peer) = UnixStream::pair().unwrap();
         let held = Held::new(fake_xe(), &[DEVICE_QUERY], ours).unwrap();
-        let mut session = held.open(discard_events()).unwrap();
+        let mut session = held
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         let range = Range {
             object: ObjectId::new(1).unwrap(),
             offset: 0,
@@ -439,7 +492,13 @@ mod held {
         let nr = WAIT_USER_FENCE;
         let (ours, peer) = UnixStream::pair().unwrap();
         let held = Held::new(fake_xe(), &[nr], ours).unwrap();
-        let mut session = held.open_in_process(discard_events()).unwrap();
+        let mut session = held
+            .open_in_process(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         drop(held);
         let id = session.id().0;
         let call = thread::spawn(move || {
@@ -449,6 +508,7 @@ mod held {
                 changes: Vec::new(),
                 args: &[],
                 segments: &[],
+                max_return_segments: u32::MAX,
             };
             session.bind_call(call)
         });

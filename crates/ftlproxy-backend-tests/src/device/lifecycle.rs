@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use ftlproxy_wire::{Errno, Event, Loss, Reply, Request};
+use ftlproxy_wire::{Errno, Event, Loss, Reply, Request, SessionFile};
 
 use super::fake::{BLOCK, ECHO, LOSE, gated_executor};
 use super::{call, connect, echoed, failed, identity_of, reply, serve};
@@ -77,12 +77,32 @@ fn a_request_posted_while_the_device_is_stopped_runs_once_it_continues() {
 }
 
 #[test]
+fn a_session_on_a_file_that_the_vendor_does_not_have_is_refused() {
+    let (executor, _) = gated_executor();
+    let (mut driver, _dir, _) = connect(executor);
+    let request = Request::OpenSession {
+        file: SessionFile::Character(0),
+    };
+    assert_eq!(
+        failed(&mut driver.request(1, &request), 1),
+        Some(Errno::ENODEV)
+    );
+    let session = driver.open(2);
+    assert!(echoed(&mut driver.request(3, &call(session, ECHO)), 3));
+}
+
+#[test]
 fn a_hello_ends_the_sessions_of_the_driver_before() {
     let (executor, _) = gated_executor();
     let (mut driver, _dir, _) = connect(executor);
     let session = driver.open(1);
     driver.send(2, &Request::Hello { version: 1 });
-    driver.send(3, &Request::OpenSession);
+    driver.send(
+        3,
+        &Request::OpenSession {
+            file: SessionFile::Render,
+        },
+    );
     assert!(identity_of(&mut driver.used(0), 2));
     let mut frame = driver.used(0);
     let Reply::SessionOpened { session: opened } = reply(&mut frame, 3) else {

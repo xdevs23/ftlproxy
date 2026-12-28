@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use ftlproxy_exec::{OpenError, Source};
 use ftlproxy_exec_local::{Local, LocalOpenError, WakeSignal};
@@ -27,8 +28,10 @@ fn snapshot_of(driver: &str) -> NamedTempFile {
                 date: "0".into(),
                 desc: String::new(),
             },
+            character_minors: Vec::new(),
         },
         calls: Vec::new(),
+        character_calls: BTreeMap::new(),
     };
     let file = NamedTempFile::new().unwrap();
     snapshot.write(file.path()).unwrap();

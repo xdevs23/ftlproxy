@@ -45,7 +45,7 @@ use ftlproxy_uapi_amdgpu::{
 };
 use ftlproxy_wire::segment;
 use ftlproxy_wire::session::{Compare, ObjectId, SessionVm, VmId};
-use ftlproxy_wire::{Called, Errno};
+use ftlproxy_wire::{Called, Errno, SessionFile};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::AmdgpuHost;
@@ -448,7 +448,8 @@ fn shared_region_size_uses_vram_total_heap_size() {
         ..Default::default()
     };
     let size = AmdgpuHost
-        .shared_region_size(&mut |ioctl_nr, args, _| {
+        .shared_region_size(&mut |file, ioctl_nr, args, _| {
+            assert_eq!(file, SessionFile::Render);
             assert_eq!(ioctl_nr, nr::INFO);
             let info = DrmAmdgpuInfo::read_from_bytes(args).unwrap();
             assert_eq!(info.query, AMDGPU_INFO_MEMORY);
@@ -461,7 +462,7 @@ fn shared_region_size_uses_vram_total_heap_size() {
     assert_eq!(size, NonZeroU64::new(32 << 30));
 
     assert_eq!(
-        AmdgpuHost.shared_region_size(&mut |_, _, _| None),
+        AmdgpuHost.shared_region_size(&mut |_, _, _, _| None),
         Err(RegionSizeError::NotRun)
     );
 }
@@ -549,7 +550,7 @@ fn sweep_and_report_decode_queries_and_list_guest_rewritten_pointers() {
     assert!(queries(&|info| info.query == AMDGPU_INFO_VIDEO_CAPS) > 0);
     assert!(queries(&|info| info.query == AMDGPU_INFO_FW_VERSION) > 0);
 
-    let report = AmdgpuHost.report_sweep(&recorded);
+    let report = AmdgpuHost.report_sweep(&recorded).unwrap();
     assert_eq!(report["accel_working"]["data"], 1);
     assert_eq!(
         report["memory"]["data"]["vram"]["total_heap_size"],

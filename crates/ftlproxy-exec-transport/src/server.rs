@@ -239,9 +239,12 @@ async fn serve_stream(
         shared.log.write(Event::ControlStream { peer });
         return control::serve(shared, reading, frames, first, stopping).await;
     }
-    let (id, SessionOpen { client }) = SessionOpen::decode(&mut first).map_err(invalid)?;
+    let (id, SessionOpen { client, file }) = SessionOpen::decode(&mut first).map_err(invalid)?;
     match shared.clients.get(client) {
-        Some(client) => session::serve(shared, reading, frames, id, client, peer, stopping).await,
+        Some(client) => {
+            let opening = session::Opening { id, client, file };
+            session::serve(shared, reading, frames, opening, peer, stopping).await
+        }
         None => answer::<&[u8]>(frames, id, Err(Errno::EACCES)).await,
     }
 }

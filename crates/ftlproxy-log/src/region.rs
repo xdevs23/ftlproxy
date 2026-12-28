@@ -51,6 +51,10 @@ pub enum RegionMapFailure {
         len: u64,
     },
     StillMapped,
+    KeptWithOtherLength {
+        len: u64,
+        kept: u64,
+    },
     Refused {
         offset: u64,
         len: u64,

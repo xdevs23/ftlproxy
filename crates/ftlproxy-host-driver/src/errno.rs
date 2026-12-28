@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::io;
+
 use ftlproxy_wire::Errno;
 
 #[must_use]
@@ -10,6 +12,11 @@ pub fn wire_errno_from_raw(raw: i32) -> Errno {
 #[must_use]
 pub fn wire_errno(error: rustix::io::Errno) -> Errno {
     wire_errno_from_raw(error.raw_os_error())
+}
+
+#[must_use]
+pub fn wire_errno_from_io(error: &io::Error) -> Errno {
+    error.raw_os_error().map_or(Errno::EIO, wire_errno_from_raw)
 }
 
 #[cfg(test)]

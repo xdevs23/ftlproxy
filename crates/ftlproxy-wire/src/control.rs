@@ -10,7 +10,7 @@ use crate::session::{SessionOpen, SessionRequest};
 use crate::{Buffer, Errno, OutOfMemory, RequestId, WireError};
 
 /// The version of the executor protocol. Both ends of a stream must use the same one.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 8;
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 9;
 
 /// The token of a client of the host service, which its control stream gets: its session streams
 /// present it in their [`SessionOpen`], and the exports that they make belong to the client
@@ -128,8 +128,8 @@ impl<B: AsRef<[u8]>> ControlReply<B> {
         match self {
             ControlReply::Device { client, device } => {
                 let head = ClientBody { client: client.0 };
-                let (body, [name, date, desc]) = device.body()?;
-                let parts = [head.as_bytes(), body.as_bytes(), name, date, desc];
+                let (body, [name, date, desc, minors]) = device.body()?;
+                let parts = [head.as_bytes(), body.as_bytes(), name, date, desc, minors];
                 encode(out, Kind::Device, request, &parts)
             }
             ControlReply::Released => encode(out, Kind::Released, request, &[]),

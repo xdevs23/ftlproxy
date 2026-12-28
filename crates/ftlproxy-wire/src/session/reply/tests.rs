@@ -19,19 +19,6 @@ fn session_replies_and_events_survive_encoding() {
                 },
                 fence: Some(fence),
                 banned_queue: None,
-                bind_queue: None,
-            })),
-        ),
-        session::FromHost::Reply(
-            RequestId(7),
-            Ok(session::SessionReply::Executed(session::Executed {
-                called: Called {
-                    result: Ok(&[][..]),
-                    args: &[6; 16],
-                },
-                fence: None,
-                banned_queue: None,
-                bind_queue: Some(fence.queue),
             })),
         ),
         session::FromHost::Reply(
@@ -43,7 +30,6 @@ fn session_replies_and_events_survive_encoding() {
                 },
                 fence: None,
                 banned_queue: None,
-                bind_queue: None,
             })),
         ),
         session::FromHost::Reply(
@@ -55,7 +41,6 @@ fn session_replies_and_events_survive_encoding() {
                 },
                 fence: None,
                 banned_queue: Some(fence.queue),
-                bind_queue: None,
             })),
         ),
         session::FromHost::Reply(RequestId(7), Ok(session::SessionReply::Bytes(&[3; 5]))),
@@ -72,6 +57,10 @@ fn session_replies_and_events_survive_encoding() {
         session::FromHost::Reply(
             RequestId(7),
             Ok(session::SessionReply::TimelineExported(timeline(5))),
+        ),
+        session::FromHost::Reply(
+            RequestId(7),
+            Ok(session::SessionReply::DefaultBindQueue(fence.queue)),
         ),
         session::FromHost::Reply(RequestId(7), Err(Errno::ENODEV)),
         session::FromHost::Event(session::SessionEvent::FenceSignalled(fence)),
@@ -105,38 +94,12 @@ fn a_reply_without_a_point_names_no_queue() {
             },
             fence: Some(fence(3, 1)),
             banned_queue: None,
-            bind_queue: None,
         })),
     )
     .encode(&mut frame)
     .unwrap();
     let point = HEADER_LEN + 16;
     frame[point..point + 8].fill(0);
-    assert_eq!(
-        session::FromHost::decode(&mut frame),
-        Err(WireError::Malformed)
-    );
-}
-
-#[test]
-fn an_executed_reply_with_nonzero_reserved_does_not_decode() {
-    let mut frame = Vec::new();
-    session::FromHost::Reply(
-        RequestId(2),
-        Ok(session::SessionReply::Executed(session::Executed {
-            called: Called {
-                result: Ok(&[][..]),
-                args: &[0; 8],
-            },
-            fence: None,
-            banned_queue: None,
-            bind_queue: Some(fence(4, 1).queue),
-        })),
-    )
-    .encode(&mut frame)
-    .unwrap();
-    let reserved = HEADER_LEN + 28;
-    frame[reserved] = 1;
     assert_eq!(
         session::FromHost::decode(&mut frame),
         Err(WireError::Malformed)
@@ -160,6 +123,20 @@ fn a_session_event_has_no_request() {
 fn a_session_queue_banned_event_names_a_queue() {
     let mut frame = Vec::new();
     session::FromHost::<&[u8]>::Event(session::SessionEvent::QueueBanned(fence(3, 1).queue))
+        .encode(&mut frame)
+        .unwrap();
+    frame[HEADER_LEN..HEADER_LEN + 4].fill(0);
+    assert_eq!(
+        session::FromHost::decode(&mut frame),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn a_session_reply_with_default_bind_queue_0_does_not_decode() {
+    let mut frame = Vec::new();
+    let reply = session::SessionReply::DefaultBindQueue(fence(3, 1).queue);
+    session::FromHost::<&[u8]>::Reply(RequestId(2), Ok(reply))
         .encode(&mut frame)
         .unwrap();
     frame[HEADER_LEN..HEADER_LEN + 4].fill(0);

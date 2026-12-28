@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
@@ -18,16 +17,14 @@ use ftlproxy_uapi_xe::{
     DRM_XE_VM_BIND_OP_MAP_USERPTR, DRM_XE_VM_BIND_OP_UNMAP, DRM_XE_VM_CREATE_FLAG_LR_MODE, DrmXeGt,
     DrmXeVmBind, DrmXeVmBindOp, DrmXeVmDestroy,
 };
-use ftlproxy_wire::session::{
-    Compare, Executed, ObjectId, QueueId, SessionEvent, SessionVm, VmId, Watch, WatchId,
-};
+use ftlproxy_wire::session::{Compare, Executed, ObjectId, QueueId, SessionEvent, Watch, WatchId};
 use ftlproxy_wire::{Errno, SessionId};
 use ftlproxy_xe::nr::{VM_BIND, WAIT_USER_FENCE};
 use vm_memory::{FileOffset, MmapRegion};
 
 use super::{
-    LocalSession, SIZE, call_for_effect, copier, create, create_queue, create_vm, destroy_queue,
-    exec, fence, session_on_node,
+    LocalSession, SIZE, call_for_effect, copier, create, create_queue, create_vm,
+    create_vm_with_bind_queue, created_vm, destroy_queue, exec, fence, session_on_node,
 };
 use crate::fake::{FIRST_HANDLE, FakeNode, HostRange, mmap_offset};
 use zerocopy::IntoBytes;
@@ -46,12 +43,8 @@ fn session_on(version: u16) -> (Arc<FakeNode>, LocalSession, Receiver<SessionEve
 
 fn session() -> (Arc<FakeNode>, LocalSession, u32) {
     let (node, mut session, _) = session_on(20);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     (node, session, vm)
-}
-
-fn vm_id(vm: u32) -> SessionVm {
-    SessionVm::Created(VmId(NonZeroU32::new(vm).unwrap()))
 }
 
 fn page_len() -> usize {
@@ -74,7 +67,7 @@ fn run(memory: &Arc<MmapRegion>, first: usize, pages: usize, addr: u64) -> Memor
 
 fn bind(session: &mut LocalSession, vm: u32, runs: Vec<MemoryRun>) -> Result<(), MemoryError> {
     let bind = MemoryBind {
-        vm: vm_id(vm),
+        vm: created_vm(vm),
         runs,
         access: GpuAccess::ReadWrite,
     };
@@ -82,7 +75,7 @@ fn bind(session: &mut LocalSession, vm: u32, runs: Vec<MemoryRun>) -> Result<(),
 }
 
 fn unbind(session: &mut LocalSession, vm: u32, addr: u64, len: u64) -> Result<(), MemoryError> {
-    session.unbind(vm_id(vm), addr, len)
+    session.unbind(created_vm(vm), addr, len)
 }
 
 fn map_rw(run: MemoryRun) -> MemoryChange {
@@ -146,10 +139,11 @@ fn bind_changes(
     }
     session.bind_call(BindCall {
         nr: VM_BIND,
-        vm: vm_id(vm),
+        vm: created_vm(vm),
         changes,
         args: bind.as_bytes(),
         segments: &segments,
+        max_return_segments: u32::MAX,
     })
 }
 
@@ -208,7 +202,7 @@ fn a_bind_over_a_bound_range_takes_the_place_of_its_memory() {
     bind(&mut session, vm, vec![run(&old, 0, 3, ADDR)]).unwrap();
     let page = page_size().get();
     let read = MemoryBind {
-        vm: vm_id(vm),
+        vm: created_vm(vm),
         runs: vec![run(&new, 0, 1, ADDR + page)],
         access: GpuAccess::Read,
     };
@@ -287,7 +281,7 @@ fn a_run_that_cannot_be_mapped_fails_the_bind_before_the_kernel_sees_it() {
     }
     assert_eq!(
         bind(&mut session, vm + 1, vec![good()]),
-        Err(MemoryError::UnknownVm(vm_id(vm + 1)))
+        Err(MemoryError::UnknownVm(created_vm(vm + 1)))
     );
     assert_eq!(node.state().host_ranges(vm), []);
     assert_eq!(Arc::strong_count(&memory), 1);
@@ -370,7 +364,7 @@ fn the_memory_of_a_vm_goes_with_the_vm_and_the_rest_with_the_session() {
     assert_eq!(Arc::strong_count(&memory), 2);
     assert_eq!(
         bind(&mut session, first, vec![run(&memory, 0, 1, ADDR)]),
-        Err(MemoryError::UnknownVm(vm_id(first)))
+        Err(MemoryError::UnknownVm(created_vm(first)))
     );
     drop(session);
     assert_eq!(node.state().host_ranges(second), [], "the session unbinds");
@@ -469,7 +463,7 @@ fn a_device_that_refuses_the_query_of_what_it_is_binds_no_memory() {
 fn an_unbind_and_session_drop_on_a_device_without_gt_list_query_succeed_without_querying() {
     let memory = memory(1, READ_WRITE);
     let (node, mut session, events) = super::session_with_events();
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let page = page_size().get();
 
     assert_ran(bind_call(
@@ -585,10 +579,11 @@ fn a_bind_call_runs_as_the_ioctl_that_it_names() {
     let nr = WAIT_USER_FENCE;
     let call = BindCall {
         nr,
-        vm: vm_id(vm),
+        vm: created_vm(vm),
         changes: Vec::new(),
         args: &[],
         segments: &[],
+        max_return_segments: u32::MAX,
     };
     let unregistered = |error: CallError| match error {
         CallError::Denied(denied) => {
@@ -768,17 +763,18 @@ fn bind_call_on_queue_deferred(
     }
     session.bind_call_deferred(BindCall {
         nr: VM_BIND,
-        vm: vm_id(vm),
+        vm: created_vm(vm),
         changes,
         args: bind.as_bytes(),
         segments: &segments,
+        max_return_segments: u32::MAX,
     })
 }
 
 #[test]
 fn async_guest_ram_unmap_retains_region_until_fence_signalled() {
     let (node, mut session, events) = session_on(20);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let region = memory(1, READ_WRITE);
     let page = page_size().get();
 
@@ -828,7 +824,7 @@ fn async_guest_ram_unmap_retains_region_until_fence_signalled() {
 fn drain_binds_waits_on_retained_async_unmaps() {
     let page = page_size().get();
     let (node, mut session, events) = session_on(20);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let region = memory(1, READ_WRITE);
     assert_ran(bind_call(
         &mut session,
@@ -869,7 +865,7 @@ fn drain_binds_waits_on_retained_async_unmaps() {
 fn vm_destroy_waits_on_retained_async_unmaps() {
     let page = page_size().get();
     let (node, mut session, events) = session_on(20);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let region = memory(1, READ_WRITE);
     assert_ran(bind_call(
         &mut session,
@@ -955,7 +951,7 @@ fn failed_timeline_wait_during_drain_leaks_retained_regions_and_loses_session() 
     // Failure in drain_binds().
     {
         let (node, mut session, _events) = session_on(20);
-        let vm = create_vm(&mut session, 0);
+        let vm = create_vm_with_bind_queue(&mut session);
         let region = memory(1, READ_WRITE);
         assert_ran(bind_call(
             &mut session,
@@ -988,7 +984,7 @@ fn failed_timeline_wait_during_drain_leaks_retained_regions_and_loses_session() 
     // Failure during VM_DESTROY.
     {
         let (node, mut session, _events) = session_on(20);
-        let vm = create_vm(&mut session, 0);
+        let vm = create_vm_with_bind_queue(&mut session);
         let region = memory(1, READ_WRITE);
         assert_ran(bind_call(
             &mut session,
@@ -1027,7 +1023,7 @@ fn failed_timeline_wait_during_drain_leaks_retained_regions_and_loses_session() 
 fn async_syncobj_mixed_binds_retain_added_and_removed_in_timeline_order() {
     let page = page_size().get();
     let (node, mut session, events) = session_on(20);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let first = memory(1, READ_WRITE);
     let second = memory(1, READ_WRITE);
 
@@ -1219,7 +1215,7 @@ fn banned_user_bind_queue_with_retained_regions_leaks_and_loses_session() {
 #[test]
 fn register_eventfd_failure_leaks_both_added_and_removed_regions_and_loses_session() {
     let (node, mut session, events) = session_on(20);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let old = memory(1, READ_WRITE);
     let new = memory(1, READ_WRITE);
     let page = page_size().get();
@@ -1259,7 +1255,7 @@ fn register_eventfd_failure_leaks_both_added_and_removed_regions_and_loses_sessi
 #[test]
 fn dropping_unlost_session_waits_for_retained_async_bind_before_releasing_region() {
     let (node, mut session, _events) = session_on(20);
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let region = memory(1, READ_WRITE);
 
     assert_ran(bind_call(

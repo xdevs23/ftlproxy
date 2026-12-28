@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use self::check::Expect;
 use self::device::{presented_device, transport_device};
-use self::drm::{drm_ioctls, syncobj};
+use self::drm::{caller_sized_ioctl, drm_ioctls, syncobj};
 use self::failure::StepFailure;
 use self::kmsg::{Kmsg, Reading};
 use crate::{Action, Identity, Run, Step, Values, command};
@@ -50,6 +50,7 @@ pub enum Evidence {
     Run(Captured),
     Syncobj { handle: u32 },
     DrmIoctls(Vec<IoctlResult>),
+    CallerSizedIoctl { errno: Option<i32>, after: Vec<u8> },
     TransportDevice { functions: Vec<String> },
     PresentedDevice { function: String },
 }
@@ -96,6 +97,7 @@ pub fn run(step: &Step, identity: Option<&Identity>, values: &mut Values) -> Out
         Action::Run(run) => run_command(run, identity),
         Action::Syncobj(node) => into_step_failures(syncobj(node)),
         Action::DrmIoctls(expected) => into_step_failures(drm_ioctls(expected)),
+        Action::CallerSizedIoctl(expected) => into_step_failures(caller_sized_ioctl(expected)),
         Action::TransportDevice => into_step_failures(transport_device(values)),
         Action::PresentedDevice => into_step_failures(presented_device(values)),
         Action::ReleaseHello => (Evidence::None, Vec::new()),

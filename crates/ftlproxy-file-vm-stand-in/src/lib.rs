@@ -8,6 +8,9 @@
 //! the forwarder refuses the calls of a driver whose walks name a VM that its files do not have.
 //! [`uapi`] has its argument structs and commands.
 
+use core::iter;
+
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::driver::{Create, Driver, DriverState, GuestServices, Rewrite};
 use ftlproxy_core::drm::GemClose;
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
@@ -19,12 +22,14 @@ use ftlproxy_wire::session::ObjectId;
 use zerocopy::IntoBytes;
 
 use uapi::{
-    GemCreate, IOCTL_GEM_CREATE, IOCTL_POINTER_TREE, IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY,
-    IOCTL_RECORD_SUBMIT, IOCTL_SUBMIT, IOCTL_UNION_OP, IOCTL_VA,
+    GemCreate, IOCTL_ASYNC_VA, IOCTL_GEM_CREATE, IOCTL_GEM_INFO, IOCTL_MESSAGE, IOCTL_POINTER_TREE,
+    IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_QUEUE_WITH_OBJECT_CREATE, IOCTL_RECORD_SUBMIT,
+    IOCTL_SPLIT_SUBMIT, IOCTL_SUBMIT, IOCTL_UNION_OP, IOCTL_VA,
 };
 use walks::{
-    GemCreateWalk, PointerTreeWalk, QueueCreateWalk, QueueDestroyWalk, RecordSubmitWalk,
-    SubmitWalk, UnionOpWalk, VaWalk,
+    AsyncVaWalk, GemCreateWalk, GemInfoWalk, MessageWalk, PointerTreeWalk, QueueCreateWalk,
+    QueueDestroyWalk, QueueWithObjectCreateWalk, RecordSubmitWalk, SplitSubmitWalk, SubmitWalk,
+    UnionOpWalk, VaWalk,
 };
 
 pub use walks::{Refusal, SubmitRecords, SyncWalk};
@@ -49,38 +54,50 @@ impl StandIn {
     }
 }
 
-const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; 8] = ftlproxy_uapi::index_ioctls(&[
-    ftlproxy_uapi::Ioctl::new(IOCTL_GEM_CREATE, c"GEM_CREATE"),
-    ftlproxy_uapi::Ioctl::new(IOCTL_QUEUE_CREATE, c"QUEUE_CREATE"),
-    ftlproxy_uapi::Ioctl::new(IOCTL_QUEUE_DESTROY, c"QUEUE_DESTROY"),
-    ftlproxy_uapi::Ioctl::new(IOCTL_VA, c"VA"),
-    ftlproxy_uapi::Ioctl::new(IOCTL_SUBMIT, c"SUBMIT"),
-    ftlproxy_uapi::Ioctl::new(IOCTL_UNION_OP, c"UNION_OP"),
-    ftlproxy_uapi::Ioctl::new(IOCTL_POINTER_TREE, c"POINTER_TREE"),
-    ftlproxy_uapi::Ioctl::new(IOCTL_RECORD_SUBMIT, c"RECORD_SUBMIT"),
-]);
+/// Defines `COMMANDS`, the table of the ioctls of the driver with their names, and
+/// `driver_ioctls`, the same ioctls with their walks, from one list.
+macro_rules! define_driver_ioctls {
+    ($(Ioctl::$constructor:ident::<$walk:ty, $cmd:ident>() as $name:literal),* $(,)?) => {
+        const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; [$($name),*].len()] =
+            ftlproxy_uapi::index_ioctls(&[$(ftlproxy_uapi::Ioctl::new($cmd, $name)),*]);
+
+        fn driver_ioctls<V: Visitor>() -> impl Iterator<Item = Ioctl<V>> {
+            [$(Ioctl::$constructor::<$walk, $cmd>()),*].into_iter()
+        }
+    };
+}
+
+define_driver_ioctls! {
+    Ioctl::new::<GemCreateWalk, IOCTL_GEM_CREATE>() as c"GEM_CREATE",
+    Ioctl::new::<QueueCreateWalk, IOCTL_QUEUE_CREATE>() as c"QUEUE_CREATE",
+    Ioctl::new::<QueueDestroyWalk, IOCTL_QUEUE_DESTROY>() as c"QUEUE_DESTROY",
+    Ioctl::new::<VaWalk, IOCTL_VA>() as c"VA",
+    Ioctl::new::<SubmitWalk, IOCTL_SUBMIT>() as c"SUBMIT",
+    Ioctl::new::<UnionOpWalk, IOCTL_UNION_OP>() as c"UNION_OP",
+    Ioctl::new::<PointerTreeWalk, IOCTL_POINTER_TREE>() as c"POINTER_TREE",
+    Ioctl::new::<RecordSubmitWalk, IOCTL_RECORD_SUBMIT>() as c"RECORD_SUBMIT",
+    Ioctl::caller_sized::<MessageWalk, IOCTL_MESSAGE>() as c"MESSAGE",
+    Ioctl::new::<SplitSubmitWalk, IOCTL_SPLIT_SUBMIT>() as c"SPLIT_SUBMIT",
+    Ioctl::new::<AsyncVaWalk, IOCTL_ASYNC_VA>() as c"ASYNC_VA",
+    Ioctl::new::<GemInfoWalk, IOCTL_GEM_INFO>() as c"GEM_INFO",
+    Ioctl::new::<QueueWithObjectCreateWalk, IOCTL_QUEUE_WITH_OBJECT_CREATE>()
+        as c"QUEUE_WITH_OBJECT_CREATE",
+}
 
 impl Registry for StandIn {
     fn ioctl<V: Visitor>(&self, nr: u32) -> Option<Ioctl<V>> {
-        [
-            Ioctl::new::<GemCreateWalk, IOCTL_GEM_CREATE>(),
-            Ioctl::new::<GemClose, DRM_IOCTL_GEM_CLOSE>(),
-            Ioctl::new::<QueueCreateWalk, IOCTL_QUEUE_CREATE>(),
-            Ioctl::new::<QueueDestroyWalk, IOCTL_QUEUE_DESTROY>(),
-            Ioctl::new::<VaWalk, IOCTL_VA>(),
-            Ioctl::new::<SubmitWalk, IOCTL_SUBMIT>(),
-            Ioctl::new::<UnionOpWalk, IOCTL_UNION_OP>(),
-            Ioctl::new::<PointerTreeWalk, IOCTL_POINTER_TREE>(),
-            Ioctl::new::<RecordSubmitWalk, IOCTL_RECORD_SUBMIT>(),
-        ]
-        .into_iter()
-        .find(|ioctl| ioctl.nr() == nr)
+        let gem_close = Ioctl::new::<GemClose, DRM_IOCTL_GEM_CLOSE>();
+        iter::once(gem_close)
+            .chain(driver_ioctls())
+            .find(|ioctl| ioctl.nr() == nr)
     }
 
     fn file_vm(&self) -> Option<Completion> {
         self.file_vm
     }
 }
+
+impl FileRegistry for StandIn {}
 
 impl Policy for StandIn {
     fn check_use(&self, _: &dyn Feature) -> Result<(), UseDenied> {

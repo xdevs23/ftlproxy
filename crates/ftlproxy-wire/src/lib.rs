@@ -13,9 +13,11 @@ use core::ffi::CStr;
 use core::fmt;
 use core::num::NonZeroU32;
 use core::ops::DerefMut;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use ftlproxy_uapi::linux;
 
+mod character_minors;
 mod control;
 mod frame;
 mod message;
@@ -23,10 +25,12 @@ pub mod pages;
 mod pci;
 pub mod segment;
 pub mod session;
+mod session_file;
 pub mod span;
 #[cfg(test)]
 mod tests;
 
+pub use character_minors::CharacterMinors;
 pub use control::{
     ClientToken, ControlReply, ControlRequest, EXECUTOR_PROTOCOL_VERSION, Health, Status,
 };
@@ -34,13 +38,14 @@ pub use frame::{HEADER_LEN, frame_len, frame_request};
 pub use ftlproxy_display_uapi::DisplayToken;
 pub use message::{
     CANCEL_WATCH_LEN, Call, Called, DeviceIdentity, DrmVersion, EVENT_LEN, Event, HELLO_REPLY_LEN,
-    HOLD_ACK_LEN, Identity, Loss, OBJECT_REQUEST_LEN, REPLY_LEN, Reply, Request, SHARE_REQUEST_LEN,
-    SessionObject, call_len, called_len,
+    HOLD_ACK_LEN, Identity, Loss, MAP_FILE_LEN, OBJECT_REQUEST_LEN, REPLY_LEN, Reply, Request,
+    SHARE_REQUEST_LEN, SessionObject, UNMAP_FILE_LEN, call_len, called_len, max_called_segments,
 };
 pub use pci::{PCI_CONFIG_HEADER_LEN, PciConfigHeader};
+pub use session_file::SessionFile;
 
 /// The version of the guest protocol. Both ends of a link must use the same one.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The id of the only shared memory region of the transport device.
 pub const SHM_ID: u8 = 0;
@@ -93,9 +98,30 @@ impl Queue {
     }
 }
 
-/// A session: the host counterpart of one open guest DRM file.
+/// A session: the host counterpart of one open guest file of a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub u32);
+
+/// The file descriptor -1, which names no open file. A call that names the file of a session by
+/// its id names no session with it, so no session has it as its id.
+pub const NO_FILE: u32 = u32::MAX;
+
+/// The ids that a device or an executor hands its sessions, from 1 up, each once and none of them
+/// [`NO_FILE`].
+#[derive(Debug, Default)]
+pub struct SessionIds(AtomicU32);
+
+impl SessionIds {
+    /// The id of a new session, or `None` once every id is taken.
+    pub fn next(&self) -> Option<SessionId> {
+        let after = |last: u32| last.checked_add(1).filter(|&next| next != NO_FILE);
+        let last = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, after)
+            .ok()?;
+        after(last).map(SessionId)
+    }
+}
 
 /// A share of a host object between the sessions of the device, by the id that the guest chose
 /// for it. An id names one share of the device at a time.
@@ -146,6 +172,8 @@ impl Errno {
     pub const EINVAL: Errno = Errno::known(linux::EINVAL);
     /// No space left on device: a configured limit on resources was reached.
     pub const ENOSPC: Errno = Errno::known(linux::ENOSPC);
+    /// Function not implemented.
+    pub const ENOSYS: Errno = Errno::known(linux::ENOSYS);
     /// Operation not supported.
     pub const EOPNOTSUPP: Errno = Errno::known(linux::EOPNOTSUPP);
     /// Operation canceled.

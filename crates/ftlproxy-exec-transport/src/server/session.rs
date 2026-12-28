@@ -6,26 +6,33 @@ use std::sync::Arc;
 use ftlproxy_executor::{CallError, Events, Session};
 use ftlproxy_log::Event;
 use ftlproxy_wire::session::{FromHost, SessionReply, SessionRequest};
-use ftlproxy_wire::{Errno, Reply, RequestId};
+use ftlproxy_wire::{Errno, Reply, RequestId, SessionFile};
 
 use super::{Shared, answer, blocking, invalid, next_frame, writer_ended};
 use crate::clients::Client;
 use crate::shutdown::ShutdownRequests;
 use crate::stream::{Frames, Reading, WriterEnded};
 
+/// A session stream whose opening frame named a known client.
+pub(super) struct Opening {
+    pub(super) id: RequestId,
+    pub(super) client: Arc<Client>,
+    pub(super) file: SessionFile,
+}
+
 pub(super) async fn serve(
     shared: &Arc<Shared>,
     mut reading: Reading,
     frames: &Frames,
-    id: RequestId,
-    client: Arc<Client>,
+    Opening { id, client, file }: Opening,
     peer: &str,
     stopping: &ShutdownRequests,
 ) -> io::Result<()> {
     let open = shared.sessions.open();
     let events = events_to(frames.clone());
     let executor = shared.executor.clone();
-    let session = match blocking(move || executor.open(events)).await? {
+    let group = client.group();
+    let session = match blocking(move || executor.open(group, events, file)).await? {
         Ok(session) => session,
         Err(errno) => return answer::<&[u8]>(frames, id, Err(errno)).await,
     };

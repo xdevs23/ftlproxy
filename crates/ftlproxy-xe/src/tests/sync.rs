@@ -82,12 +82,12 @@ fn sync_entries_say_what_they_wait_for_and_signal() {
 
 #[test]
 fn the_signals_of_a_host_walk_as_signals() {
-    let timeline = Sync::signal(Signal::Timeline {
+    let timeline = Sync::signal_entry(Signal::Timeline {
         handle: 6,
         point: 41,
     });
     assert!(walked::<Sync>(timeline).contains(&Seen::Syncobj(6, Some(41), SyncUse::Signal)));
-    let fence = Sync::signal(Signal::UserFence {
+    let fence = Sync::signal_entry(Signal::UserFence {
         addr: 0x7f00_0000,
         value: 1,
     });

@@ -9,13 +9,14 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use ftlproxy_backend::Immediate;
 use ftlproxy_backend_test_support::identity;
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::drm::{GEM_CLOSE, close_object};
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
 use ftlproxy_core::walk::{Completion, Feature, Ioctl, Name, Operation, Registry, Visitor, Walk};
 use ftlproxy_executor::{
     BindCall, CallError, CallOutcome, CancelFlag, DisplayFiles, Events, Executor, InProcess,
     InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile,
-    ObjectFileError, PendingCall, Session,
+    ObjectFileError, PendingCall, Session, SessionGroup,
 };
 use ftlproxy_host_driver::page_size;
 use ftlproxy_log::{Cause, Event as LogEvent, Log};
@@ -33,7 +34,7 @@ use ftlproxy_wire::session::{
 };
 use ftlproxy_wire::{
     Call, Called, DeviceIdentity, Errno, Event, Health, Loss, PROTOCOL_VERSION, Reply, Request,
-    RequestId, SessionId, SessionObject,
+    RequestId, SessionFile, SessionId, SessionObject,
 };
 use ftlproxy_xe::nr::{
     DEVICE_QUERY, EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, EXEC_QUEUE_GET_PROPERTY, GEM_CREATE,
@@ -117,6 +118,8 @@ impl Registry for TestVendor {
         self.0.operation(nr, args)
     }
 }
+
+impl FileRegistry for TestVendor {}
 
 impl Policy for TestVendor {
     fn check_use(&self, used: &dyn Feature) -> Result<(), UseDenied> {
@@ -238,7 +241,7 @@ impl Executor for ConcurrentExecutor {
         Ok(identity())
     }
 
-    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(&self, _: SessionGroup, _: Events, _: SessionFile) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(self.open_inner()))
     }
 
@@ -260,7 +263,12 @@ impl Executor for ConcurrentExecutor {
 }
 
 impl InProcessExecutor for ConcurrentExecutor {
-    fn open_in_process(&self, _: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        _: SessionGroup,
+        _: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
         Ok(Box::new(self.open_inner()))
     }
 }
@@ -299,7 +307,6 @@ impl ConcurrentSession {
                 },
                 fence: None,
                 banned_queue: None,
-                bind_queue: None,
             })
         };
         match behavior {
@@ -379,10 +386,16 @@ impl Session for ConcurrentSession {
     }
 
     fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
-        let SessionRequest::Call { nr, args, segments } = request else {
+        let SessionRequest::Call {
+            nr,
+            args,
+            segments,
+            max_return_segments,
+        } = request
+        else {
             return Ok(SessionReply::Done);
         };
-        match self.call_deferred(nr, args, segments)? {
+        match self.call_deferred_bounded(nr, args, segments, max_return_segments)? {
             CallOutcome::Ready(executed) => Ok(SessionReply::Executed(executed)),
             CallOutcome::DeferredBind { executed, bind } => {
                 bind.wait().map_err(|_| CallError::Lost)?;
@@ -394,7 +407,13 @@ impl Session for ConcurrentSession {
         }
     }
 
-    fn call_deferred(&mut self, nr: u32, args: &[u8], _: &[u8]) -> Result<CallOutcome, CallError> {
+    fn call_deferred_bounded(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        _: &[u8],
+        _: u32,
+    ) -> Result<CallOutcome, CallError> {
         let mut out = args.to_vec();
         let mut fence = None;
         match nr {
@@ -450,7 +469,6 @@ impl Session for ConcurrentSession {
             },
             fence,
             banned_queue: None,
-            bind_queue: None,
         }))
     }
 

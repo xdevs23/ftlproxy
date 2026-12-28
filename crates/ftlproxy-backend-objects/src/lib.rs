@@ -14,6 +14,7 @@ use ftlproxy_wire::session::ObjectId;
 
 pub use bind::{Bind, BindContext, Rewritten};
 pub use call::CallRefs;
+pub use executor_sessions::{ExecutorSessions, Listed};
 pub use failure::{Failure, MapRefusal};
 pub use forward::{CallArgs, DrainTarget, Forwarded};
 pub use guest::{Guest, HoldTimes};
@@ -26,9 +27,11 @@ mod bind;
 mod call;
 mod completions;
 mod events;
+mod executor_sessions;
 mod failure;
 mod forward;
 mod guest;
+mod guest_names;
 mod guest_watches;
 mod region;
 mod session;
@@ -43,6 +46,13 @@ pub struct ObjectsConfig {
     pub bind: Option<Arc<dyn Bind>>,
 }
 
+/// What a session of a device has to do with the other sessions of the device: the shares of their
+/// objects, and its place on the list of their executor sessions.
+pub struct SessionPeers {
+    pub shares: Arc<Shares>,
+    pub listed: Listed,
+}
+
 pub struct Objects<R, S: SessionOps + ?Sized = dyn Session> {
     registry: R,
     residency: Arc<dyn Residency>,
@@ -50,7 +60,9 @@ pub struct Objects<R, S: SessionOps + ?Sized = dyn Session> {
     region: Option<SessionRegion>,
     guest: Box<dyn Guest>,
     shares: Arc<Shares>,
+    listed: Listed,
     residents: HashMap<ObjectId, Box<dyn Resident>>,
+    file_mapped: bool,
     synced: usize,
     needs_session_events: Arc<AtomicBool>,
     next_object: u32,
@@ -66,7 +78,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         bind: Option<Arc<dyn Bind>>,
         region: Option<SessionRegion>,
         guest: Box<dyn Guest>,
-        shares: Arc<Shares>,
+        SessionPeers { shares, listed }: SessionPeers,
         needs_session_events: Arc<AtomicBool>,
     ) -> Objects<R, S> {
         needs_session_events.store(false, Ordering::Release);
@@ -77,7 +89,9 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             region,
             guest,
             shares,
+            listed,
             residents: HashMap::new(),
+            file_mapped: false,
             synced: 0,
             needs_session_events,
             next_object: u32::MAX,
@@ -105,5 +119,6 @@ impl<R, S: SessionOps + ?Sized> Drop for Objects<R, S> {
                 region.unmap(object);
             }
         }
+        self.unmap_file();
     }
 }

@@ -70,7 +70,19 @@ pub enum Name {
         /// The error number for a queue that the caller lacks.
         unknown: Errno,
     },
+    /// An open file of a character device of the vendor for the GPU, by the file descriptor of the
+    /// caller. The guest sends the session of the file in its place, and the host the descriptor
+    /// of the host file of that session. A descriptor of any other file crosses as [`NO_FILE`].
+    CharacterFile,
+    /// A GPU of the host, by the id that its driver gives it. A call names only the GPU of the
+    /// device: the host writes `absent` in place of any other, which the caller reads back.
+    Gpu {
+        /// The id that names no GPU.
+        absent: u32,
+    },
 }
+
+pub use ftlproxy_wire::NO_FILE;
 
 /// Where the forwarder stores the pages of a buffer object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

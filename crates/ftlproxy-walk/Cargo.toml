@@ -16,4 +16,5 @@ ftlproxy-core.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
+ftlproxy-wire.workspace = true
 ftlproxy-uapi.workspace = true

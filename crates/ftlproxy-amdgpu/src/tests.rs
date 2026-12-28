@@ -9,8 +9,8 @@ use ftlproxy_core::driver::{Condition, Driver, DriverState, GuestServices, Rewri
 use ftlproxy_core::rewrite::{ClockId, Malformed, SystemMemory};
 use ftlproxy_core::walk::{
     Backing, Binding, BoundObject, Completion, Dir, DriverQueueState, Feature, Field, Link, Name,
-    Queue, RecordList, Residence, Rule, Signal, SubmittedWork, SyncUse, Syncs, Visitor, VmRef,
-    Walk,
+    Queue, RecordList, Residence, Rule, Signal, SignalSyncs, SubmittedWork, SyncArray, SyncUse,
+    Visitor, VmRef, WaitSyncs, Walk,
 };
 use ftlproxy_core::{DrmName, EngineClass};
 use ftlproxy_uapi::drm::{DRM_IOCTL_GEM_CLOSE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT};
@@ -120,7 +120,20 @@ impl Visitor for Trace {
         Ok(())
     }
 
-    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Stop> {
+    fn syncs<S: WaitSyncs + SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), Stop> {
         Ok(())
     }
 
@@ -193,7 +206,9 @@ fn walk_ioctl(nr: u32, args: &mut [u8]) -> Result<Trace, Stop> {
 fn walk_ioctl_with(nr: u32, args: &mut [u8], mut trace: Trace) -> Result<Trace, Stop> {
     let ioctl = ftlproxy_core::walk::Registry::ioctl::<Trace>(&Amdgpu, nr).unwrap();
     ioctl.walk(args, &mut trace).map_err(|error| match error {
-        ftlproxy_core::walk::WalkError::Size { .. } => panic!("size mismatch"),
+        ftlproxy_core::walk::WalkError::Length(_) | ftlproxy_core::walk::WalkError::Size { .. } => {
+            panic!("size mismatch")
+        }
         ftlproxy_core::walk::WalkError::Visitor(stop) => stop,
     })?;
     Ok(trace)
@@ -763,7 +778,19 @@ impl Visitor for InlineTrace<'_> {
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Stop> {
         Ok(())
     }
-    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Stop> {
+    fn syncs<S: WaitSyncs + SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), Stop> {
+        Ok(())
+    }
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), Stop> {
         Ok(())
     }
     fn record_list<R: RecordList>(

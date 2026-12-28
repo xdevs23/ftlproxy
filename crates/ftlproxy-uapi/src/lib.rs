@@ -84,25 +84,41 @@ pub const fn index_ioctls<const N: usize>(entries: &[Ioctl]) -> [Option<Ioctl>; 
     let mut table = [None; N];
     let mut index = 0;
     while index < entries.len() {
-        let ioctl = entries[index];
-        assert!(
-            ioctl.nr >= drm::DRM_COMMAND_BASE,
-            "an ioctl number below DRM_COMMAND_BASE"
-        );
-        assert!(
-            ioctl.nr < drm::DRM_COMMAND_END,
-            "an ioctl number at or above DRM_COMMAND_END"
-        );
-        let slot = (ioctl.nr - drm::DRM_COMMAND_BASE) as usize;
-        assert!(slot < N, "an ioctl number beyond the end of the table");
-        assert!(table[slot].is_none(), "two ioctls with the same number");
-        table[slot] = Some(ioctl);
+        table = with_ioctl(table, entries[index]);
         index += 1;
     }
     assert!(
         N == 0 || table[N - 1].is_some(),
         "an ioctl table with trailing empty slots"
     );
+    table
+}
+
+/// `table` with `ioctl` added at index `ioctl.nr - DRM_COMMAND_BASE`, such as an ioctl that the
+/// header of its driver numbers but defines no command for.
+///
+/// # Panics
+///
+/// Panics if `ioctl` has a number below `DRM_COMMAND_BASE`, at or above `DRM_COMMAND_END`, or
+/// beyond `DRM_COMMAND_BASE + N`, or if `table` has an ioctl with that number.
+#[must_use]
+pub const fn with_ioctl<const N: usize>(
+    table: [Option<Ioctl>; N],
+    ioctl: Ioctl,
+) -> [Option<Ioctl>; N] {
+    assert!(
+        ioctl.nr >= drm::DRM_COMMAND_BASE,
+        "an ioctl number below DRM_COMMAND_BASE"
+    );
+    assert!(
+        ioctl.nr < drm::DRM_COMMAND_END,
+        "an ioctl number at or above DRM_COMMAND_END"
+    );
+    let slot = (ioctl.nr - drm::DRM_COMMAND_BASE) as usize;
+    assert!(slot < N, "an ioctl number beyond the end of the table");
+    assert!(table[slot].is_none(), "two ioctls with the same number");
+    let mut table = table;
+    table[slot] = Some(ioctl);
     table
 }
 
@@ -207,10 +223,33 @@ pub const fn ioc_nr(cmd: u32) -> u32 {
     (cmd >> drm::_IOC_NRSHIFT) & drm::_IOC_NRMASK
 }
 
+/// The type field of an ioctl command, as `_IOC_TYPE` reads it.
+#[must_use]
+pub const fn ioc_type(cmd: u32) -> u32 {
+    (cmd >> drm::_IOC_TYPESHIFT) & drm::_IOC_TYPEMASK
+}
+
 /// The argument size field of an ioctl command, as `_IOC_SIZE` reads it.
 #[must_use]
 pub const fn ioc_size(cmd: u32) -> usize {
     ((cmd >> drm::_IOC_SIZESHIFT) & drm::_IOC_SIZEMASK) as usize
+}
+
+/// Whether the callee of an ioctl command writes the argument bytes back to the caller, as the
+/// `_IOC_READ` bit of `_IOC_DIR` tells.
+#[must_use]
+pub const fn ioc_returns(cmd: u32) -> bool {
+    (cmd >> drm::_IOC_DIRSHIFT) & drm::_IOC_DIRMASK & drm::_IOC_READ != 0
+}
+
+/// The command `cmd` with the argument size `size`, or `None` for a size above `_IOC_SIZEMASK`.
+#[must_use]
+pub fn ioc_resized(cmd: u32, size: usize) -> Option<u32> {
+    let size = u32::try_from(size)
+        .ok()
+        .filter(|size| *size <= drm::_IOC_SIZEMASK)?;
+    let field = drm::_IOC_SIZEMASK << drm::_IOC_SIZESHIFT;
+    Some((cmd & !field) | (size << drm::_IOC_SIZESHIFT))
 }
 
 #[cfg(test)]
@@ -218,7 +257,7 @@ mod tests {
     use super::{
         Ioctl, MAX_COMMANDS, assert_indexed_table,
         drm::{DRM_COMMAND_BASE, DRM_COMMAND_END},
-        index_ioctls, is_indexed, narrow, narrow_u32, narrow_usize,
+        index_ioctls, is_indexed, narrow, narrow_u32, narrow_usize, with_ioctl,
     };
 
     const fn ioctl_at(nr: u32) -> Ioctl {
@@ -297,6 +336,42 @@ mod tests {
     }
 
     #[test]
+    fn an_added_ioctl_takes_its_empty_slot_and_leaves_the_others() {
+        let added = with_ioctl(SPARSE, ioctl_at(DRM_COMMAND_BASE + 2));
+        assert_eq!(
+            added,
+            [
+                Some(ioctl_at(DRM_COMMAND_BASE)),
+                Some(ioctl_at(DRM_COMMAND_BASE + 1)),
+                Some(ioctl_at(DRM_COMMAND_BASE + 2)),
+                Some(ioctl_at(DRM_COMMAND_BASE + 3)),
+            ]
+        );
+        assert_indexed_table(&added);
+    }
+
+    #[test]
+    #[should_panic(expected = "same number")]
+    fn an_added_ioctl_with_the_number_of_a_listed_one_is_refused() {
+        let table = with_ioctl(SPARSE, ioctl_at(DRM_COMMAND_BASE + 1));
+        panic!("expected panic, got {table:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "beyond the end of the table")]
+    fn an_added_ioctl_beyond_the_table_length_is_refused() {
+        let table = with_ioctl(SPARSE, ioctl_at(DRM_COMMAND_BASE + 4));
+        panic!("expected panic, got {table:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "below DRM_COMMAND_BASE")]
+    fn an_added_ioctl_below_command_base_is_refused() {
+        let table = with_ioctl(SPARSE, ioctl_at(DRM_COMMAND_BASE - 1));
+        panic!("expected panic, got {table:?}");
+    }
+
+    #[test]
     #[should_panic(expected = "not indexed")]
     fn a_table_with_a_misplaced_entry_is_not_indexed() {
         assert_indexed_table(&[Some(ioctl_at(DRM_COMMAND_BASE + 1))]);
@@ -333,7 +408,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "a constant beyond 16 bits")]
     fn a_constant_beyond_16_bits_does_not_narrow() {
-        let _unreachable = narrow(0x1_0000);
+        let narrowed = narrow(0x1_0000);
+        panic!("expected panic, got {narrowed}");
     }
 
     #[test]
@@ -345,7 +421,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "a constant beyond 32 bits")]
     fn a_constant_beyond_32_bits_does_not_narrow() {
-        let _unreachable = narrow_u32(0x1_0000_0000);
+        let narrowed = narrow_u32(0x1_0000_0000);
+        panic!("expected panic, got {narrowed}");
     }
 
     #[test]
@@ -362,5 +439,31 @@ mod tests {
 
         let gem_close = iow::<drm::DrmGemClose>(b'd', 0x09);
         assert_eq!(gem_close, drm::DRM_IOCTL_GEM_CLOSE);
+    }
+
+    #[test]
+    fn only_a_command_that_reads_the_argument_bytes_returns_them() {
+        use super::{drm, ioc_returns};
+
+        assert!(ioc_returns(drm::DRM_IOCTL_PRIME_HANDLE_TO_FD));
+        assert!(!ioc_returns(drm::DRM_IOCTL_GEM_CLOSE));
+    }
+
+    #[test]
+    fn ioc_resized_changes_only_the_size_field_and_returns_none_above_ioc_sizemask() {
+        use super::{drm, ioc_resized, ioc_size, iowr};
+
+        let prime = iowr::<drm::DrmPrimeHandle>(b'd', 0x2d);
+        let size_field = drm::_IOC_SIZEMASK << drm::_IOC_SIZESHIFT;
+        let largest_size = drm::_IOC_SIZEMASK as usize;
+        for size in [0, 100, largest_size] {
+            let resized = ioc_resized(prime, size);
+            assert_eq!(resized.map(ioc_size), Some(size));
+            assert_eq!(
+                resized.map(|cmd| cmd & !size_field),
+                Some(prime & !size_field)
+            );
+        }
+        assert_eq!(ioc_resized(prime, largest_size + 1), None);
     }
 }

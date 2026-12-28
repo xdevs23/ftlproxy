@@ -79,12 +79,12 @@ enum Outcome {
     NoData,
 }
 
-pub(crate) fn report(calls: &[Recorded]) -> Value {
+pub(crate) fn report(calls: &[Recorded]) -> Result<Value, serde_json::Error> {
     let mut report = Report::default();
     for call in calls.iter().filter(|call| call.nr == DEVICE_QUERY) {
         record(&mut report, call);
     }
-    serde_json::to_value(report).expect("the reports of the queries are keyed by their names")
+    serde_json::to_value(report)
 }
 
 fn record(report: &mut Report, call: &Recorded) {

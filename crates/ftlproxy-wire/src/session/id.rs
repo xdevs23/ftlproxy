@@ -117,6 +117,19 @@ impl VmId {
     }
 }
 
+impl SessionVm {
+    pub(crate) fn raw(self) -> u32 {
+        match self {
+            SessionVm::Created(vm) => vm.get(),
+            SessionVm::OfFile => 0,
+        }
+    }
+
+    pub(crate) fn from_raw(raw: u32) -> SessionVm {
+        VmId::new(raw).map_or(SessionVm::OfFile, SessionVm::Created)
+    }
+}
+
 impl QueueId {
     /// The queue of the id `raw`, unless it is 0.
     #[must_use]

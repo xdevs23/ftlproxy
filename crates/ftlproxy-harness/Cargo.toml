@@ -52,3 +52,15 @@ test = false
 [[test]]
 name = "emulated_sharing"
 test = false
+
+# Boots the base guest of the manifest host-guests-sharing on a replayed snapshot of nvidia-open, which
+# needs KVM and that manifest, so the test runs only when named, as the check nvidia-files names it.
+[[test]]
+name = "nvidia_files"
+test = false
+
+# Boots the base guest of the manifest host-guests-spike with the spike module, which needs KVM and
+# that manifest, so the test runs only when named, as the check spike names it.
+[[test]]
+name = "spike"
+test = false

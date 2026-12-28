@@ -26,7 +26,8 @@ fn a_session_records_the_busy_cycles_of_its_file_once_as_it_closes() {
         Some(log.clone()),
         page_size(),
         SessionTables::default(),
-    );
+    )
+    .unwrap();
     let events = || -> Vec<Event> {
         let records = Log::read(file.path()).unwrap();
         records.into_iter().map(|record| record.event).collect()

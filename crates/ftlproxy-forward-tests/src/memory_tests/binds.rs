@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU64;
 
-use ftlproxy_core::walk::{Backing, Completion, Syncs};
+use ftlproxy_core::walk::{Backing, Completion, WaitSyncs};
 use ftlproxy_guest::{Submitted, Wait};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vm::Mapping;
@@ -259,9 +259,11 @@ fn syncobj_vm_bind_forwards_host_waits_and_signals_real_proxy_fence_consumed_by_
     let handle = setup.create(0x1000);
     let vm = setup.vm(0);
     let bind_queue = queue_id(BIND_QUEUE);
-    assert_eq!(setup.file.vms[&created_vm(vm)].bind_queue, Some(bind_queue));
-    assert!(setup.file.bind_queues.contains(&bind_queue));
-    assert!(!setup.file.queues.contains_key(&bind_queue));
+    assert_eq!(
+        setup.file.vms[&created_vm(vm)].bind_queue,
+        None,
+        "the guest requests the default bind queue at the first bind on it"
+    );
 
     // Create a user exec queue on the same VM.
     let instance = DrmXeEngineClassInstance::default();
@@ -292,11 +294,18 @@ fn syncobj_vm_bind_forwards_host_waits_and_signals_real_proxy_fence_consumed_by_
     setup.write_at_base(&bind_syncs);
     let mut bind_args = bind(vm, bind_op(handle, 0, 0x1000), 2);
     setup.forward(VM_BIND, &mut bind_args).unwrap();
+    assert_eq!(
+        setup.file.vms[&created_vm(vm)].bind_queue,
+        Some(bind_queue),
+        "the first bind on the default bind queue requested the queue"
+    );
+    assert!(setup.file.bind_queues.contains(&bind_queue));
+    assert!(!setup.file.queues.contains_key(&bind_queue));
 
     let sent_bind = DrmXeVmBind::read_from_bytes(&setup.sent().args).unwrap();
     assert_eq!((sent_bind.num_syncs, sent_bind.syncs), (1, 0));
     let forwarded_wait = DrmXeSync::read_from_bytes(&setup.sent().segments[0]).unwrap();
-    let expected_wait = <ftlproxy_xe::sync::Sync as Syncs>::wait_on_queue(exec_queue, 2);
+    let expected_wait = <ftlproxy_xe::sync::Sync as WaitSyncs>::wait_on_queue(exec_queue, 2);
     assert_eq!(forwarded_wait.as_bytes(), expected_wait.as_bytes());
     assert_eq!(
         setup.file.waited,
@@ -334,7 +343,7 @@ fn syncobj_vm_bind_forwards_host_waits_and_signals_real_proxy_fence_consumed_by_
     assert_eq!((sent_exec.num_syncs, sent_exec.syncs), (1, 0));
     let exec_forwarded = DrmXeSync::read_from_bytes(&setup.sent().segments[0]).unwrap();
     let expected_bind_wait =
-        <ftlproxy_xe::sync::Sync as Syncs>::wait_on_queue(BIND_QUEUE, BIND_POINT);
+        <ftlproxy_xe::sync::Sync as WaitSyncs>::wait_on_queue(BIND_QUEUE, BIND_POINT);
     assert_eq!(exec_forwarded.as_bytes(), expected_bind_wait.as_bytes());
     assert_eq!(setup.file.waited, []);
     assert_eq!(
@@ -490,7 +499,7 @@ fn syncobj_vm_bind_with_user_fence_unmarshals_and_signals_before_waiting_for_fen
 #[test]
 fn synthetic_bind_queue_is_hidden_from_user_queue_ioctls() {
     let mut setup = Setup::new();
-    let vm = setup.vm(0);
+    let vm = setup.vm_after_a_default_bind();
     let bind_queue = queue_id(BIND_QUEUE);
     assert_eq!(setup.file.vms[&created_vm(vm)].bind_queue, Some(bind_queue));
     assert!(setup.file.bind_queues.contains(&bind_queue));
@@ -587,7 +596,7 @@ fn syncobj_vm_bind_caps_forwarded_host_waits_below_drm_xe_max_syncs() {
 #[test]
 fn vm_destroy_idles_and_removes_bind_queue() {
     let mut setup = Setup::new();
-    let vm = setup.vm(0);
+    let vm = setup.vm_after_a_default_bind();
     let bind_queue = queue_id(BIND_QUEUE);
     assert_eq!(setup.file.vms[&created_vm(vm)].bind_queue, Some(bind_queue));
     assert!(setup.file.bind_queues.contains(&bind_queue));
@@ -602,4 +611,41 @@ fn vm_destroy_idles_and_removes_bind_queue() {
     assert_eq!(setup.file.removed, [bind_queue]);
     assert!(!setup.file.bind_queues.contains(&bind_queue));
     assert!(setup.file.vms.is_empty());
+}
+
+#[test]
+fn vm_destroy_without_a_bind_on_the_default_bind_queue_does_not_idle_or_remove_a_queue() {
+    let mut setup = Setup::new();
+    let vm = setup.vm(0);
+    let mut destroy = DrmXeVmDestroy {
+        vm_id: vm,
+        ..Default::default()
+    };
+    setup.forward(VM_DESTROY, &mut destroy).unwrap();
+    assert_eq!(setup.file.idled, []);
+    assert_eq!(setup.file.removed, []);
+    assert!(setup.file.vms.is_empty());
+}
+
+#[test]
+fn a_bind_with_an_invalid_later_sync_runs_zero_waits_and_zero_signals() {
+    let mut setup = Setup::new();
+    let handle = setup.create(0x1000);
+    let vm = setup.vm(0);
+    let calls_before = setup.host.sent.len();
+    let bad = DrmXeSync {
+        reserved: [1, 0],
+        ..sync(DRM_XE_SYNC_TYPE_SYNCOBJ, 0, 9, 0)
+    };
+    let syncs = [
+        sync(DRM_XE_SYNC_TYPE_SYNCOBJ, 0, 3, 0),
+        sync(DRM_XE_SYNC_TYPE_SYNCOBJ, DRM_XE_SYNC_FLAG_SIGNAL, 5, 0),
+        bad,
+    ];
+    setup.write_at_base(&syncs);
+    let mut args = bind(vm, bind_op(handle, 0, 0x1000), 3);
+    assert_eq!(setup.forward(VM_BIND, &mut args), Err(Errno::EINVAL));
+    assert_eq!(setup.file.waited, []);
+    assert_eq!(setup.file.signalled, []);
+    assert_eq!(setup.host.sent.len(), calls_before);
 }

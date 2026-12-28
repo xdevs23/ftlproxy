@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 
 use ftlproxy_host_driver::UnservedDriver;
+use ftlproxy_host_driver::character::CharacterFileUnknown;
 use ftlproxy_qemu::SocketPathError;
 use ftlproxy_render_nodes::{RenderNodeRefused, RenderNodeUnchosen};
 use ftlproxy_report::NextStep;
@@ -25,6 +26,10 @@ pub(crate) enum LaunchError {
     RenderNodeUnchosen(RenderNodeUnchosen),
     RenderNodeRefused(RenderNodeRefused),
     RenderNodeUnopenable(RenderNodeUnopenable),
+    RenderNodeDriverUnread {
+        path: PathBuf,
+        error: io::Error,
+    },
     RenderNodeVersionUnread {
         path: PathBuf,
         error: io::Error,
@@ -32,6 +37,10 @@ pub(crate) enum LaunchError {
     RenderNodeDriverUnserved {
         path: PathBuf,
         error: UnservedDriver,
+    },
+    CharacterFileUnknown {
+        render_node: PathBuf,
+        error: CharacterFileUnknown,
     },
     RelayUnset,
     OpenRelay {
@@ -99,12 +108,23 @@ impl fmt::Display for LaunchError {
             LaunchError::RenderNodeUnopenable(_) => {
                 f.write_str("the relay cannot open its render node as this user")
             }
+            LaunchError::RenderNodeDriverUnread { path, .. } => write!(
+                f,
+                "cannot read which driver of the kernel binds the GPU of {}",
+                path.display()
+            ),
             LaunchError::RenderNodeVersionUnread { path, .. } => {
                 write!(f, "cannot read the DRM driver name of {}", path.display())
             }
             LaunchError::RenderNodeDriverUnserved { path, .. } => {
                 write!(f, "ftlproxy does not support the GPU at {}", path.display())
             }
+            LaunchError::CharacterFileUnknown { render_node, .. } => write!(
+                f,
+                "the launcher cannot learn which device files of its vendor belong to the GPU at \
+                 {}",
+                render_node.display()
+            ),
             LaunchError::RelayUnset => {
                 write!(f, "{RELAY_VARIABLE} must be the path of ftlproxy-relay")
             }
@@ -171,12 +191,16 @@ impl NextStep for LaunchError {
             LaunchError::RenderNodeUnopenable(_) => {
                 "add this user to the group that owns the render node, and log in again"
             }
+            LaunchError::RenderNodeDriverUnread { .. } => {
+                "check that sysfs is mounted at /sys and that this user can read it"
+            }
             LaunchError::RenderNodeVersionUnread { .. } => {
                 "check that the render node belongs to a working DRM driver"
             }
             LaunchError::RenderNodeDriverUnserved { .. } => {
                 "run the launcher with --render-node set to a GPU whose driver ftlproxy supports"
             }
+            LaunchError::CharacterFileUnknown { error, .. } => error.next_step(),
             LaunchError::RelayUnset => "run the launcher from its Nix package, which sets it",
             LaunchError::OpenRelay { .. } | LaunchError::RunRelay { .. } => {
                 "run the launcher from its Nix package, which sets it to the relay that it built"
@@ -256,6 +280,7 @@ impl Error for LaunchError {
             | LaunchError::WriteDisplaySocket(error)
             | LaunchError::WriteRenderNode(error)
             | LaunchError::RenderNodeVersionUnread { error, .. }
+            | LaunchError::RenderNodeDriverUnread { error, .. }
             | LaunchError::RunRelay { error, .. }
             | LaunchError::ScopeRefused {
                 permission: ScopePermission::NotChecked(error),
@@ -270,6 +295,7 @@ impl Error for LaunchError {
             LaunchError::RenderNodeRefused(error) => Some(error),
             LaunchError::RenderNodeUnopenable(error) => Some(error),
             LaunchError::RenderNodeDriverUnserved { error, .. } => Some(error),
+            LaunchError::CharacterFileUnknown { error, .. } => Some(error),
             LaunchError::DisplaySocketPath { error, .. } => Some(error),
         }
     }

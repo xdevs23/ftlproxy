@@ -30,6 +30,17 @@ fn unshared() -> std::sync::Arc<ftlproxy_backend_objects::Shares> {
 }
 
 #[cfg(test)]
+fn listed_alone() -> ftlproxy_backend_objects::Listed {
+    let ids = ftlproxy_backend_region::SessionIds {
+        device: ftlproxy_wire::SessionId(1),
+        executor: ftlproxy_wire::SessionId(1),
+    };
+    std::sync::Arc::<ftlproxy_backend_objects::ExecutorSessions>::default()
+        .list(ids)
+        .unwrap()
+}
+
+#[cfg(test)]
 fn no_extensions() -> Vec<u8> {
     let mut list = Vec::new();
     ftlproxy_wire::segment::append(&mut list, &[]).unwrap();

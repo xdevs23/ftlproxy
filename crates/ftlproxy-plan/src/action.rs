@@ -6,7 +6,10 @@ use std::ffi::CStr;
 use std::fmt;
 use std::path::PathBuf;
 
-use ftlproxy_uapi::Ioctl;
+use ftlproxy_uapi::drm::{
+    _IOC_READ, _IOC_SIZEMASK, _IOC_WRITE, DRM_COMMAND_BASE, DRM_COMMAND_END, DRM_IOCTL_BASE,
+};
+use ftlproxy_uapi::{Ioctl, ioc};
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -19,9 +22,25 @@ pub enum Action {
     Run(Run),
     Syncobj(PathBuf),
     DrmIoctls(DrmIoctls),
+    CallerSizedIoctl(CallerSizedIoctl),
     TransportDevice,
     PresentedDevice,
     ReleaseHello,
+}
+
+impl Action {
+    /// The number of the driver ioctl that the action calls without naming the DRM driver.
+    pub(crate) fn unscoped_driver_ioctl(&self) -> Option<u32> {
+        match self {
+            Action::CallerSizedIoctl(call) => Some(u32::from(call.nr)),
+            Action::Run(_)
+            | Action::Syncobj(_)
+            | Action::DrmIoctls(_)
+            | Action::TransportDevice
+            | Action::PresentedDevice
+            | Action::ReleaseHello => None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -135,6 +154,79 @@ impl DrmIoctls {
         }
         self.commands = Some(commands);
         Ok(())
+    }
+}
+
+/// A call of the driver ioctl `nr` on `node` whose command encodes the length of `argument`, the
+/// argument bytes. The call fails with `errno`, or succeeds without one, and leaves the caller with
+/// the bytes `after`.
+#[derive(Clone, Debug, Serialize)]
+pub struct CallerSizedIoctl {
+    pub(crate) node: PathBuf,
+    pub(crate) nr: u8,
+    pub(crate) argument: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) errno: Option<i32>,
+    pub(crate) after: Vec<u8>,
+}
+
+impl CallerSizedIoctl {
+    pub(crate) fn cmd(&self) -> u32 {
+        ioc(
+            _IOC_READ | _IOC_WRITE,
+            DRM_IOCTL_BASE,
+            self.nr,
+            self.argument.len(),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for CallerSizedIoctl {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            node: PathBuf,
+            nr: u8,
+            argument: Vec<u8>,
+            #[serde(default)]
+            errno: Option<i32>,
+            after: Vec<u8>,
+        }
+        let Fields {
+            node,
+            nr,
+            argument,
+            errno,
+            after,
+        } = Fields::deserialize(deserializer)?;
+        if !(DRM_COMMAND_BASE..DRM_COMMAND_END).contains(&u32::from(nr)) {
+            return Err(D::Error::custom(format!(
+                "the ioctl {nr:#x} of a caller_sized_ioctl action is not a driver ioctl, which \
+                 has a number from {DRM_COMMAND_BASE:#x} to below {DRM_COMMAND_END:#x}"
+            )));
+        }
+        if !u32::try_from(argument.len()).is_ok_and(|len| len <= _IOC_SIZEMASK) {
+            return Err(D::Error::custom(format!(
+                "a caller_sized_ioctl action has {} argument bytes, more than the {_IOC_SIZEMASK} \
+                 that a command encodes",
+                argument.len()
+            )));
+        }
+        if after.len() != argument.len() {
+            return Err(D::Error::custom(format!(
+                "a caller_sized_ioctl action has {} argument bytes and {} bytes after the call",
+                argument.len(),
+                after.len()
+            )));
+        }
+        Ok(CallerSizedIoctl {
+            node,
+            nr,
+            argument,
+            errno,
+            after,
+        })
     }
 }
 
@@ -328,5 +420,70 @@ mod tests {
         let without =
             "[[step]]\nname = \"s\"\naction.drm_ioctls = { node = \"/dev/null\", errno = 22 }\n";
         assert!(Plan::parse(without).is_err(), "no driver");
+    }
+
+    fn caller_sized_step(call: &str) -> String {
+        format!("drivers = [\"d\"]\n[[step]]\nname = \"s\"\naction.caller_sized_ioctl = {call}\n")
+    }
+
+    #[test]
+    fn a_caller_sized_ioctl_survives_toml_and_filling_with_a_command_of_its_argument_size() {
+        let plan = Plan::parse(&caller_sized_step(
+            r#"{ node = "/dev/dri/{presented}", nr = 0x9f, argument = [0, 1, 2, 3, 4, 5],
+                 errno = 5, after = [0, 5, 4, 3, 2, 1] }"#,
+        ))
+        .unwrap();
+        let mut values = Values::default();
+        values
+            .record(Value::Presented, "0001:00:00.0".into())
+            .unwrap();
+        let written = Plan::parse(&plan.to_toml().unwrap()).unwrap();
+        let filled = written.steps[0].fill(&values).unwrap();
+        let Action::CallerSizedIoctl(call) = &filled.action else {
+            panic!("the step calls a caller-sized ioctl");
+        };
+        assert_eq!(call.node, PathBuf::from("/dev/dri/0001:00:00.0"));
+        assert_eq!(call.argument, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(call.errno, Some(5));
+        assert_eq!(call.after, [0, 5, 4, 3, 2, 1]);
+        let read_write = 3 << 30;
+        let size = 6 << 16;
+        let drm = u32::from(b'd') << 8;
+        assert_eq!(call.cmd(), read_write | size | drm | 0x9f);
+        let succeeding =
+            caller_sized_step(r#"{ node = "/dev/null", nr = 0x40, argument = [], after = [] }"#);
+        let written = Plan::parse(&Plan::parse(&succeeding).unwrap().to_toml().unwrap());
+        let Action::CallerSizedIoctl(call) = &written.unwrap().steps[0].action else {
+            panic!("the step calls a caller-sized ioctl");
+        };
+        assert_eq!(call.errno, None);
+    }
+
+    #[test]
+    fn a_caller_sized_ioctl_refuses_calls_that_it_cannot_make_or_judge() {
+        let largest = vec![0; (1 << 14) - 1];
+        let largest = format!(
+            "{{ node = \"/dev/null\", nr = 0x9f, argument = {largest:?}, after = {largest:?} }}"
+        );
+        assert!(Plan::parse(&caller_sized_step(&largest)).is_ok());
+        let beyond = vec![0; 1 << 14];
+        let beyond = format!(
+            "{{ node = \"/dev/null\", nr = 0x9f, argument = {beyond:?}, after = {beyond:?} }}"
+        );
+        for refused in [
+            beyond.as_str(),
+            r#"{ node = "/dev/null", nr = 0x3f, argument = [], after = [] }"#,
+            r#"{ node = "/dev/null", nr = 0xa0, argument = [], after = [] }"#,
+            r#"{ node = "/dev/null", nr = 0x9f, argument = [1], after = [] }"#,
+            r#"{ node = "/dev/null", nr = 0x9f, argument = [256], after = [0] }"#,
+            r#"{ node = "/dev/null", nr = 0x9f, argument = [] }"#,
+            r#"{ node = "/dev/null", nr = 0x9f, argument = [], after = [], errno = "EIO" }"#,
+            r#"{ node = "/dev/null", nr = 0x9f, argument = [], after = [], cmd = 1 }"#,
+        ] {
+            assert!(
+                Plan::parse(&caller_sized_step(refused)).is_err(),
+                "{refused}"
+            );
+        }
     }
 }

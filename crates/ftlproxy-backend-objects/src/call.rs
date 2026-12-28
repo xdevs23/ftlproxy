@@ -3,9 +3,9 @@
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::policy::Policy;
 use ftlproxy_core::walk::{
-    Binding, BoundObject, Completion, Dir, DriverQueueState, Feature, Field, Ioctl, Link, Name,
-    PartialVisitor, Queue, RecordList, Residence, Rule, SubmittedWork, Syncs, Visitor, VmRef, Walk,
-    WalkError,
+    Binding, BoundObject, Completion, Dir, DriverQueueState, Feature, Field, Ioctl, Link, NO_FILE,
+    Name, PartialVisitor, Queue, RecordList, Residence, Rule, SignalSyncs, SubmittedWork,
+    SyncArray, Syncs, Visitor, VmRef, WaitSyncs, Walk, WalkError,
 };
 use ftlproxy_executor::{CallError, Denied, DeniedUse};
 use ftlproxy_walk::sent::{self, SentSegments};
@@ -13,10 +13,12 @@ use ftlproxy_walk::{Counterpart, walk_each};
 use ftlproxy_wire::pages::{Entries, PageRun};
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
-use ftlproxy_wire::{Errno, WireError};
-use zerocopy::FromBytes;
+use ftlproxy_wire::{Errno, SessionId, WireError};
+use zerocopy::{FromBytes, IntoBytes};
 
-use super::{Failure, New};
+use super::guest_names::GuestNames;
+use super::{CallArgs, Failure, New};
+use crate::executor_sessions::Listed;
 use crate::usage::Usage;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,40 +117,68 @@ impl CallFailure {
 pub(super) struct Sent<'a> {
     policy: &'a dyn Policy,
     usage: &'a Usage,
+    listed: &'a Listed,
     segments: Segments<'a>,
     pages: Entries<'a>,
     call: Call,
     check: bool,
+    names_files: bool,
+}
+
+/// A call as the backend forwards it: the bytes that the guest sent, in which the walk of the call
+/// replaced the sessions of the device that fields name with their executor sessions, what the
+/// walk read, for a call that the vendor walks, and the call as the guest sent it, for a call that
+/// names open files.
+pub(super) struct Walked {
+    pub(super) call: Option<Call>,
+    pub(super) args: Vec<u8>,
+    pub(super) segments: Vec<u8>,
+    pub(super) guest_names: Option<GuestNames>,
 }
 
 impl<'a> Sent<'a> {
     pub(super) fn read(
         registry: &impl HostVendor,
         usage: &'a Usage,
-        nr: u32,
-        args: &[u8],
-        segments: &[u8],
-        pages: &mut [u8],
+        listed: &'a Listed,
+        CallArgs {
+            nr,
+            args,
+            segments,
+            pages,
+            ..
+        }: CallArgs<'a>,
         check: bool,
-    ) -> Result<Option<Call>, Rejected> {
-        let mut segments = segments.to_vec();
+    ) -> Result<Walked, Rejected> {
+        let mut walked = Walked {
+            call: None,
+            args: args.to_vec(),
+            segments: segments.to_vec(),
+            guest_names: None,
+        };
         let Some(walk) = registry.ioctl::<Sent<'_>>(nr) else {
-            return Ok(None);
+            return Ok(walked);
         };
         let mut sent = Sent {
             policy: registry,
             usage,
-            segments: Segments::new(&mut segments),
+            listed,
+            segments: Segments::new(&mut walked.segments),
             pages: Entries::new(pages),
             call: Call::default(),
             check,
+            names_files: false,
         };
-        let walked = walk.walk(&mut args.to_vec(), &mut sent);
-        walked.map_err(|error| error.or_size(Rejected::Malformed))?;
+        let walk = walk.walk(&mut walked.args, &mut sent);
+        walk.map_err(|error| error.or_size(Rejected::Malformed))?;
         if sent.pages.next().is_some() || (check && sent.segments.next().is_some()) {
             return Err(Rejected::Malformed);
         }
-        Ok(Some(sent.call))
+        if sent.names_files {
+            walked.guest_names = Some(GuestNames::new(nr, args, segments));
+        }
+        walked.call = Some(sent.call);
+        Ok(walked)
     }
 
     fn known_vm(&self, vm: VmRef, unknown: Errno) -> Result<SessionVm, Rejected> {
@@ -183,6 +213,27 @@ impl<'a> Sent<'a> {
                 user_fence: None,
             });
         }
+    }
+
+    fn walk_syncs<S: Syncs>(&mut self, count: u32, work: SubmittedWork) -> Result<(), Rejected> {
+        if let Some(entries) = sent::syncs(self, count)? {
+            let entry_size = size_of::<S::Struct>();
+            if entry_size == 0 || !entries.len().is_multiple_of(entry_size) {
+                return Err(Rejected::Malformed);
+            }
+            for chunk in entries.chunks_exact_mut(entry_size) {
+                let mut entry =
+                    S::Struct::read_from_bytes(chunk).map_err(|_| Rejected::Malformed)?;
+                if self.check
+                    && let Err(rule) = S::check(&entry, work)
+                {
+                    self.deny(rule)?;
+                }
+                self.inline::<S>(&mut entry)?;
+                chunk.copy_from_slice(entry.as_bytes());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -229,45 +280,34 @@ impl Visitor for Sent<'_> {
 
     fn chain<L: Link>(&mut self, _: &mut u64) -> Result<(), Rejected> {
         let links = self.next_segment()?;
-        if self.check {
-            let link_size = size_of::<L::Struct>();
-            if link_size == 0 || !links.len().is_multiple_of(link_size) {
-                return Err(Rejected::Malformed);
-            }
-            if links.len() / link_size > L::MAX_LINKS {
-                return Err(Rejected::Refused(Errno::E2BIG));
-            }
-            walk_each::<L, _>(links, self).map_err(|error| error.or_size(Rejected::Malformed))?;
+        let link_size = size_of::<L::Struct>();
+        if link_size == 0 || !links.len().is_multiple_of(link_size) {
+            return Err(Rejected::Malformed);
         }
-        Ok(())
+        if self.check && links.len() / link_size > L::MAX_LINKS {
+            return Err(Rejected::Refused(Errno::E2BIG));
+        }
+        walk_each::<L, _>(links, self).map_err(|error| error.or_size(Rejected::Malformed))
     }
 
-    fn syncs<S: Syncs>(
+    fn syncs<S: WaitSyncs + SignalSyncs>(
         &mut self,
-        _: &mut u64,
-        count: &mut u32,
+        SyncArray { count, .. }: SyncArray<'_>,
         work: SubmittedWork,
     ) -> Result<(), Rejected> {
         self.record_exec(work);
-        if let Some(entries) = sent::syncs(self, *count)?
-            && (self.check || self.call.exec.is_some())
-        {
-            let entry_size = size_of::<S::Struct>();
-            if entry_size == 0 || !entries.len().is_multiple_of(entry_size) {
-                return Err(Rejected::Malformed);
-            }
-            for chunk in entries.chunks_exact(entry_size) {
-                let mut entry =
-                    S::Struct::read_from_bytes(chunk).map_err(|_| Rejected::Malformed)?;
-                if self.check
-                    && let Err(rule) = S::check(&entry, work)
-                {
-                    self.deny(rule)?;
-                }
-                self.inline::<S>(&mut entry)?;
-            }
-        }
-        Ok(())
+        self.walk_syncs::<S>(*count, work)
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        waits: SyncArray<'_>,
+        signals: SyncArray<'_>,
+        work: SubmittedWork,
+    ) -> Result<(), Rejected> {
+        self.record_exec(work);
+        self.walk_syncs::<W>(*waits.count, work)?;
+        self.walk_syncs::<S>(*signals.count, work)
     }
 
     fn record_list<R: RecordList>(
@@ -349,7 +389,13 @@ impl Visitor for Sent<'_> {
                     self.call.refs.vms.push(id);
                 }
             }
-            Name::NewVm { .. } => {}
+            Name::NewVm { .. } | Name::Gpu { .. } => {}
+            Name::CharacterFile => {
+                self.names_files = true;
+                *field = (self.listed)
+                    .executor(SessionId(*field))
+                    .map_or(NO_FILE, |executor| executor.0);
+            }
         }
         Ok(())
     }
@@ -444,7 +490,20 @@ impl Visitor for Returned<'_> {
         Ok(())
     }
 
-    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), Errno> {
+    fn syncs<S: WaitSyncs + SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), Errno> {
         Ok(())
     }
 

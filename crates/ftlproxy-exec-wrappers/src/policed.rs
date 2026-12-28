@@ -3,14 +3,15 @@
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_core::policy::HostRewrite;
 use ftlproxy_executor::{
-    BindCall, CallError, CallOutcome, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
-    InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
+    BindCall, CallError, CallOutcome, DisplayFiles, Events, Executor, FileMapping, InProcess,
+    InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile,
+    ObjectFileError, Session, SessionGroup,
 };
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
     Executed, ExportId, ObjectId, SessionReply, SessionRequest, SessionVm, Watch,
 };
-use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
+use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionFile, SessionId};
 
 pub struct Policed<E, R> {
     inner: E,
@@ -38,10 +39,16 @@ impl<E: Executor, R: HostVendor> Executor for Policed<E, R> {
         self.inner.identity()
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        let registry = self.registry.on(file).ok_or(Errno::ENODEV)?;
         Ok(Box::new(PolicedSession {
-            inner: self.inner.open(events)?,
-            registry: self.registry,
+            inner: self.inner.open(group, events, file)?,
+            registry,
         }))
     }
 
@@ -67,10 +74,16 @@ impl<E: Executor, R: HostVendor> Executor for Policed<E, R> {
 }
 
 impl<E: InProcessExecutor, R: HostVendor> InProcessExecutor for Policed<E, R> {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
+        let registry = self.registry.on(file).ok_or(Errno::ENODEV)?;
         Ok(Box::new(PolicedSession {
-            inner: self.inner.open_in_process(events)?,
-            registry: self.registry,
+            inner: self.inner.open_in_process(group, events, file)?,
+            registry,
         }))
     }
 }
@@ -121,22 +134,34 @@ impl<S: Session + ?Sized, R: HostVendor> Session for PolicedSession<S, R> {
     }
 
     fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
-        let SessionRequest::Call { nr, args, segments } = request else {
+        let SessionRequest::Call {
+            nr,
+            args,
+            segments,
+            max_return_segments,
+        } = request
+        else {
             return self.inner.run(request);
         };
-        let mut executed = self.inner.call(nr, args, segments)?;
+        let mut executed = self
+            .inner
+            .call_bounded(nr, args, segments, max_return_segments)?;
         self.apply_rewrite(nr, args, &mut executed)?;
         Ok(SessionReply::Executed(executed))
     }
 
-    fn call_deferred(
+    fn call_deferred_bounded(
         &mut self,
         nr: u32,
         args: &[u8],
         segments: &[u8],
+        max_return_segments: u32,
     ) -> Result<CallOutcome, CallError> {
         let rewrite = self.rewrite_for(nr, args);
-        match self.inner.call_deferred(nr, args, segments)? {
+        match self
+            .inner
+            .call_deferred_bounded(nr, args, segments, max_return_segments)?
+        {
             CallOutcome::Ready(mut executed) => {
                 apply_host_rewrite(rewrite, &mut executed)?;
                 Ok(CallOutcome::Ready(executed))
@@ -183,6 +208,10 @@ impl<S: InProcessSession + ?Sized, R> InProcess for PolicedSession<S, R> {
     fn object_file(&mut self, object: ObjectId) -> Result<ObjectFile, ObjectFileError> {
         self.inner.object_file(object)
     }
+
+    fn file_mapping(&mut self, len: u64) -> Result<FileMapping, CallError> {
+        self.inner.file_mapping(len)
+    }
 }
 
 #[cfg(test)]
@@ -190,16 +219,17 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use ftlproxy_core::character::FileRegistry;
     use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
     use ftlproxy_core::rewrite::Malformed;
     use ftlproxy_core::walk::{Completion, Feature, Ioctl, Operation, Registry, Visitor};
     use ftlproxy_executor::{
         CallError, CallOutcome, CancelFlag, DisplayFiles, Events, Executor, PendingCall, Session,
-        discard_events,
+        SessionGroup, discard_events,
     };
     use ftlproxy_wire::segment;
     use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
-    use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
+    use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionFile, SessionId};
 
     use super::Policed;
 
@@ -208,6 +238,8 @@ mod tests {
 
     #[derive(Clone, Copy)]
     struct TestVendor;
+
+    impl FileRegistry for TestVendor {}
 
     impl Registry for TestVendor {
         fn ioctl<V: Visitor>(&self, _: u32) -> Option<Ioctl<V>> {
@@ -252,7 +284,12 @@ mod tests {
             Err(Errno::EOPNOTSUPP)
         }
 
-        fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+        fn open(
+            &self,
+            _: SessionGroup,
+            _: Events,
+            _: SessionFile,
+        ) -> Result<Box<dyn Session>, Errno> {
             Ok(Box::new(ConcurrentSession {
                 interrupted: self.interrupted.clone(),
             }))
@@ -288,11 +325,12 @@ mod tests {
             unreachable!("test only exercises call_deferred")
         }
 
-        fn call_deferred(
+        fn call_deferred_bounded(
             &mut self,
             _: u32,
             args: &[u8],
             _: &[u8],
+            _: u32,
         ) -> Result<CallOutcome, CallError> {
             let args = args.to_vec();
             let interrupted = self.interrupted.clone();
@@ -307,7 +345,6 @@ mod tests {
                         },
                         fence: None,
                         banned_queue: None,
-                        bind_queue: None,
                     })
                 },
                 Some(Arc::new(move |_| {
@@ -324,6 +361,22 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_the_vendor_does_not_have_opens_no_session() {
+        let policed = Policed::new(
+            ConcurrentExecutor {
+                interrupted: Arc::default(),
+            },
+            TestVendor,
+        );
+        let opened = policed.open(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Character(0),
+        );
+        assert_eq!(opened.err(), Some(Errno::ENODEV));
+    }
+
+    #[test]
     fn policed_session_applies_host_rewrite_on_concurrent_call() {
         let interrupted = Arc::new(AtomicBool::new(false));
         let policed = Policed::new(
@@ -332,7 +385,13 @@ mod tests {
             },
             TestVendor,
         );
-        let mut session = policed.open(discard_events()).unwrap();
+        let mut session = policed
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
 
         let CallOutcome::Concurrent(data_call) = session.call_deferred(NR_DATA, &[], &[]).unwrap()
         else {

@@ -128,8 +128,7 @@ fn removing_the_line_of_a_dependency_removes_its_registration() {
 
     assert_eq!(
         before.source(),
-        quote! { registrations! { AlphaDriver => alpha_driver, BetaDriver => beta_driver } }
-            .to_string()
+        quote! { registrations! { Alpha => alpha_driver, Beta => beta_driver } }.to_string()
     );
     assert_eq!(
         after.source(),
@@ -199,18 +198,60 @@ fn a_crate_outside_a_workspace_is_refused() {
     );
 }
 
+fn variants(names: &[&str]) -> Vec<String> {
+    variant_names(
+        &names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+    )
+}
+
 #[test]
-fn the_variant_of_a_crate_is_its_name_in_upper_camel_case() {
+fn the_variant_of_a_lone_crate_is_its_name_in_upper_camel_case() {
     for (name, variant) in [
         ("ftlproxy-alpha", "FtlproxyAlpha"),
         ("alpha_beta-gamma", "AlphaBetaGamma"),
         ("alpha", "Alpha"),
     ] {
-        assert_eq!(variant_name(name), variant);
+        assert_eq!(variants(&[name]), [variant]);
     }
+    assert_eq!(variants(&[]), Vec::<String>::new());
+}
+
+#[test]
+fn the_variants_of_crates_named_after_one_scheme_are_the_words_that_tell_them_apart() {
+    let hosts = [
+        "ftlproxy-alpha-host",
+        "ftlproxy-beta-host",
+        "ftlproxy-gamma-host",
+    ];
+    assert_eq!(variants(&hosts), ["Alpha", "Beta", "Gamma"]);
+    assert_eq!(
+        variants(&["ftlproxy-alpha", "ftlproxy-beta"]),
+        ["Alpha", "Beta"]
+    );
+    assert_eq!(
+        variants(&["ftlproxy-host", "ftlproxy-alpha-host"]),
+        ["Host", "AlphaHost"]
+    );
+    let unshared = ["alpha-driver", "beta-driver", "direct"];
+    assert_eq!(variants(&unshared), ["AlphaDriver", "BetaDriver", "Direct"]);
 }
 
 #[test]
 fn the_path_of_a_crate_replaces_its_dashes() {
     assert_eq!(crate_ident("ftlproxy-alpha-host"), "ftlproxy_alpha_host");
+}
+
+#[test]
+fn a_variant_keeps_the_shared_words_before_a_word_that_starts_with_a_digit() {
+    assert_eq!(
+        variants(&["ftlproxy-3d", "ftlproxy-gl"]),
+        ["Ftlproxy3d", "FtlproxyGl"]
+    );
+    assert_eq!(
+        variants(&["ftlproxy-gpu-3d", "ftlproxy-gpu-gl"]),
+        ["Gpu3d", "GpuGl"]
+    );
 }

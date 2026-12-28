@@ -49,6 +49,9 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                             changed.extend(self.queue_ended(queue, result));
                             reported.push(SessionEvent::WatchFired { watch, result });
                         }
+                        Purpose::GuestFile { watch } => {
+                            reported.push(SessionEvent::WatchFired { watch, result });
+                        }
                         Purpose::Completion {
                             queue,
                             exec,

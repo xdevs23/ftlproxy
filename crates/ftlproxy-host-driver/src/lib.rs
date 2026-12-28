@@ -7,19 +7,22 @@ use std::fs;
 use std::num::NonZeroU64;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::thread::RawPthread;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
 use ftlproxy_core::driver::Condition;
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_log::CountedEngine;
-use ftlproxy_wire::{Called, Errno};
+use ftlproxy_wire::{Called, Errno, SessionFile};
 
 use bind::{BindCompletion, MemoryBindError, MemoryBinder};
+use character::CharacterFileUnknown;
 use copy::{CopyEngine, CopyFailure};
 use region::RegionSizeError;
 
 pub mod bind;
+pub mod character;
 pub mod copy;
 pub mod device_file;
 mod errno;
@@ -29,13 +32,13 @@ pub mod sweep;
 pub mod syncobj;
 pub mod unknown_device;
 
-pub use errno::{wire_errno, wire_errno_from_raw};
+pub use errno::{wire_errno, wire_errno_from_io, wire_errno_from_raw};
 
 pub trait DeviceFile {
     /// # Safety
     ///
-    /// `arg` must point to the argument struct of `cmd`, and every pointer in it to memory that
-    /// the command may read or write, for as long as the ioctl runs.
+    /// `arg` must point to as many argument bytes as `cmd` encodes, and every pointer in them to
+    /// memory that the command may read or write, for as long as the ioctl runs.
     ///
     /// # Errors
     ///
@@ -229,12 +232,15 @@ pub trait HostDriver {
 
     fn sweep(&self, call: &mut SessionCall<'_>);
 
+    /// The size of the shared memory region, which the vendor reads from the device with the calls
+    /// of `query`.
+    ///
     /// # Errors
     ///
     /// Fails with [`RegionSizeError`].
     fn shared_region_size(
         &self,
-        call: &mut SessionCall<'_>,
+        query: &mut FileCall<'_>,
     ) -> Result<Option<NonZeroU64>, RegionSizeError>;
 
     /// Queries whether the host exec queue `handle` has been permanently banned.
@@ -244,9 +250,58 @@ pub trait HostDriver {
     /// Fails with `EOPNOTSUPP` for a driver without per-queue sticky ban reporting, or with the
     /// error number of the driver ioctl.
     fn queue_banned(&self, node: &dyn Node, handle: u32) -> Result<bool, Errno>;
+
+    /// The driver of the kernel that binds the GPUs to whose host files the character devices of
+    /// the vendor belong, as the uevent of a GPU names it, or none for a vendor without character
+    /// devices.
+    fn character_driver(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Verifies that the host driver release matches what this build expects.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CharacterFileUnknown`] when the host driver release cannot be read or does not
+    /// match.
+    fn check_release(&self) -> Result<(), CharacterFileUnknown> {
+        Ok(())
+    }
+
+    /// The host file of the character device `index` of the vendor, for the GPU of the render node
+    /// `render`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CharacterFileUnknown`], by default with [`CharacterFileUnknown::NoDevice`] for a
+    /// vendor without character devices.
+    fn character_file(&self, index: u8, _render: &Path) -> Result<PathBuf, CharacterFileUnknown> {
+        Err(CharacterFileUnknown::NoDevice(index))
+    }
+
+    /// The id by which the driver names the GPU of the render node `render` in the calls that name
+    /// a GPU, or none for a driver whose calls name no GPU.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error number of the driver ioctl that tells the id.
+    fn gpu(&self, _render: &dyn Node) -> Result<Option<u32>, Errno> {
+        Ok(None)
+    }
 }
 
 pub type SessionCall<'a> = dyn FnMut(u32, &[u8], &[u8]) -> Option<Called<Vec<u8>>> + 'a;
+
+/// Calls an ioctl on a session of a host file of the device, as [`SessionCall`] on the session of
+/// the render node does.
+pub type FileCall<'a> = dyn FnMut(SessionFile, u32, &[u8], &[u8]) -> Option<Called<Vec<u8>>> + 'a;
+
+/// The calls of `query` on the render node.
+pub fn on_render<'a>(
+    query: &'a mut FileCall<'_>,
+) -> impl FnMut(u32, &[u8], &[u8]) -> Option<Called<Vec<u8>>> + 'a {
+    |nr, args, segments| query(SessionFile::Render, nr, args, segments)
+}
 
 #[cfg(test)]
 mod tests {

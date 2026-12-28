@@ -119,7 +119,8 @@ fn run_on(
         None,
         page_size(),
         SessionTables::default(),
-    );
+    )
+    .unwrap();
     let executed = session
         .call(DEVICE_QUERY, args.as_bytes(), &list(sent))
         .map_err(|error| error.errno())?;

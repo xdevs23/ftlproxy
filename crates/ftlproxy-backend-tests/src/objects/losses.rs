@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects};
+use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, SessionPeers};
 use ftlproxy_executor::CallError;
 use ftlproxy_log::{CompletionStep, RecordedId};
 use ftlproxy_residency_mirrored::Mirrored;
@@ -38,7 +38,10 @@ fn bytes_come_back_to_a_guest_that_is_held_or_not_at_all() {
         None,
         None,
         Box::new(Reset),
-        unshared(),
+        SessionPeers {
+            shares: unshared(),
+            listed: crate::listed_alone(),
+        },
         Arc::default(),
     );
     let object = setup.create(&[run(RAM, 1)]);

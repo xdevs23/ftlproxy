@@ -86,7 +86,7 @@ fn replies_are_decoded_under_the_names_of_their_queries() {
     ];
     let sha256 = "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81";
     assert_eq!(
-        report(&calls),
+        report(&calls).unwrap(),
         json!({
             "ENGINES": {
                 "size": 40,
@@ -115,7 +115,7 @@ fn a_gt_list_with_bytes_after_the_gts_that_it_counts_appears_as_hex() {
         Ok((size, Some(&gts))),
     )];
     assert_eq!(
-        report(&calls),
+        report(&calls).unwrap(),
         json!({ "GT_LIST": { "data": { "hex": hex(&gts) } } })
     );
 }
@@ -168,7 +168,7 @@ fn a_call_whose_argument_struct_does_not_parse_is_reported_as_unreadable() {
         },
     ];
     assert_eq!(
-        report(&calls),
+        report(&calls).unwrap(),
         json!({ "unreadable": [{ "args": "0102", "errno": 19 }, { "args": "03" }] })
     );
 }

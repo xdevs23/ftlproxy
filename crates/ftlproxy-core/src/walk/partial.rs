@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
 use super::{
-    Dir, Field, Link, Name, RecordList, Report, Rule, SubmittedWork, Syncs, Visitor, Walk,
+    Dir, Field, Link, Name, RecordList, Report, Rule, SignalSyncs, SubmittedWork, SyncArray,
+    Visitor, WaitSyncs, Walk,
 };
 
 /// A visitor that handles only the names of a walk, the lengths that the callee reports and the
@@ -14,7 +15,7 @@ pub trait PartialVisitor: Sized {
 
     /// # Errors
     ///
-    /// Fails with the error of the visitor.
+    /// Fails with the error that the visitor returns.
     fn names(&mut self, _field: &mut u32, _name: Name) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -23,14 +24,24 @@ pub trait PartialVisitor: Sized {
     ///
     /// # Errors
     ///
-    /// Fails with the error of the visitor.
+    /// Fails with the error that the visitor returns.
     fn file_vm(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// A field that the caller sets to zero, which [`Visitor::must_be_zero`] and
+    /// [`Visitor::reserved`] give.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error that the visitor returns.
+    fn zero_field<T: Field>(&mut self, _: &T) -> Result<(), Self::Error> {
         Ok(())
     }
 
     /// # Errors
     ///
-    /// Fails with the error of the visitor.
+    /// Fails with the error that the visitor returns.
     fn reported_out(
         &mut self,
         _ptr: &mut u64,
@@ -42,7 +53,7 @@ pub trait PartialVisitor: Sized {
 
     /// # Errors
     ///
-    /// Fails with the error of the visitor for the rule.
+    /// Fails with the error that the visitor returns for the rule.
     fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), Self::Error>;
 }
 
@@ -57,12 +68,12 @@ impl<P: PartialVisitor> Visitor for P {
         Ok(())
     }
 
-    fn must_be_zero<T: Field>(&mut self, _: &T) -> Result<(), P::Error> {
-        Ok(())
+    fn must_be_zero<T: Field>(&mut self, field: &T) -> Result<(), P::Error> {
+        PartialVisitor::zero_field(self, field)
     }
 
-    fn reserved<T: Field>(&mut self, _: &T) -> Result<(), P::Error> {
-        Ok(())
+    fn reserved<T: Field>(&mut self, field: &T) -> Result<(), P::Error> {
+        PartialVisitor::zero_field(self, field)
     }
 
     fn blob(&mut self, _: &mut u64, _: u32, _: Dir) -> Result<(), P::Error> {
@@ -90,10 +101,18 @@ impl<P: PartialVisitor> Visitor for P {
         Ok(())
     }
 
-    fn syncs<S: Syncs>(
+    fn syncs<S: WaitSyncs + SignalSyncs>(
         &mut self,
-        _: &mut u64,
-        _: &mut u32,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), P::Error> {
+        Ok(())
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SyncArray<'_>,
         _: SubmittedWork,
     ) -> Result<(), P::Error> {
         Ok(())

@@ -3,12 +3,12 @@
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 
-use ftlproxy_executor::{Events, Executor, discard_events};
+use ftlproxy_executor::{Events, Executor, SessionGroup, discard_events};
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{
     ChangeList, ExportId, Range, SessionEvent, SessionReply, SessionRequest, WatchId,
 };
+use ftlproxy_wire::{Errno, SessionFile};
 
 use super::{
     ECHOED, NO_ARGS, NO_SEGMENTS, OBJECT, OBJECT_LEN, StandInExecutor, WAITS_AT_BARRIER,
@@ -30,7 +30,13 @@ fn the_sessions_of_a_client_run_on_the_host_service_at_once() {
     with_host_service(executor, |address| {
         let remote = Remote::connect(address).unwrap();
         on_threads(SESSIONS, |_| {
-            let mut session = remote.open(discard_events()).unwrap();
+            let mut session = remote
+                .open(
+                    SessionGroup::distinct(),
+                    discard_events(),
+                    SessionFile::Render,
+                )
+                .unwrap();
             assert!(session.call(WAITS_AT_BARRIER, NO_ARGS, NO_SEGMENTS).is_ok());
         });
     });
@@ -49,7 +55,9 @@ fn sessions_on_many_threads_keep_their_requests_and_events_apart() {
 fn run_rounds(remote: &Remote, worker: usize) {
     let (sender, fired) = mpsc::channel();
     let events: Events = Arc::new(move |event| sender.send(event).unwrap());
-    let mut session = remote.open(events).unwrap();
+    let mut session = remote
+        .open(SessionGroup::distinct(), events, SessionFile::Render)
+        .unwrap();
     for round in 0..ROUNDS {
         let mark = u8::try_from((worker * ROUNDS + round) % usize::from(u8::MAX)).unwrap();
         let bytes = [mark; OBJECT_LEN];
@@ -107,7 +115,13 @@ fn control_requests_of_one_client_run_on_the_host_service_at_once() {
 fn releases_from_many_threads_each_release_their_own_export_once() {
     with_host_service(StandInExecutor::default(), |address| {
         let remote = Remote::connect(address).unwrap();
-        let mut session = remote.open(discard_events()).unwrap();
+        let mut session = remote
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         let exports: Vec<ExportId> = (0..CONTROL_CALLERS * 2)
             .map(|_| session.export(OBJECT).unwrap())
             .collect();

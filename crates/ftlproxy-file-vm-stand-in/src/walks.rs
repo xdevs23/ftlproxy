@@ -7,17 +7,19 @@ use core::num::NonZeroU32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use ftlproxy_core::walk::{
-    Backing, Binding, BoundObject, CallerSpan, Dir, DriverQueueState, MemoryObject, Name,
-    RecordList, Residence, Rule, Signal, SubmittedWork, SyncUse, Syncs, Visitor, VmRef, Walk,
+    Backing, Binding, BoundObject, CallerSpan, Dir, DriverQueueState, FactObject, MemoryObject,
+    Name, ObjectFact, PayloadWalk, RecordList, Residence, Rule, Signal, SignalSyncs, SubmittedWork,
+    SyncArray, SyncUse, Syncs, Visitor, VmRef, WaitSyncs, Walk,
 };
 use ftlproxy_wire::Errno;
 
 use crate::uapi::{
-    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, PointerGroup, PointerItem,
-    PointerTree, QueueCreate, QueueDestroy, RECORD_KIND_BATCH, RECORD_KIND_SIGNAL,
+    AsyncVa, BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, GemInfo,
+    MESSAGE_REVERSE, Message, PointerGroup, PointerItem, PointerTree, QUEUE_OBJECT_SIZE,
+    QueueCreate, QueueDestroy, QueueWithObjectCreate, RECORD_KIND_BATCH, RECORD_KIND_SIGNAL,
     RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn, RecordSubmitOut, SYNC_SIGNAL, SYNC_USER_FENCE,
-    Submit, SubmitRecord, SyncEntry, SyncPoint, UnionOp, UnionOpIn, UnionOpOut, VA_OP_MAP,
-    VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va, VaOp,
+    SplitSubmit, Submit, SubmitRecord, SyncEntry, SyncPoint, UnionOp, UnionOpIn, UnionOpOut,
+    VA_OP_MAP, VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va, VaOp,
 };
 
 /// Why the stand-in driver refuses a call.
@@ -29,10 +31,12 @@ pub enum Refusal {
     UnknownOperation,
     /// A wait for a user fence, which only signals.
     UserFenceWait,
+    UserFenceSignal,
     /// The point 0 of a timeline.
     TimelinePoint,
     /// A record kind that the driver does not know.
     UnknownRecord,
+    UnknownMessage,
 }
 
 impl Rule for Refusal {}
@@ -46,8 +50,6 @@ impl Walk for GemCreateWalk {
         if s.flags & !(GEM_CREATE_HOST | GEM_CREATE_VM_PRIVATE) != 0 {
             return v.deny(&Refusal::UnknownFlag);
         }
-        v.scalar(&mut s.size)?;
-        v.scalar(&mut s.flags)?;
         let residence = if s.flags & GEM_CREATE_HOST == 0 {
             Residence::GuestRam
         } else {
@@ -61,7 +63,24 @@ impl Walk for GemCreateWalk {
             unknown: Errno::ENOENT,
             export_refused: private.then_some(Errno::EPERM),
         };
-        v.names(&mut s.handle, new)
+        v.object_fact(&mut s.size, FactObject::New, ObjectFact::Size)?;
+        v.scalar(&mut s.flags)?;
+        v.names(&mut s.handle, new)?;
+        v.object_fact(&mut s.map_offset, FactObject::New, ObjectFact::MmapOffset)
+    }
+}
+
+pub(crate) struct GemInfoWalk;
+
+impl Walk for GemInfoWalk {
+    type Struct = GemInfo;
+
+    fn walk<V: Visitor>(s: &mut GemInfo, v: &mut V) -> Result<(), V::Error> {
+        let object = FactObject::Handle(s.handle);
+        v.names(&mut s.handle, Name::Object)?;
+        v.reserved(&s.pad)?;
+        v.object_fact(&mut s.size, object, ObjectFact::Size)?;
+        v.object_fact(&mut s.map_offset, object, ObjectFact::MmapOffset)
     }
 }
 
@@ -78,6 +97,29 @@ impl Walk for QueueCreateWalk {
         };
         v.names(&mut s.queue, new)?;
         v.reserved(&s.pad)
+    }
+}
+
+pub(crate) struct QueueWithObjectCreateWalk;
+
+impl Walk for QueueWithObjectCreateWalk {
+    type Struct = QueueWithObjectCreate;
+
+    fn walk<V: Visitor>(s: &mut QueueWithObjectCreate, v: &mut V) -> Result<(), V::Error> {
+        let queue = Name::NewQueue {
+            vm: VmRef::OfFile,
+            unknown: Errno::EINVAL,
+            state: DriverQueueState::new(0),
+        };
+        v.names(&mut s.queue, queue)?;
+        let object = Name::NewObject {
+            size: QUEUE_OBJECT_SIZE,
+            residence: Residence::Host,
+            vm: None,
+            unknown: Errno::EINVAL,
+            export_refused: None,
+        };
+        v.names(&mut s.object, object)
     }
 }
 
@@ -106,6 +148,33 @@ impl Walk for VaWalk {
         v.file_vm()?;
         v.array::<VaOpWalk>(&mut s.ops, s.num_ops, Dir::In)?;
         v.scalar(&mut s.num_ops)?;
+        v.reserved(&s.pad)
+    }
+}
+
+pub(crate) struct AsyncVaWalk;
+
+impl Walk for AsyncVaWalk {
+    type Struct = AsyncVa;
+
+    fn walk<V: Visitor>(s: &mut AsyncVa, v: &mut V) -> Result<(), V::Error> {
+        v.file_vm()?;
+        let bind = SubmittedWork::Bind {
+            queue: None,
+            completion: v.completion(VmRef::OfFile, Errno::EINVAL)?,
+            empty: s.num_ops == 0,
+        };
+        v.array::<VaOpWalk>(&mut s.ops, s.num_ops, Dir::In)?;
+        v.scalar(&mut s.num_ops)?;
+        let waits = SyncArray {
+            ptr: &mut s.waits,
+            count: &mut s.num_waits,
+        };
+        let signals = SyncArray {
+            ptr: &mut s.signals,
+            count: &mut s.num_signals,
+        };
+        v.split_syncs::<SyncPointWaitWalk, SyncPointSignalWalk>(waits, signals, bind)?;
         v.reserved(&s.pad)
     }
 }
@@ -186,7 +255,13 @@ impl Walk for SubmitWalk {
                 unknown: Errno::ENOENT,
             },
         )?;
-        v.syncs::<SyncWalk>(&mut s.syncs, &mut s.num_syncs, submitted)?;
+        v.syncs::<SyncWalk>(
+            SyncArray {
+                ptr: &mut s.syncs,
+                count: &mut s.num_syncs,
+            },
+            submitted,
+        )?;
         v.scalar(&mut s.address)
     }
 }
@@ -223,8 +298,27 @@ impl Walk for SyncWalk {
 }
 
 impl Syncs for SyncWalk {
-    fn signal(signal: Signal) -> SyncEntry {
-        match signal {
+    const MAX_ENTRIES: Option<u32> = None;
+
+    fn check(_: &SyncEntry, _: SubmittedWork) -> Result<(), &'static dyn Rule> {
+        Ok(())
+    }
+}
+
+impl WaitSyncs for SyncWalk {
+    fn wait_on_queue(queue: u32, point: u64) -> SyncEntry {
+        SyncEntry {
+            handle: queue,
+            flags: 0,
+            point,
+            addr: 0,
+        }
+    }
+}
+
+impl SignalSyncs for SyncWalk {
+    fn signal(signal: Signal) -> Result<SyncEntry, &'static dyn Rule> {
+        Ok(match signal {
             Signal::Timeline { handle, point } => SyncEntry {
                 handle,
                 flags: SYNC_SIGNAL,
@@ -237,20 +331,7 @@ impl Syncs for SyncWalk {
                 point: value,
                 addr,
             },
-        }
-    }
-
-    fn wait_on_queue(queue: u32, point: u64) -> SyncEntry {
-        SyncEntry {
-            handle: queue,
-            flags: 0,
-            point,
-            addr: 0,
-        }
-    }
-
-    fn check(_: &SyncEntry, _: SubmittedWork) -> Result<(), &'static dyn Rule> {
-        Ok(())
+        })
     }
 }
 
@@ -377,6 +458,70 @@ impl Walk for BatchInfoWalk {
     }
 }
 
+pub(crate) struct MessageWalk;
+
+impl Walk for MessageWalk {
+    type Struct = Message;
+
+    fn walk<V: Visitor>(s: &mut Message, v: &mut V) -> Result<(), V::Error> {
+        v.scalar(&mut s.kind)?;
+        v.reserved(&s.pad)
+    }
+
+    fn selector(s: &Message) -> Option<u32> {
+        Some(s.kind)
+    }
+}
+
+impl PayloadWalk for MessageWalk {
+    fn check_payload(s: &Message, _: &[u8]) -> Result<(), &'static dyn Rule> {
+        match s.kind {
+            MESSAGE_REVERSE => Ok(()),
+            _ => Err(&Refusal::UnknownMessage),
+        }
+    }
+}
+
+pub(crate) struct SplitSubmitWalk;
+
+impl Walk for SplitSubmitWalk {
+    type Struct = SplitSubmit;
+
+    fn walk<V: Visitor>(s: &mut SplitSubmit, v: &mut V) -> Result<(), V::Error> {
+        let queue = v.queue(s.queue, Errno::ENOENT)?;
+        let submitted = SubmittedWork::Exec {
+            queue: s.queue,
+            completion: queue.map(|queue| queue.completion),
+            writes_user_fences: Some(false),
+        };
+        v.names(
+            &mut s.queue,
+            Name::Queue {
+                unknown: Errno::ENOENT,
+            },
+        )?;
+        let waits = SyncArray {
+            ptr: &mut s.waits,
+            count: &mut s.num_waits,
+        };
+        let signals = SyncArray {
+            ptr: &mut s.signals,
+            count: &mut s.num_signals,
+        };
+        v.split_syncs::<SyncPointWaitWalk, SyncPointSignalWalk>(waits, signals, submitted)?;
+        v.reserved(&s.pad)?;
+        v.scalar(&mut s.address)
+    }
+}
+
+fn wait_on_queue_entry(queue: u32, point: u64) -> SyncPoint {
+    SyncPoint {
+        handle: queue,
+        pad: 0,
+        point,
+    }
+}
+
 struct SyncPointWaitWalk;
 
 impl Walk for SyncPointWaitWalk {
@@ -391,6 +536,20 @@ impl Walk for SyncPointWaitWalk {
     }
 }
 
+impl Syncs for SyncPointWaitWalk {
+    const MAX_ENTRIES: Option<u32> = None;
+
+    fn check(_: &SyncPoint, _: SubmittedWork) -> Result<(), &'static dyn Rule> {
+        Ok(())
+    }
+}
+
+impl WaitSyncs for SyncPointWaitWalk {
+    fn wait_on_queue(queue: u32, point: u64) -> SyncPoint {
+        wait_on_queue_entry(queue, point)
+    }
+}
+
 struct SyncPointSignalWalk;
 
 impl Walk for SyncPointSignalWalk {
@@ -402,6 +561,27 @@ impl Walk for SyncPointSignalWalk {
         }
         v.syncobj(&mut s.handle, Some(&mut s.point), SyncUse::Signal)?;
         v.reserved(&s.pad)
+    }
+}
+
+impl Syncs for SyncPointSignalWalk {
+    const MAX_ENTRIES: Option<u32> = None;
+
+    fn check(_: &SyncPoint, _: SubmittedWork) -> Result<(), &'static dyn Rule> {
+        Ok(())
+    }
+}
+
+impl SignalSyncs for SyncPointSignalWalk {
+    fn signal(signal: Signal) -> Result<SyncPoint, &'static dyn Rule> {
+        let Signal::Timeline { handle, point } = signal else {
+            return Err(&Refusal::UserFenceSignal);
+        };
+        Ok(SyncPoint {
+            handle,
+            pad: 0,
+            point,
+        })
     }
 }
 
@@ -451,11 +631,7 @@ impl RecordList for SubmitRecords {
     }
 
     fn wait_entry(queue: u32, point: u64) -> SyncPoint {
-        SyncPoint {
-            handle: queue,
-            pad: 0,
-            point,
-        }
+        wait_on_queue_entry(queue, point)
     }
 
     fn signal_record(signal: Signal) -> (SubmitRecord, SyncPoint) {
@@ -505,6 +681,7 @@ mod tests {
             size: 4096,
             flags,
             handle: 0,
+            map_offset: 0,
         };
         let mut recorded = RecordedNames::default();
         GemCreateWalk::walk(&mut create, &mut recorded).unwrap();
@@ -530,5 +707,26 @@ mod tests {
             export_refused: None,
         };
         assert_eq!(named(GEM_CREATE_HOST), [shared]);
+    }
+
+    #[test]
+    fn a_sync_point_signals_a_timeline_point_and_fails_for_a_user_fence() {
+        let timeline = Signal::Timeline {
+            handle: 6,
+            point: 41,
+        };
+        let entry = SyncPoint {
+            handle: 6,
+            pad: 0,
+            point: 41,
+        };
+        assert_eq!(SyncPointSignalWalk::signal(timeline).unwrap(), entry);
+
+        let user_fence = Signal::UserFence {
+            addr: 0x1000,
+            value: 1,
+        };
+        let rule = SyncPointSignalWalk::signal(user_fence).unwrap_err();
+        assert_eq!(rule.downcast(), Some(&Refusal::UserFenceSignal));
     }
 }

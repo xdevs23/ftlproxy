@@ -6,17 +6,18 @@
 use ftlproxy_core::walk::Completion;
 use ftlproxy_exec_emulated::Emulated;
 use ftlproxy_executor::{
-    CallError, InProcessExecutor, InProcessSession, MemoryError, discard_events,
+    CallError, InProcessExecutor, InProcessSession, MemoryError, SessionGroup, discard_events,
 };
 use ftlproxy_file_vm_stand_in::StandIn;
 use ftlproxy_file_vm_stand_in::uapi::{
-    GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_QUEUE_CREATE,
-    IOCTL_UNION_OP, IOCTL_VA, QueueCreate, UnionOp, UnionOpIn, VA_OP_MAP, VA_OP_UNMAP, Va, VaOp,
+    AsyncVa, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_ASYNC_VA, IOCTL_GEM_CREATE,
+    IOCTL_QUEUE_CREATE, IOCTL_UNION_OP, IOCTL_VA, QueueCreate, UnionOp, UnionOpIn, VA_OP_MAP,
+    VA_OP_UNMAP, Va, VaOp,
 };
 use ftlproxy_uapi::ioc_nr;
-use ftlproxy_wire::Errno;
 use ftlproxy_wire::segment;
 use ftlproxy_wire::session::{ObjectId, SessionVm};
+use ftlproxy_wire::{Errno, SessionFile};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{PAGE, call, call_for_effect, page, synthetic_snapshot_without_calls};
@@ -29,7 +30,11 @@ fn session(file_vm: Option<Completion>) -> Box<dyn InProcessSession> {
         synthetic_snapshot_without_calls(),
         page(),
     )
-    .open_in_process(discard_events())
+    .open_in_process(
+        SessionGroup::distinct(),
+        discard_events(),
+        SessionFile::Render,
+    )
     .unwrap()
 }
 
@@ -38,6 +43,7 @@ fn create_with_flags(session: &mut dyn InProcessSession, flags: u32) -> Result<u
         size: PAGE,
         flags,
         handle: 0,
+        map_offset: 0,
     };
     Ok(call(session, ioc_nr(IOCTL_GEM_CREATE), &create, &[])?.handle)
 }
@@ -52,9 +58,21 @@ fn va(session: &mut dyn InProcessSession, op: VaOp) -> Result<(), Errno> {
         pad: 0,
         ops: 0,
     };
+    call_for_effect(session, ioc_nr(IOCTL_VA), &va, &op_segment(op))
+}
+
+fn async_va(session: &mut dyn InProcessSession, op: VaOp) -> Result<(), Errno> {
+    let va = AsyncVa {
+        num_ops: 1,
+        ..AsyncVa::default()
+    };
+    call_for_effect(session, ioc_nr(IOCTL_ASYNC_VA), &va, &op_segment(op))
+}
+
+fn op_segment(op: VaOp) -> Vec<u8> {
     let mut segments = Vec::new();
     segment::append(&mut segments, op.as_bytes()).unwrap();
-    call_for_effect(session, ioc_nr(IOCTL_VA), &va, &segments)
+    segments
 }
 
 fn map(object: u32) -> VaOp {
@@ -80,6 +98,26 @@ fn binds_run_in_the_vm_of_the_file_without_any_ioctl_that_creates_a_vm() {
     };
     va(&mut *session, unmap).unwrap();
     assert_eq!(session.unbind(SessionVm::OfFile, ADDR, PAGE), Ok(()));
+}
+
+#[test]
+fn an_asynchronous_bind_into_the_vm_of_the_file_runs_once_the_default_bind_queue_is_requested() {
+    let mut session = session(Some(Completion::Syncobj));
+    let object = create(&mut *session);
+    assert_eq!(async_va(&mut *session, map(object)), Err(Errno::EINVAL));
+
+    let bind_queue = session.default_bind_queue(SessionVm::OfFile);
+    assert!(bind_queue.is_ok(), "{bind_queue:?}");
+    assert_eq!(async_va(&mut *session, map(object)), Ok(()));
+}
+
+#[test]
+fn a_request_for_the_default_bind_queue_fails_with_enoent_when_files_do_not_have_vms() {
+    let mut session = session(None);
+    assert!(matches!(
+        session.default_bind_queue(SessionVm::OfFile),
+        Err(CallError::Refused(Errno::ENOENT))
+    ));
 }
 
 #[test]

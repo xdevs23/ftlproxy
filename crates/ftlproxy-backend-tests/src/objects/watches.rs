@@ -239,3 +239,112 @@ fn a_watch_of_the_guest_fires_with_the_id_of_the_guest() {
         .unwrap();
     assert_eq!(setup.seen(), [], "the watch fired");
 }
+
+#[test]
+fn a_watch_of_the_file_of_a_render_session_is_refused_with_enodev() {
+    let mut setup = Setup::new();
+    setup.forget_seen();
+    assert!(matches!(
+        setup.objects.watch_file(&mut setup.executor, WatchId(1)),
+        Err(CallError::Refused(Errno::ENODEV))
+    ));
+    assert_eq!(setup.seen(), []);
+}
+
+mod character_file {
+    use std::sync::Arc;
+
+    use ftlproxy_backend_objects::{Guest, HoldTimes, Objects, SessionPeers};
+    use ftlproxy_core::character::FileRegistry;
+    use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
+    use ftlproxy_core::walk::{Feature, Ioctl, Operation, Registry, Visitor};
+    use ftlproxy_executor::CallError;
+    use ftlproxy_residency_mirrored::Mirrored;
+    use ftlproxy_wire::session::{SessionEvent, WatchId};
+    use ftlproxy_wire::{Errno, SessionFile};
+
+    use super::super::recording_session::{RecordedRequest, RecordingSession};
+    use super::super::setup::Setup;
+
+    #[derive(Clone, Copy)]
+    struct CharacterFileRegistry;
+
+    impl FileRegistry for CharacterFileRegistry {
+        fn file(&self) -> SessionFile {
+            SessionFile::Character(0)
+        }
+    }
+
+    impl Registry for CharacterFileRegistry {
+        fn ioctl<V: Visitor>(&self, _: u32) -> Option<Ioctl<V>> {
+            None
+        }
+    }
+
+    impl Policy for CharacterFileRegistry {
+        fn check_use(&self, _: &dyn Feature) -> Result<(), UseDenied> {
+            Ok(())
+        }
+
+        fn host_rewrite(&self, _: Operation) -> Option<HostRewrite> {
+            None
+        }
+    }
+
+    struct QuietGuest;
+
+    impl Guest for QuietGuest {
+        fn hold(&self) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn resume(&self, _: HoldTimes) {}
+    }
+
+    #[test]
+    fn a_watch_of_the_file_of_a_session_fires_back_under_the_id_of_the_guest_and_reads_nothing() {
+        let mut executor = RecordingSession::default();
+        let memory = Setup::new().memory;
+        let mut objects: Objects<CharacterFileRegistry> = Objects::new(
+            CharacterFileRegistry,
+            Arc::new(Mirrored),
+            None,
+            None,
+            Box::new(QuietGuest),
+            SessionPeers {
+                shares: crate::unshared(),
+                listed: crate::listed_alone(),
+            },
+            Arc::default(),
+        );
+        let guest = WatchId(9);
+        objects.watch_file(&mut executor, guest).unwrap();
+        assert!(matches!(
+            objects.watch_file(&mut executor, guest),
+            Err(CallError::Refused(Errno::EBUSY))
+        ));
+        assert_eq!(
+            executor.seen.take(),
+            [RecordedRequest::WatchFile(WatchId(1))]
+        );
+
+        let fired = |watch| SessionEvent::WatchFired {
+            watch,
+            result: Err(Errno::EIO),
+        };
+        assert_eq!(
+            objects
+                .reported(&mut executor, &memory, vec![fired(WatchId(1))])
+                .unwrap(),
+            [fired(guest)]
+        );
+        assert_eq!(executor.seen.take(), [], "a file holds no bytes of objects");
+        assert_eq!(
+            objects
+                .reported(&mut executor, &memory, vec![fired(WatchId(1))])
+                .unwrap(),
+            [],
+            "a watch fires once"
+        );
+    }
+}

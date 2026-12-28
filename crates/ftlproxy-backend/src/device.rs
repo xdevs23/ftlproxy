@@ -6,15 +6,17 @@ use std::sync::mpsc::{self, SendError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 
-use ftlproxy_backend_objects::{Bind, Objects, ObjectsConfig, ReleaseExport, Shares};
+use ftlproxy_backend_objects::{
+    Bind, ExecutorSessions, Objects, ObjectsConfig, ReleaseExport, SessionPeers, Shares,
+};
 use ftlproxy_backend_region::{Region, Reset, SessionIds};
 use ftlproxy_core::host::HostVendor;
-use ftlproxy_executor::{Events, Executor, Session as _};
+use ftlproxy_executor::{Events, Executor, Session as _, SessionGroup};
 use ftlproxy_log::Log;
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::Residency;
 use ftlproxy_wire::session::SessionEvent;
-use ftlproxy_wire::{Errno, Event, Identity, Reply, Request, RequestId, SessionId};
+use ftlproxy_wire::{Errno, Event, Identity, Reply, Request, RequestId, SessionFile, SessionId};
 use virtio_queue::QueueOwnedT;
 use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
 
@@ -43,6 +45,7 @@ pub(crate) struct DeviceConfig {
 
 pub(crate) struct Device<R, E: DeviceExecutor + ?Sized = dyn Executor> {
     executor: Arc<E>,
+    group: SessionGroup,
     registry: R,
     residency: Arc<dyn Residency>,
     bind: Option<Arc<dyn Bind>>,
@@ -51,6 +54,7 @@ pub(crate) struct Device<R, E: DeviceExecutor + ?Sized = dyn Executor> {
     hello: Arc<dyn HelloReplies>,
     release: ReleaseExport,
     shares: Mutex<Arc<Shares>>,
+    executor_sessions: Mutex<Arc<ExecutorSessions>>,
     display_enabled: bool,
     display_release: DisplayRelease,
     display_limits: DisplayLimits,
@@ -112,7 +116,9 @@ where
             log,
         });
         Device {
+            group: SessionGroup::distinct(),
             shares: Mutex::new(Arc::new(Shares::new(release.clone()))),
+            executor_sessions: Mutex::default(),
             release,
             display_enabled: config.display_enabled,
             display_release,
@@ -180,8 +186,8 @@ where
         };
         let (session, job) = match request {
             Request::Hello { .. } => return self.hello(generation, chain, id, rings),
-            Request::OpenSession => {
-                let opened = self.open(generation, rings);
+            Request::OpenSession { file } => {
+                let opened = self.open(generation, rings, file);
                 let reply = opened.map(|session| Reply::SessionOpened { session });
                 rings.complete::<&[u8]>(generation, chain, id, reply);
                 return generation;
@@ -197,8 +203,11 @@ where
                 },
             ),
             Request::MapRegion(object) => (object.session, Job::Map(object.object)),
+            Request::MapFile { session, len } => (session, Job::MapFile(len)),
+            Request::UnmapFile { session } => (session, Job::UnmapFile),
             Request::Watch { session, watch } => (session, Job::Watch(watch)),
             Request::WatchQueue { session, watch } => (session, Job::WatchQueue(watch)),
+            Request::WatchFile { session, watch } => (session, Job::WatchFile(watch)),
             Request::CancelWatch { session, watch } => (session, Job::CancelWatch(watch)),
             Request::Export { object, share } => (
                 object.session,
@@ -208,6 +217,7 @@ where
                 },
             ),
             Request::Import { session, share } => (session, Job::Import(share)),
+            Request::DefaultBindQueue { session, vm } => (session, Job::DefaultBindQueue(vm)),
             Request::ReleaseShare { exporter, share } => {
                 let release = Release {
                     generation,
@@ -421,14 +431,15 @@ where
         }
     }
 
-    fn open(&self, generation: u64, rings: &Rings) -> Result<SessionId, Errno> {
+    fn open(&self, generation: u64, rings: &Rings, file: SessionFile) -> Result<SessionId, Errno> {
+        let registry = self.registry.on(file).ok_or(Errno::ENODEV)?;
         let (id, display) = {
-            let mut sessions = lock(&self.shared.sessions);
+            let sessions = lock(&self.shared.sessions);
             if generation != self.shared.generation() {
                 return Err(Errno::ECANCELED);
             }
-            sessions.last = sessions.last.checked_add(1).ok_or(Errno::ENOMEM)?;
-            (SessionId(sessions.last), lock(&self.display).clone())
+            let id = sessions.ids.next().ok_or(Errno::ENOMEM)?;
+            (id, lock(&self.display).clone())
         };
         let (sender, receiver) = mpsc::channel();
         let sender = Arc::new(sender);
@@ -443,21 +454,21 @@ where
             needs_session_events.clone(),
             session_open.clone(),
         );
-        let session = self.executor.open_session(events)?;
+        let session = self.executor.open_session(self.group, events, file)?;
         let mut sessions = lock(&self.shared.sessions);
         if generation != self.shared.generation() {
             return Err(Errno::ECANCELED);
         }
         let rings = rings.clone();
         let executor = session.id();
+        let ids = SessionIds {
+            device: id,
+            executor,
+        };
         let region = self.region.as_ref().map(|region| {
             let queues = SessionQueues {
                 rings: rings.clone(),
                 generation,
-            };
-            let ids = SessionIds {
-                device: id,
-                executor,
             };
             region.session(generation, ids, Box::new(queues))
         });
@@ -469,12 +480,15 @@ where
         };
         let shares = lock(&self.shares).clone();
         let objects = Objects::<R, E::Session>::new(
-            self.registry,
+            registry,
             self.residency.clone(),
             self.bind.clone(),
             region,
             Box::new(guest),
-            shares.clone(),
+            SessionPeers {
+                shares: shares.clone(),
+                listed: lock(&self.executor_sessions).list(ids)?,
+            },
             needs_session_events,
         );
         let io_pool = self.io_pool.clone();
@@ -513,6 +527,7 @@ where
         sessions.open.clear();
         let fresh = Arc::new(Shares::new(self.release.clone()));
         let ended = std::mem::replace(&mut *lock(&self.shares), fresh);
+        *lock(&self.executor_sessions) = Arc::default();
         let fresh_display = Arc::new(DisplayExports::new(
             self.display_release.clone(),
             self.display_limits,

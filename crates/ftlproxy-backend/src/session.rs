@@ -13,12 +13,14 @@ use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::CallError;
 use ftlproxy_log::{Cause, Event as LogEvent, RegionMapOutcome, RegionStep};
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_wire::session::{Fence, ObjectId, QueueWatch, SessionEvent, Watch, WatchId};
+use ftlproxy_wire::session::{
+    Fence, ObjectId, QueueWatch, SessionEvent, SessionVm, Watch, WatchId,
+};
 use ftlproxy_wire::{DisplayToken, Errno, Event, Loss, Reply, RequestId, SessionId, ShareId};
 use vm_memory::GuestMemoryMmap;
 
 use crate::bind_worker::{BindWorker, PendingBind};
-use crate::delivery::Rings;
+use crate::delivery::{self, CallBudget, Rings};
 use crate::display::DisplayExports;
 use crate::io_pool::{IoPool, SessionIo};
 use crate::shared::Chain;
@@ -71,14 +73,18 @@ pub(crate) enum Job {
     },
     Close,
     Map(ObjectId),
+    MapFile(u64),
+    UnmapFile,
     Watch(Watch),
     WatchQueue(QueueWatch),
+    WatchFile(WatchId),
     CancelWatch(WatchId),
     Export {
         object: ObjectId,
         share: ShareId,
     },
     Import(ShareId),
+    DefaultBindQueue(SessionVm),
     ExportDisplayBuffer(ObjectId),
     SyncDisplayBuffer(DisplayToken),
     ExportDisplayTimeline,
@@ -246,30 +252,32 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<R, S> {
                 .complete::<&[u8]>(generation, chain, request, Err(Errno::EINVAL));
             return;
         };
-        if !matches!(job, Job::Close) && self.context.lost.load(Ordering::Acquire) {
+        if !matches!(job, Job::Close | Job::UnmapFile) && self.context.lost.load(Ordering::Acquire)
+        {
             self.context
                 .rings
                 .complete::<&[u8]>(generation, chain, request, Err(Errno::ECANCELED));
             return;
         }
+        let max_return_segments = match job_segment_budget(&chain, &job) {
+            CallBudget::Segments(budget) => budget,
+            short => {
+                self.complete_budget_error(generation, chain, request, short);
+                return;
+            }
+        };
         let memory = self.context.rings.shared.ram();
-        let id = self.context.session;
-        let display = &self.context.display;
-        let workers = Workers {
-            io: &self.session_io,
-            binds: &self.bind_worker,
+        let run_context = RunContext {
+            id: self.context.session,
+            memory: &memory,
+            display: &self.context.display,
+            workers: Workers {
+                io: &self.session_io,
+                binds: &self.bind_worker,
+            },
+            max_return_segments,
         };
-        let run = || {
-            run_job(
-                id,
-                session.as_mut(),
-                objects,
-                &memory,
-                display,
-                workers,
-                job,
-            )
-        };
+        let run = || run_job(run_context, session.as_mut(), objects, job);
         let ran = panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
             self.context.lose_cause(Cause::Panicked);
             Err(CallError::Lost.into())
@@ -324,6 +332,23 @@ impl<R: HostVendor, S: SessionOps + ?Sized> SessionThread<R, S> {
                 .open
                 .remove(&self.context.session);
         }
+    }
+
+    fn complete_budget_error(
+        &self,
+        generation: u64,
+        chain: Chain,
+        request: RequestId,
+        budget: CallBudget,
+    ) {
+        let reply = match budget {
+            CallBudget::TooShort { needed } => Ok(Reply::TooShort { needed }),
+            CallBudget::Refused(errno) => Err(errno),
+            CallBudget::Segments(_) => return,
+        };
+        self.context
+            .rings
+            .complete::<&[u8]>(generation, chain, request, reply);
     }
 
     fn report(&mut self, events: Vec<SessionEvent>) {
@@ -407,15 +432,29 @@ struct Workers<'a> {
     binds: &'a BindWorker,
 }
 
-fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
+#[derive(Clone, Copy)]
+struct RunContext<'a> {
     id: SessionId,
+    memory: &'a GuestMemoryMmap,
+    display: &'a DisplayExports,
+    workers: Workers<'a>,
+    max_return_segments: u32,
+}
+
+fn job_segment_budget(chain: &Chain, job: &Job) -> CallBudget {
+    let Job::Call { args, .. } = job else {
+        return CallBudget::Segments(0);
+    };
+    delivery::call_segment_budget(chain, args.len()).unwrap_or(CallBudget::Refused(Errno::EIO))
+}
+
+fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
+    context: RunContext<'_>,
     session: &mut S,
     objects: &mut Objects<R, S>,
-    memory: &GuestMemoryMmap,
-    display: &DisplayExports,
-    workers: Workers<'_>,
     job: Job,
 ) -> Result<Ran, Failure> {
+    let done = Ok(Ran::Reply(Reply::Done));
     match job {
         Job::Call {
             nr,
@@ -428,52 +467,68 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
                 args: &args,
                 segments: &segments,
                 pages: &mut pages,
+                max_return_segments: context.max_return_segments,
             };
-            let forwarded = objects.call(session, memory, call, |target| match target {
-                DrainTarget::Binds => workers.binds.drain_or_lost(),
-                DrainTarget::Object(object) => workers.io.drain_object(object),
-                DrainTarget::Vm(vm) => workers.io.drain_vm(vm),
-                DrainTarget::Queue(queue) => workers.io.drain_queue(queue),
+            let forwarded = objects.call(session, context.memory, call, |target| match target {
+                DrainTarget::Binds => context.workers.binds.drain_or_lost(),
+                DrainTarget::Object(object) => context.workers.io.drain_object(object),
+                DrainTarget::Vm(vm) => context.workers.io.drain_vm(vm),
+                DrainTarget::Queue(queue) => context.workers.io.drain_queue(queue),
             })?;
             Ok(Ran::Called(forwarded))
         }
-        Job::Map(object) => {
-            let offset = objects.map(session, object)?;
-            Ok(Ran::Reply(Reply::Mapped { offset }))
+        Job::Map(object) => Ok(Ran::Reply(Reply::Mapped {
+            offset: objects.map(session, object)?,
+        })),
+        Job::MapFile(len) => {
+            let (offset, writable) = objects.map_file(session, len)?;
+            Ok(Ran::Reply(Reply::FileMapped { offset, writable }))
+        }
+        Job::UnmapFile => {
+            objects.unmap_file();
+            done
         }
         Job::Watch(watch) => {
-            objects.watch(session, memory, watch)?;
-            Ok(Ran::Reply(Reply::Done))
+            objects.watch(session, context.memory, watch)?;
+            done
         }
         Job::WatchQueue(watch) => {
-            objects.watch_queue(session, memory, watch)?;
-            Ok(Ran::Reply(Reply::Done))
+            objects.watch_queue(session, context.memory, watch)?;
+            done
+        }
+        Job::WatchFile(watch) => {
+            objects.watch_file(session, watch)?;
+            done
         }
         Job::CancelWatch(watch) => {
             objects.cancel_watch(session, watch)?;
-            Ok(Ran::Reply(Reply::Done))
+            done
         }
         Job::Export { object, share } => {
             objects.export(session, object, share)?;
-            Ok(Ran::Reply(Reply::Done))
+            done
         }
-        Job::Import(share) => {
-            let object = objects.import(session, share)?;
-            Ok(Ran::Reply(Reply::Imported { object }))
-        }
+        Job::Import(share) => Ok(Ran::Reply(Reply::Imported {
+            object: objects.import(session, share)?,
+        })),
+        Job::DefaultBindQueue(vm) => Ok(Ran::Reply(Reply::DefaultBindQueue {
+            queue: session.as_session().default_bind_queue(vm)?,
+        })),
         Job::ExportDisplayBuffer(object) => {
-            let (export, size) = objects.export_display_buffer(session, memory, object)?;
-            let token = display.insert_buffer(id, object, export, size)?;
+            let (export, size) = objects.export_display_buffer(session, context.memory, object)?;
+            let token = context
+                .display
+                .insert_buffer(context.id, object, export, size)?;
             Ok(Ran::Reply(Reply::DisplayBufferExported { token, size }))
         }
         Job::SyncDisplayBuffer(token) => {
-            let object = display.buffer_for_session(id, token)?;
-            objects.sync_display_buffer(session, memory, object)?;
-            Ok(Ran::Reply(Reply::Done))
+            let object = context.display.buffer_for_session(context.id, token)?;
+            objects.sync_display_buffer(session, context.memory, object)?;
+            done
         }
         Job::ExportDisplayTimeline => {
             let timeline = session.as_session().export_timeline()?;
-            let token = display.insert_timeline(id, timeline)?;
+            let token = context.display.insert_timeline(context.id, timeline)?;
             Ok(Ran::Reply(Reply::DisplayTimelineExported { token }))
         }
         Job::SignalDisplayTimeline {
@@ -482,20 +537,20 @@ fn run_job<R: HostVendor, S: SessionOps + ?Sized>(
             point,
             after,
         } => {
-            let timeline = display.timeline_for_session(owner, token)?;
+            let timeline = context.display.timeline_for_session(owner, token)?;
             session
                 .as_session()
                 .signal_timeline(timeline, point, after)?;
-            Ok(Ran::Reply(Reply::Done))
+            done
         }
         Job::WatchDisplayTimeline { token, point } => {
-            if let Some(timeline) = display.watch_timeline(id, token, point)?
+            if let Some(timeline) = context.display.watch_timeline(context.id, token, point)?
                 && let Err(error) = session.as_session().watch_timeline(timeline, point)
             {
-                display.unwatch_timeline(timeline, point);
+                context.display.unwatch_timeline(timeline, point);
                 return Err(error.into());
             }
-            Ok(Ran::Reply(Reply::Done))
+            done
         }
         Job::Close => Ok(Ran::Closed),
     }

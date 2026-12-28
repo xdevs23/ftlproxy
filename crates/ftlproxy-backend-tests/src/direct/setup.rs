@@ -3,9 +3,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, Shares};
+use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, SessionPeers, Shares};
 use ftlproxy_backend_region::{Region, SessionIds};
 use ftlproxy_backend_region_fake::{self as fake, Fake};
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
 use ftlproxy_core::walk::{Completion, Feature, Ioctl, Operation, Registry, Visitor};
@@ -56,6 +57,8 @@ impl Registry for Counting {
         xe_vendor().file_vm()
     }
 }
+
+impl FileRegistry for Counting {}
 
 impl Policy for Counting {
     fn check_use(&self, used: &dyn Feature) -> Result<(), UseDenied> {
@@ -126,7 +129,10 @@ impl Device {
                 Some(residency),
                 Some(session_region),
                 Box::new(NoHold),
-                shares,
+                SessionPeers {
+                    shares,
+                    listed: crate::listed_alone(),
+                },
                 Arc::default(),
             ),
             executor: Box::new(executor),
@@ -165,6 +171,7 @@ impl Setup {
                 args: args.as_bytes(),
                 segments,
                 pages: &mut list,
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         )?;

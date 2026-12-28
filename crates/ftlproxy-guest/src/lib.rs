@@ -9,10 +9,11 @@
 //! runs in the guest alone. The module provides the registry of the ioctls, the memory of the
 //! caller, the backend link with the objects, syncobjs, VMs and queues of the file, the facts of
 //! the guest and the buffers through the traits here. [`session`] contains the sessions of a link
-//! and of each guest file, [`file`](mod@file) the rest of the state of a guest file, and
-//! [`request`] the state of one request. [`timeline`] tracks the points of the work of a queue up
-//! to the one that completed, [`wait`] runs the waits for user fences, with their watches on the
-//! host, and [`share`] gives an object that files share a host object in the session of each.
+//! and of each guest file, [`file`](mod@file) the rest of the state of a guest file, [`request`] the
+//! state of one request, and [`readiness`] the readiness of a file of a character device for a
+//! poll. [`timeline`] tracks the points of the work of a queue up to the one that completed,
+//! [`wait`] runs the waits for user fences, with their watches on the host, and [`share`] gives an
+//! object that files share a host object in the session of each.
 //!
 //! The vendor crate implements the [`Driver`] of a vendor. [`forward`] reads from the driver which
 //! ioctls to forward, which ioctls the guest handles itself, and how the guest rewrites the data
@@ -39,7 +40,9 @@ use ftlproxy_core::walk::{CallerMemory, MemoryObject, Residence};
 use ftlproxy_walk::Reported;
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{Executed, Fence, QueueId, SessionVm};
-use ftlproxy_wire::{Buffer, Call, Called, Errno, Reply, Request, SessionId, called_len};
+use ftlproxy_wire::{
+    Buffer, Call, Called, Errno, REPLY_LEN, Reply, Request, SessionId, called_len,
+};
 use zerocopy::IntoBytes;
 
 use local::LocalCall;
@@ -48,6 +51,7 @@ pub mod display;
 pub mod file;
 mod local;
 mod marshal;
+pub mod readiness;
 pub mod request;
 pub mod rewrite;
 pub mod session;
@@ -58,7 +62,9 @@ pub mod wait;
 pub use file::{
     CallerObject, File, Object, Shared, Submitted, Vm, VmMap, Wait, enter_file_vm, shared,
 };
-pub use marshal::{Intents, Marshal, MemoryObjects, New, NewObject, Pass, Unmarshal, UserFence};
+pub use marshal::{
+    Intents, Marshal, MemoryObjects, NewObject, Pass, Unmarshal, UserFence, VmOrQueue,
+};
 pub use wait::Waits;
 
 /// The memory of the process that issued the ioctl.
@@ -154,11 +160,13 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         reply_len,
         intents,
     } = marshalled;
+    let bind_queue = default_bind_queue(backend, file, &intents)?;
     let mut pages = B::default();
-    match intents.new {
-        Some(New::Object(new)) => file.allocate(new, &mut pages)?,
-        Some(New::Queue | New::Vm) => file.reserve_queue()?,
-        None => {}
+    if let Some(new) = intents.new_object {
+        file.allocate(new, &mut pages)?;
+    }
+    if intents.new_vm_or_queue == Some(VmOrQueue::Queue) {
+        file.reserve_queue()?;
     }
     if intents.signals_point {
         file.reserve_proxy()?;
@@ -207,15 +215,7 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         called,
         fence,
         banned_queue,
-        bind_queue,
-    } = match reply {
-        Reply::Called(executed) => executed,
-        Reply::Failed(errno) => return Err(errno),
-        _ => return Err(Errno::EIO),
-    };
-    if called.args.len() != args.len() {
-        return Err(Errno::EIO);
-    }
+    } = check_reply(reply, args.len(), bind_queue)?;
     if let Some(queue) = banned_queue {
         file.ban_queue(queue);
     }
@@ -224,7 +224,6 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
         called,
         session,
         fence,
-        bind_queue,
         intents,
         rewrite,
         bracket,
@@ -238,11 +237,31 @@ pub fn forward<D: Driver, K: Backend + Waits, F: File, M: UserMemory, B: Buffer 
     Ok(())
 }
 
+fn check_reply(
+    reply: Reply<&mut [u8]>,
+    args_len: usize,
+    bind_queue: Option<QueueId>,
+) -> Result<Executed<&mut [u8]>, Errno> {
+    let executed = match reply {
+        Reply::Called(executed) => executed,
+        Reply::Failed(errno) => return Err(errno),
+        _ => return Err(Errno::EIO),
+    };
+    if executed.called.args.len() != args_len {
+        return Err(Errno::EIO);
+    }
+    if let (Some(queue), Some(fence)) = (bind_queue, executed.fence)
+        && fence.queue != queue
+    {
+        return Err(Errno::EIO);
+    }
+    Ok(executed)
+}
+
 struct Returned<'r> {
     called: Called<&'r mut [u8]>,
     session: SessionId,
     fence: Option<Fence>,
-    bind_queue: Option<QueueId>,
     intents: Intents,
     rewrite: Option<&'static Rewrite>,
     bracket: Option<Bracket>,
@@ -263,7 +282,6 @@ fn finish<D: Driver, F: File, M: UserMemory>(
         mut called,
         session,
         fence,
-        bind_queue,
         intents,
         rewrite,
         bracket,
@@ -287,8 +305,7 @@ fn finish<D: Driver, F: File, M: UserMemory>(
         called.args,
         result,
         segments,
-    )
-    .with_bind_queue(bind_queue);
+    );
     unmarshal
         .walk(args, &mut unmarshaller)
         .map_err(|error| error.or_size(Errno::EIO))?;
@@ -315,10 +332,55 @@ fn reserve<V: VmMap>(vms: &mut V, intents: &Intents) -> Result<(), Errno> {
         let reserved = vm.bindings.reserve(intents.operations);
         reserved.map_err(|_| Errno::ENOMEM)?;
     }
-    if intents.new == Some(New::Vm) {
+    if intents.new_vm_or_queue == Some(VmOrQueue::Vm) {
         vms.reserve().map_err(|_| Errno::ENOMEM)?;
     }
     Ok(())
+}
+
+fn default_bind_queue<K: Backend, F: File>(
+    backend: &mut K,
+    file: &mut F,
+    intents: &Intents,
+) -> Result<Option<QueueId>, Errno> {
+    if !intents.binds_on_default_queue() {
+        return Ok(None);
+    }
+    let vm = intents.vm.ok_or(Errno::EINVAL)?;
+    match bind_queue_of(file, vm)? {
+        Some(queue) => Ok(Some(queue)),
+        None => request_bind_queue(backend, file, vm).map(Some),
+    }
+}
+
+fn request_bind_queue<K: Backend, F: File>(
+    backend: &mut K,
+    file: &mut F,
+    vm: SessionVm,
+) -> Result<QueueId, Errno> {
+    file.serialize()?;
+    if let Some(added_meanwhile) = bind_queue_of(file, vm)? {
+        return Ok(added_meanwhile);
+    }
+    file.reserve_queue()?;
+    let request = Request::DefaultBindQueue {
+        session: backend.session()?,
+        vm,
+    };
+    let queue = match backend.call(&request, REPLY_LEN, Wait::Killable)? {
+        Reply::DefaultBindQueue { queue } => queue,
+        Reply::Failed(errno) => return Err(errno),
+        _ => return Err(Errno::EIO),
+    };
+    file.add_bind_queue(queue)?;
+    let added = file.vms(|vms| vms.get(vm).map(|vm| vm.bind_queue = Some(queue)));
+    added.ok_or(Errno::EIO)?;
+    Ok(queue)
+}
+
+fn bind_queue_of<F: File>(file: &mut F, vm: SessionVm) -> Result<Option<QueueId>, Errno> {
+    let queue = file.vms(|vms| vms.get(vm).map(|vm| vm.bind_queue));
+    queue.ok_or(Errno::EINVAL)
 }
 
 fn confirm_lengths<D: Driver, K: Backend, F: File, M: UserMemory, B: Buffer + Default>(
@@ -341,6 +403,9 @@ fn confirm_lengths<D: Driver, K: Backend, F: File, M: UserMemory, B: Buffer + De
         return Ok(());
     }
     let marshalled = marshal::<D, F, M, B>(driver, file, memory, facts, nr, &ask, Pass::Lengths)?;
+    if marshalled.intents.work.is_some() {
+        return Err(Errno::EIO);
+    }
     let call = Call {
         session: backend.session()?,
         nr,
@@ -439,10 +504,10 @@ fn create_in_guest_ram<D: Driver, K: Backend, F: File, B: Buffer + Default>(
     let mut facts = PageSizeOnly(page_size);
     let marshalled =
         marshal::<D, F, NoMemory, B>(driver, file, &mut NoMemory, &mut facts, nr, args, pass)?;
-    let Some(New::Object(NewObject {
+    let Some(NewObject {
         residence: Residence::GuestRam,
         ..
-    })) = marshalled.intents.new
+    }) = marshalled.intents.new_object
     else {
         return Err(Errno::EIO);
     };

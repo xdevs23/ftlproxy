@@ -5,12 +5,15 @@ use std::fmt;
 use std::io;
 
 use ftlproxy_host_driver::UnservedDriver;
+use ftlproxy_host_driver::character::CharacterFileUnknown;
 
 #[derive(Debug)]
 pub enum LocalOpenError {
     NodeUnopened(io::Error),
     VersionUnread(io::Error),
     DriverUnserved(UnservedDriver),
+    DriverRejected(Box<CharacterFileUnknown>),
+    GpuUnread(io::Error),
 }
 
 impl fmt::Display for LocalOpenError {
@@ -19,6 +22,10 @@ impl fmt::Display for LocalOpenError {
             LocalOpenError::NodeUnopened(_) => "cannot open the render node",
             LocalOpenError::VersionUnread(_) => "cannot read the DRM version of the render node",
             LocalOpenError::DriverUnserved(_) => "the driver of the render node has no vendor",
+            LocalOpenError::DriverRejected(_) => {
+                "the kernel driver of the render node is not supported by this build"
+            }
+            LocalOpenError::GpuUnread(_) => "cannot read the id of the GPU of the render node",
         })
     }
 }
@@ -26,10 +33,11 @@ impl fmt::Display for LocalOpenError {
 impl Error for LocalOpenError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            LocalOpenError::NodeUnopened(source) | LocalOpenError::VersionUnread(source) => {
-                Some(source)
-            }
+            LocalOpenError::NodeUnopened(source)
+            | LocalOpenError::VersionUnread(source)
+            | LocalOpenError::GpuUnread(source) => Some(source),
             LocalOpenError::DriverUnserved(source) => Some(source),
+            LocalOpenError::DriverRejected(source) => Some(source.as_ref()),
         }
     }
 }
@@ -46,6 +54,10 @@ impl LocalOpenError {
             }
             LocalOpenError::DriverUnserved(_) => {
                 "use a render node whose DRM driver a vendor supports"
+            }
+            LocalOpenError::DriverRejected(unknown) => unknown.next_step(),
+            LocalOpenError::GpuUnread(_) => {
+                "check that the kernel driver of the render node is the release that this build knows"
             }
         }
     }

@@ -3,11 +3,11 @@
 use std::io;
 use std::sync::Arc;
 
-use ftlproxy_executor::{DisplayFiles, Events, Executor, Session};
-use ftlproxy_wire::session::ExportId;
+use ftlproxy_executor::{DisplayFiles, Events, Executor, Session, SessionGroup};
+use ftlproxy_wire::session::{ExportId, SessionOpen};
 use ftlproxy_wire::{
     ClientToken, ControlReply, ControlRequest, DeviceIdentity, EXECUTOR_PROTOCOL_VERSION, Errno,
-    Health, Status, frame_request,
+    Health, SessionFile, Status, frame_request,
 };
 
 use crate::ConnectError;
@@ -124,9 +124,19 @@ impl Executor for Remote {
         Ok(self.device.clone())
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        let session =
-            RemoteSession::open(self.runtime.clone(), &self.address, self.client, events)?;
+    /// Opens a session of the client of the executor on the host service, which groups the
+    /// sessions of each client, so the sessions that one remote executor opens form one group.
+    fn open(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        let open = SessionOpen {
+            client: self.client,
+            file,
+        };
+        let session = RemoteSession::open(self.runtime.clone(), &self.address, open, events)?;
         Ok(Box::new(session))
     }
 

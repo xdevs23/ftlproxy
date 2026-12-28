@@ -16,6 +16,7 @@ use ftlproxy_display_redeem::{ClientError, RedeemClient};
 use ftlproxy_executor::{
     BindCall, CallError, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
     InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
+    SessionGroup,
 };
 use ftlproxy_host_driver::page_size;
 use ftlproxy_log::{DisplayKind, Event as LogEvent, Log};
@@ -30,8 +31,8 @@ use ftlproxy_wire::session::{
     SessionVm, TimelineId, Watch,
 };
 use ftlproxy_wire::{
-    Call, Called, DeviceIdentity, DisplayToken, Errno, Event, Health, Reply, Request, SessionId,
-    SessionObject,
+    Call, Called, DeviceIdentity, DisplayToken, Errno, Event, Health, Reply, Request, SessionFile,
+    SessionId, SessionObject,
 };
 use ftlproxy_xe::nr::GEM_CREATE;
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -111,7 +112,12 @@ impl Executor for DisplayFakeExecutor {
         Ok(identity())
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(self.open_fake_session(events)))
     }
 
@@ -137,7 +143,12 @@ impl Executor for DisplayFakeExecutor {
 }
 
 impl InProcessExecutor for DisplayFakeExecutor {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
         Ok(Box::new(self.open_fake_session(events)))
     }
 }
@@ -264,7 +275,9 @@ impl Session for DisplayFakeSession {
 
     fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
         match request {
-            SessionRequest::Call { nr, args, segments } => {
+            SessionRequest::Call {
+                nr, args, segments, ..
+            } => {
                 let mut args = args.to_vec();
                 if nr == GEM_CREATE {
                     let create = DrmXeGemCreate::mut_from_bytes(&mut args).unwrap();
@@ -288,7 +301,6 @@ impl Session for DisplayFakeSession {
                     },
                     fence: None,
                     banned_queue: None,
-                    bind_queue: None,
                 }))
             }
             SessionRequest::Write(changes) => {

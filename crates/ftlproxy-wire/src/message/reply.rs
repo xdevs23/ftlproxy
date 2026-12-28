@@ -5,13 +5,14 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 #[cfg(doc)]
 use super::{Call, Request};
 use super::{
-    ErrnoBody, Kind, ObjectIdBody, SessionBody, encode_object, longest, read_display_token,
-    read_object, userspace_errno,
+    ErrnoBody, Kind, ObjectIdBody, QueueIdBody, SessionBody, encode_object, encode_queue, longest,
+    read_display_token, read_object, read_queue, userspace_errno,
 };
 use crate::frame::{HEADER_LEN, Payload, encode, len32, split};
-use crate::session::{EXECUTED_HEAD_LEN, Executed, ObjectId};
+use crate::session::{EXECUTED_HEAD_LEN, Executed, ObjectId, QueueId};
 use crate::{
-    Buffer, DisplayToken, Errno, OutOfMemory, PciConfigHeader, RequestId, SessionId, WireError,
+    Buffer, CharacterMinors, DisplayToken, Errno, OutOfMemory, PciConfigHeader, RequestId,
+    SessionId, WireError,
 };
 
 /// The reply to a [`Request`].
@@ -33,12 +34,21 @@ pub enum Reply<B> {
         /// The offset of its first byte from the start of the region.
         offset: u64,
     },
+    /// Where the file of a [`Request::MapFile`] lies in the shared memory region.
+    FileMapped {
+        /// The offset of its first byte from the start of the region.
+        offset: u64,
+        /// Whether the host kernel lets the mapping write, which it decides for the memory that
+        /// the calls of the session prepared.
+        writable: bool,
+    },
     /// The reply to a [`Request::ReleaseAck`] and a [`Request::ReleaseRegion`].
     Released,
-    /// The reply to a [`Request::Watch`], a [`Request::WatchQueue`], a [`Request::CancelWatch`],
-    /// a [`Request::Export`], a [`Request::ReleaseShare`], a [`Request::SyncDisplayBuffer`], a
-    /// [`Request::SignalDisplayTimeline`], a [`Request::WatchDisplayTimeline`] and a
-    /// [`Request::ReleaseDisplay`].
+    /// The reply to a [`Request::UnmapFile`], a [`Request::Watch`], a [`Request::WatchQueue`], a
+    /// [`Request::WatchFile`], a [`Request::CancelWatch`], a [`Request::Export`], a
+    /// [`Request::ReleaseShare`], a
+    /// [`Request::SyncDisplayBuffer`], a [`Request::SignalDisplayTimeline`], a
+    /// [`Request::WatchDisplayTimeline`] and a [`Request::ReleaseDisplay`].
     Done,
     /// The reply to a [`Request::HoldAck`].
     Held,
@@ -58,6 +68,11 @@ pub enum Reply<B> {
     DisplayTimelineExported {
         /// The display token identifying the exported host timeline.
         token: DisplayToken,
+    },
+    /// The default bind queue for a [`Request::DefaultBindQueue`].
+    DefaultBindQueue {
+        /// The queue, by the id that the executor gave it in the session.
+        queue: QueueId,
     },
     /// The request could not run at all.
     Failed(Errno),
@@ -85,6 +100,8 @@ pub struct DeviceIdentity<B> {
     pub pci_config: PciConfigHeader,
     /// The reply of its DRM driver to `DRM_IOCTL_VERSION`.
     pub drm: DrmVersion<B>,
+    /// The minors of the host files of the character devices of its vendor.
+    pub character_minors: CharacterMinors<B>,
 }
 
 /// A `DRM_IOCTL_VERSION` reply, with the strings as bytes.
@@ -122,23 +139,36 @@ pub const fn called_len(args: usize, segments: usize) -> usize {
     HEADER_LEN + EXECUTED_HEAD_LEN + args + segments
 }
 
+/// The largest returning segment list, in bytes, that fits in a [`Reply::Called`] or
+/// [`crate::session::SessionReply::Executed`] frame alongside `args` argument bytes, or `None`
+/// when `args` alone exceeds the 32-bit frame payload limit.
+#[must_use]
+pub fn max_called_segments(args: usize) -> Option<u32> {
+    let head = u32::try_from(EXECUTED_HEAD_LEN).ok()?;
+    let args = u32::try_from(args).ok()?;
+    u32::MAX.checked_sub(head)?.checked_sub(args)
+}
+
 /// The length of the reply buffer that a guest sends [`Request::Hello`] with: an [`Identity`]
-/// whose DRM strings are empty. The backend replies with [`Reply::TooShort`] when the strings of
-/// its device need more.
+/// whose DRM strings are empty and whose vendor has no character device. The backend replies with
+/// [`Reply::TooShort`] when the strings and the character devices of its device need more.
 pub const HELLO_REPLY_LEN: usize = HEADER_LEN + size_of::<IdentityBody>() + size_of::<DeviceBody>();
 
 /// The length of the longest reply frame to [`Request::OpenSession`],
-/// [`Request::CloseSession`], [`Request::MapRegion`], [`Request::ReleaseAck`],
-/// [`Request::ReleaseRegion`], [`Request::Watch`], [`Request::WatchQueue`],
-/// [`Request::CancelWatch`], [`Request::HoldAck`], [`Request::Export`], [`Request::Import`] and
-/// [`Request::ReleaseShare`]: the longest of the replies whose frames have a fixed length.
+/// [`Request::CloseSession`], [`Request::MapRegion`], [`Request::MapFile`], [`Request::UnmapFile`],
+/// [`Request::ReleaseAck`], [`Request::ReleaseRegion`], [`Request::Watch`], [`Request::WatchQueue`],
+/// [`Request::WatchFile`], [`Request::CancelWatch`], [`Request::HoldAck`], [`Request::Export`], [`Request::Import`],
+/// [`Request::ReleaseShare`] and [`Request::DefaultBindQueue`]: the longest of the replies whose
+/// frames have a fixed length.
 pub const REPLY_LEN: usize = longest(&[
     size_of::<SessionBody>(),
     0,
     size_of::<OffsetBody>(),
+    size_of::<FileMappedBody>(),
     size_of::<ObjectIdBody>(),
     size_of::<DisplayBufferExportedBody>(),
     size_of::<DisplayTokenBody>(),
+    size_of::<QueueIdBody>(),
     size_of::<ErrnoBody>(),
     size_of::<LenBody>(),
 ]);
@@ -161,6 +191,7 @@ mod owned {
                 Reply::SessionClosed => Reply::SessionClosed,
                 Reply::Called(executed) => Reply::Called(executed.into_owned()),
                 Reply::Mapped { offset } => Reply::Mapped { offset },
+                Reply::FileMapped { offset, writable } => Reply::FileMapped { offset, writable },
                 Reply::Released => Reply::Released,
                 Reply::Done => Reply::Done,
                 Reply::Held => Reply::Held,
@@ -171,6 +202,7 @@ mod owned {
                 Reply::DisplayTimelineExported { token } => {
                     Reply::DisplayTimelineExported { token }
                 }
+                Reply::DefaultBindQueue { queue } => Reply::DefaultBindQueue { queue },
                 Reply::Failed(errno) => Reply::Failed(errno),
                 Reply::TooShort { needed } => Reply::TooShort { needed },
             }
@@ -191,6 +223,7 @@ mod owned {
                     date: drm.date.to_vec(),
                     desc: drm.desc.to_vec(),
                 },
+                character_minors: self.character_minors.into_owned(),
             }
         }
     }
@@ -216,6 +249,29 @@ struct LenBody {
 #[repr(C)]
 struct OffsetBody {
     offset: u64,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct FileMappedBody {
+    offset: u64,
+    writable: u32,
+    reserved: u32,
+}
+
+impl FileMappedBody {
+    fn read<B>(payload: &mut Payload<'_>) -> Result<Reply<B>, WireError> {
+        let body: FileMappedBody = payload.head()?;
+        let writable = match (body.writable, body.reserved) {
+            (0, 0) => false,
+            (1, 0) => true,
+            _ => return Err(WireError::Malformed),
+        };
+        Ok(Reply::FileMapped {
+            offset: body.offset,
+            writable,
+        })
+    }
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -246,23 +302,30 @@ pub(crate) struct DeviceBody {
     name_len: u32,
     date_len: u32,
     desc_len: u32,
+    character_minors_len: u32,
     pci_config: PciConfigHeader,
 }
 
 impl<B: AsRef<[u8]>> DeviceIdentity<B> {
-    pub(crate) fn body(&self) -> Result<(DeviceBody, [&[u8]; 3]), OutOfMemory> {
+    pub(crate) fn body(&self) -> Result<(DeviceBody, [&[u8]; 4]), OutOfMemory> {
         let drm = &self.drm;
-        let strings = [drm.name.as_ref(), drm.date.as_ref(), drm.desc.as_ref()];
+        let parts = [
+            drm.name.as_ref(),
+            drm.date.as_ref(),
+            drm.desc.as_ref(),
+            self.character_minors.bytes(),
+        ];
         let body = DeviceBody {
             major: drm.major,
             minor: drm.minor,
             patch: drm.patch,
-            name_len: len32(strings[0].len())?,
-            date_len: len32(strings[1].len())?,
-            desc_len: len32(strings[2].len())?,
+            name_len: len32(parts[0].len())?,
+            date_len: len32(parts[1].len())?,
+            desc_len: len32(parts[2].len())?,
+            character_minors_len: len32(parts[3].len())?,
             pci_config: self.pci_config,
         };
-        Ok((body, strings))
+        Ok((body, parts))
     }
 }
 
@@ -279,6 +342,9 @@ impl<'a> DeviceIdentity<&'a mut [u8]> {
                 date: payload.bytes(body.date_len as usize)?,
                 desc: payload.bytes(body.desc_len as usize)?,
             },
+            character_minors: CharacterMinors::new(
+                payload.bytes(body.character_minors_len as usize)?,
+            )?,
         })
     }
 }
@@ -293,8 +359,8 @@ impl<B: AsRef<[u8]>> Reply<B> {
                 let head = IdentityBody {
                     version: identity.version,
                 };
-                let (body, [name, date, desc]) = identity.device.body()?;
-                let parts = [head.as_bytes(), body.as_bytes(), name, date, desc];
+                let (body, [name, date, desc, minors]) = identity.device.body()?;
+                let parts = [head.as_bytes(), body.as_bytes(), name, date, desc, minors];
                 encode(out, Kind::Identity, request, &parts)
             }
             Reply::SessionOpened { session } => {
@@ -306,6 +372,14 @@ impl<B: AsRef<[u8]>> Reply<B> {
             Reply::Mapped { offset } => {
                 let body = OffsetBody { offset: *offset };
                 encode(out, Kind::Mapped, request, &[body.as_bytes()])
+            }
+            Reply::FileMapped { offset, writable } => {
+                let body = FileMappedBody {
+                    offset: *offset,
+                    writable: u32::from(*writable),
+                    reserved: 0,
+                };
+                encode(out, Kind::FileMapped, request, &[body.as_bytes()])
             }
             Reply::Released => encode(out, Kind::Released, request, &[]),
             Reply::Done => encode(out, Kind::SessionDone, request, &[]),
@@ -331,6 +405,9 @@ impl<B: AsRef<[u8]>> Reply<B> {
                     request,
                     &[body.as_bytes()],
                 )
+            }
+            Reply::DefaultBindQueue { queue } => {
+                encode_queue(*queue, Kind::DefaultBindQueueId, request, out)
             }
             Reply::Failed(errno) => failed(*errno, request, out),
             Reply::TooShort { needed } => {
@@ -372,6 +449,7 @@ impl<'a> Reply<&'a mut [u8]> {
             Kind::Mapped => Reply::Mapped {
                 offset: payload.head::<OffsetBody>()?.offset,
             },
+            Kind::FileMapped => FileMappedBody::read(&mut payload)?,
             Kind::Released => Reply::Released,
             Kind::SessionDone => Reply::Done,
             Kind::Held => Reply::Held,
@@ -391,6 +469,9 @@ impl<'a> Reply<&'a mut [u8]> {
                     token: read_display_token(body.token)?,
                 }
             }
+            Kind::DefaultBindQueueId => Reply::DefaultBindQueue {
+                queue: read_queue(&mut payload)?,
+            },
             Kind::Failed => Reply::Failed(userspace_errno(payload.head::<ErrnoBody>()?.errno)?),
             Kind::TooShort => Reply::TooShort {
                 needed: payload.head::<LenBody>()?.len,

@@ -103,7 +103,6 @@ impl Session for RecordingSession {
                     },
                     fence,
                     banned_queue: None,
-                    bind_queue: None,
                 }))
             }
             SessionRequest::Watch(_) => {
@@ -161,6 +160,7 @@ impl InProcess for RecordingSession {
             nr: call.nr,
             args: call.args,
             segments: call.segments,
+            max_return_segments: call.max_return_segments,
         })? {
             SessionReply::Executed(executed) => Ok(executed),
             _ => unreachable!(),

@@ -17,6 +17,7 @@ pub(crate) enum ProbeUnfinished {
         executor: Source,
         source: io::Error,
     },
+    QueriesUnwritten(serde_json::Error),
     SnapshotUnwritten {
         file: PathBuf,
         source: io::Error,
@@ -41,6 +42,9 @@ impl fmt::Display for ProbeUnfinished {
             ProbeUnfinished::ExecutorUnopened(_) => f.write_str("cannot open the executor"),
             ProbeUnfinished::SnapshotUncaptured { executor, .. } => {
                 write!(f, "cannot capture a snapshot of the device of {executor}")
+            }
+            ProbeUnfinished::QueriesUnwritten(_) => {
+                f.write_str("cannot write the answers of the device as JSON")
             }
             ProbeUnfinished::SnapshotUnwritten { file, .. } => {
                 write!(f, "cannot write the snapshot {}", file.display())
@@ -67,7 +71,8 @@ impl Error for ProbeUnfinished {
             ProbeUnfinished::SnapshotUncaptured { source, .. }
             | ProbeUnfinished::SnapshotUnwritten { source, .. }
             | ProbeUnfinished::OutputUnreadable { source, .. } => Some(source),
-            ProbeUnfinished::OutputNotJson { source, .. } => Some(source),
+            ProbeUnfinished::QueriesUnwritten(source)
+            | ProbeUnfinished::OutputNotJson { source, .. } => Some(source),
             ProbeUnfinished::GuestRewritesUnknown { source, .. } => Some(source),
         }
     }
@@ -79,6 +84,9 @@ impl NextStep for ProbeUnfinished {
             ProbeUnfinished::ExecutorUnopened(open) => open.next_step(),
             ProbeUnfinished::SnapshotUncaptured { .. } => {
                 "check that the device behind --executor gives its identity and opens a session"
+            }
+            ProbeUnfinished::QueriesUnwritten(_) => {
+                "report a fault of ftlproxy-probe: the report of the vendor of the device does not serialize"
             }
             ProbeUnfinished::SnapshotUnwritten { .. } => {
                 "check that the directory of --out exists and is writable"

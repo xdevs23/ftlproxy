@@ -61,7 +61,7 @@ struct Shared {
 
 #[derive(Default)]
 pub(crate) struct State {
-    last: u32,
+    pub(crate) last: u32,
     pub(crate) objects: HashMap<u32, Vec<u8>>,
     pub(crate) closed: Vec<u32>,
     pub(crate) bound: Vec<u32>,

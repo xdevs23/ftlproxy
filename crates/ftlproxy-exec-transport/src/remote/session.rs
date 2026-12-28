@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ftlproxy_executor::{CallError, Events, Session};
 use ftlproxy_wire::session::{FromHost, SessionEvent, SessionOpen, SessionReply, SessionRequest};
-use ftlproxy_wire::{ClientToken, Errno, Reply, RequestId, SessionId};
+use ftlproxy_wire::{Errno, Reply, RequestId, SessionId};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::{self, JoinHandle};
@@ -29,12 +29,12 @@ impl RemoteSession {
     pub(super) fn open(
         runtime: Arc<SharedRuntime>,
         address: &Address,
-        client: ClientToken,
+        open: SessionOpen,
         events: Events,
     ) -> Result<RemoteSession, Errno> {
         let (id, requests, dispatch) = runtime.block_on(async {
             let mut connection = address.connect().await.map_err(|_| Errno::ECANCELED)?;
-            let id = open_on(&mut connection, client).await?;
+            let id = open_on(&mut connection, open).await?;
             let (sent, received) = mpsc::unbounded_channel();
             let requests = Requests::start(connection, move |reading, waiting| {
                 read_session(reading, waiting, sent)
@@ -51,11 +51,9 @@ impl RemoteSession {
     }
 }
 
-async fn open_on(connection: &mut Connection, client: ClientToken) -> Result<SessionId, Errno> {
+async fn open_on(connection: &mut Connection, open: SessionOpen) -> Result<SessionId, Errno> {
     let mut frame = Vec::new();
-    SessionOpen { client }
-        .encode(OPEN, &mut frame)
-        .map_err(|_| Errno::ENOMEM)?;
+    open.encode(OPEN, &mut frame).map_err(|_| Errno::ENOMEM)?;
     let sent = async {
         connection.writing.write_all(&frame).await?;
         connection.writing.flush().await?;

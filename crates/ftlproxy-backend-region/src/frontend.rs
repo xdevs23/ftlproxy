@@ -12,10 +12,12 @@ use vhost::vhost_user::{Backend, VhostUserFrontendReqHandler};
 use crate::{Queues, Region};
 
 pub trait Frontend: Send + Sync {
+    /// Maps `len` bytes of `source` at `offset` of the region, for writes if `writable`.
+    ///
     /// # Errors
     ///
     /// Fails when the frontend returns an error for the mapping.
-    fn map(&self, offset: u64, len: u64, source: &Source) -> io::Result<()>;
+    fn map(&self, offset: u64, len: u64, source: &Source, writable: bool) -> io::Result<()>;
 
     /// # Errors
     ///
@@ -57,24 +59,35 @@ impl Region {
 }
 
 impl Frontend for Backend {
-    fn map(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
-        let mapping = shmem_mapping(offset, len, source.offset);
+    fn map(&self, offset: u64, len: u64, source: &Source, writable: bool) -> io::Result<()> {
+        let flags = if writable {
+            VhostUserMMapFlags::WRITABLE
+        } else {
+            VhostUserMMapFlags::empty()
+        };
+        let mapping = shmem_mapping(offset, len, source.offset, flags);
         self.shmem_map(&mapping, &source.file).map(drop)
     }
 
     fn unmap(&self, offset: u64, len: u64) -> io::Result<()> {
-        self.shmem_unmap(&shmem_mapping(offset, len, 0)).map(drop)
+        let mapping = shmem_mapping(offset, len, 0, VhostUserMMapFlags::empty());
+        self.shmem_unmap(&mapping).map(drop)
     }
 }
 
-fn shmem_mapping(offset: u64, len: u64, fd_offset: u64) -> VhostUserMMap {
+fn shmem_mapping(
+    offset: u64,
+    len: u64,
+    fd_offset: u64,
+    flags: VhostUserMMapFlags,
+) -> VhostUserMMap {
     VhostUserMMap {
         shmid: SHM_ID,
         padding: [0; 7],
         fd_offset,
         shm_offset: offset,
         len,
-        flags: VhostUserMMapFlags::WRITABLE.bits(),
+        flags: flags.bits(),
     }
 }
 

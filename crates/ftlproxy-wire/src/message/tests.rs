@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::tests::{object, request_frame};
-use crate::{Reply, Request, RequestId, SessionId, SessionObject, WireError};
+use crate::{Reply, Request, RequestId, SessionFile, SessionId, SessionObject, WireError};
 
 pub(super) fn reply_frame(reply: &Reply<&[u8]>, id: u64) -> Vec<u8> {
     let mut frame = Vec::new();
@@ -25,7 +25,12 @@ fn a_frame_decodes_only_in_its_direction() {
         Request::decode(&mut frame),
         Err(WireError::UnexpectedKind(_))
     ));
-    let mut frame = request_frame(&Request::OpenSession, 0);
+    let mut frame = request_frame(
+        &Request::OpenSession {
+            file: SessionFile::Render,
+        },
+        0,
+    );
     assert!(matches!(
         Reply::decode(&mut frame),
         Err(WireError::UnexpectedKind(_))

@@ -239,6 +239,63 @@ action.run = {{ command = ["/ftlproxy-absent"] }}
 }
 
 #[test]
+fn a_caller_sized_ioctl_is_judged_by_how_it_ends_and_by_the_bytes_it_leaves() {
+    let enotty = rustix::io::Errno::NOTTY.raw_os_error();
+    let crate::Plan { steps, .. } = crate::Plan::parse(&format!(
+        r#"drivers = ["d"]
+
+[[step]]
+name = "not a DRM node"
+action.caller_sized_ioctl = {{ node = "/dev/null", nr = 0x9f, argument = [1, 2], errno = {enotty}, after = [1, 2] }}
+
+[[step]]
+name = "expected to succeed"
+action.caller_sized_ioctl = {{ node = "/dev/null", nr = 0x9f, argument = [1, 2], after = [2, 1] }}
+
+[[step]]
+name = "absent"
+action.caller_sized_ioctl = {{ node = "{ABSENT}", nr = 0x9f, argument = [], after = [] }}
+"#
+    ))
+    .unwrap();
+    let outcomes: Vec<Outcome> = (steps.iter())
+        .map(|step| super::run(step, None, &mut Values::default()))
+        .collect();
+    let records: Vec<(bool, &[String])> = (outcomes.iter())
+        .map(|outcome| (outcome.ok, outcome.failures.as_slice()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (true, &[][..]),
+            (
+                false,
+                &[
+                    format!(
+                        "the ioctl 0xc002649f fails with errno {enotty}, and the plan expects \
+                         that it succeeds"
+                    ),
+                    "the ioctl 0xc002649f leaves the argument bytes [1, 2], and the plan expects \
+                     [2, 1]"
+                        .to_owned(),
+                ][..]
+            ),
+            (
+                false,
+                &[format!(
+                    "{ABSENT} does not open: No such file or directory (os error 2)"
+                )][..]
+            ),
+        ]
+    );
+    assert!(matches!(
+        &outcomes[1].evidence,
+        Evidence::CallerSizedIoctl { errno: Some(errno), after } if *errno == enotty && after == &[1, 2]
+    ));
+    assert!(matches!(outcomes[2].evidence, Evidence::None));
+}
+
+#[test]
 fn the_source_of_a_step_failure_is_the_error_that_caused_it() {
     use std::error::Error;
     use std::io;
@@ -265,6 +322,10 @@ fn the_source_of_a_step_failure_is_the_error_that_caused_it() {
         StepFailure::Drm(drm::DrmFailure::Ioctls(drm::DrmIoctlsError::Kmsg(
             kmsg::KmsgError::Read(missing()),
         ))),
+        StepFailure::Drm(drm::DrmFailure::NodeNotOpened(drm::NodeOpenError {
+            node: path.to_owned(),
+            error: missing(),
+        })),
         StepFailure::Device(device::DeviceFailure::Functions(
             device::FunctionsError::ReadDevices(missing()),
         )),
@@ -284,6 +345,16 @@ fn the_source_of_a_step_failure_is_the_error_that_caused_it() {
         StepFailure::EmptyCommand,
         StepFailure::Drm(drm::DrmFailure::IoctlNotLogged {
             ioctl: "DRM_IOCTL_VERSION".to_owned(),
+        }),
+        StepFailure::Drm(drm::DrmFailure::CallerSizedErrno {
+            cmd: 0xc000_649f,
+            errno: Some(22),
+            expected: None,
+        }),
+        StepFailure::Drm(drm::DrmFailure::CallerSizedBytes {
+            cmd: 0xc001_649f,
+            after: vec![1],
+            expected: vec![2],
         }),
         StepFailure::Device(device::DeviceFailure::NoTransportFunction),
         StepFailure::Check(CheckFailure::Status {
@@ -369,16 +440,16 @@ fn the_text_of_a_failed_command_or_check_names_what_failed_and_then_its_cause() 
 
 #[test]
 fn the_text_of_a_failed_drm_action_names_what_failed_and_then_its_cause() {
-    let node = std::path::PathBuf::from(ABSENT);
+    let not_opened = || drm::NodeOpenError {
+        node: std::path::PathBuf::from(ABSENT),
+        error: missing(),
+    };
     let reason = missing().to_string();
     let syncobj = |error| StepFailure::Drm(drm::DrmFailure::Syncobj(error));
     let ioctls = |error| StepFailure::Drm(drm::DrmFailure::Ioctls(error));
     assert_texts([
         (
-            syncobj(drm::SyncobjError::Open {
-                node: node.clone(),
-                error: missing(),
-            }),
+            syncobj(drm::SyncobjError::Open(not_opened())),
             format!("{ABSENT} does not open: {reason}"),
         ),
         (
@@ -389,10 +460,11 @@ fn the_text_of_a_failed_drm_action_names_what_failed_and_then_its_cause() {
             format!("DRM_IOCTL_SYNCOBJ_CREATE fails: {reason}"),
         ),
         (
-            ioctls(drm::DrmIoctlsError::Open {
-                node,
-                error: missing(),
-            }),
+            ioctls(drm::DrmIoctlsError::Open(not_opened())),
+            format!("{ABSENT} does not open: {reason}"),
+        ),
+        (
+            StepFailure::Drm(drm::DrmFailure::NodeNotOpened(not_opened())),
             format!("{ABSENT} does not open: {reason}"),
         ),
         (
@@ -406,6 +478,39 @@ fn the_text_of_a_failed_drm_action_names_what_failed_and_then_its_cause() {
         (
             ioctls(drm::DrmIoctlsError::WriteDebug(missing())),
             format!("/sys/module/drm/parameters/debug cannot be written: {reason}"),
+        ),
+    ]);
+}
+
+#[test]
+fn the_text_of_a_caller_sized_ioctl_that_ends_otherwise_has_how_it_ended_and_the_expected_end() {
+    let errno = |errno, expected| {
+        StepFailure::Drm(drm::DrmFailure::CallerSizedErrno {
+            cmd: 0xc006_649f,
+            errno,
+            expected,
+        })
+    };
+    assert_texts([
+        (
+            errno(Some(22), None),
+            "the ioctl 0xc006649f fails with errno 22, and the plan expects that it succeeds"
+                .to_owned(),
+        ),
+        (
+            errno(None, Some(5)),
+            "the ioctl 0xc006649f succeeds, and the plan expects that it fails with errno 5"
+                .to_owned(),
+        ),
+        (
+            StepFailure::Drm(drm::DrmFailure::CallerSizedBytes {
+                cmd: 0xc003_649f,
+                after: vec![1, 3, 2],
+                expected: vec![1, 2, 3],
+            }),
+            "the ioctl 0xc003649f leaves the argument bytes [1, 3, 2], and the plan expects \
+             [1, 2, 3]"
+                .to_owned(),
         ),
     ]);
 }

@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use ftlproxy_core::driver::DriverState;
 use ftlproxy_core::rewrite::ClockId;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue};
+use ftlproxy_core::walk::{
+    CallerMemory, Completion, DeviceFact, FactObject, MemoryObject, ObjectFact, Queue,
+};
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{
     Backend, CallerObject, Facts, Fault, File, NewObject, Submitted, UserMemory, Vm, VmMap, Wait,
@@ -159,7 +161,6 @@ impl Backend for Host {
             called,
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         };
         Reply::Called(executed).encode(id, &mut self.reply).unwrap();
         assert!(
@@ -314,8 +315,16 @@ impl File for Empty {
         unreachable!("a query creates no object")
     }
 
-    fn mmap_offset(&mut self, _: u32) -> Result<u64, Errno> {
-        unreachable!("a query maps no object")
+    fn object_fact(&mut self, _: FactObject, _: ObjectFact) -> Result<u64, Errno> {
+        unreachable!("a query does not refer to an object")
+    }
+
+    fn device_fact(&mut self, _: DeviceFact) -> Result<u32, Errno> {
+        unreachable!("a query names no fact of the device")
+    }
+
+    fn character_file(&mut self, _: u32) -> Result<Option<SessionId>, Errno> {
+        unreachable!("a query does not refer to a file")
     }
 
     fn queue(&mut self, _: QueueId) -> Result<Queue, Errno> {

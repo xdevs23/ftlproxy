@@ -32,6 +32,9 @@ pub(crate) enum Purpose {
         watch: WatchId,
         queue: QueueId,
     },
+    GuestFile {
+        watch: WatchId,
+    },
     Completion {
         queue: QueueId,
         exec: u64,
@@ -66,9 +69,9 @@ impl Watches {
 
     pub(crate) fn insert(&mut self, id: HostWatch, purpose: Purpose, changed: Vec<ObjectId>) {
         let earlier = match purpose {
-            Purpose::Guest { watch, .. } | Purpose::GuestQueue { watch, .. } => {
-                self.guest.insert(watch, id)
-            }
+            Purpose::Guest { watch, .. }
+            | Purpose::GuestQueue { watch, .. }
+            | Purpose::GuestFile { watch } => self.guest.insert(watch, id),
             Purpose::Completion { queue, exec, .. } => {
                 self.completions.entry(queue).or_default().insert(exec, id)
             }
@@ -93,9 +96,9 @@ impl Watches {
         let running = self.running.remove(&id)?;
         let purpose = running.purpose;
         let recorded = match purpose {
-            Purpose::Guest { watch, .. } | Purpose::GuestQueue { watch, .. } => {
-                self.guest.remove(&watch)
-            }
+            Purpose::Guest { watch, .. }
+            | Purpose::GuestQueue { watch, .. }
+            | Purpose::GuestFile { watch } => self.guest.remove(&watch),
             Purpose::Completion { queue, exec, .. } => self.remove_completion(queue, exec),
         };
         assert_eq!(recorded, Some(id), "{id} is the only watch of {purpose:?}");

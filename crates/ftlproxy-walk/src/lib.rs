@@ -11,6 +11,7 @@
 //! * [`walk_each`]: the walk of the structs of a byte array, one after the other.
 //! * [`Reported`]: the sum of the lengths that a callee reports.
 //! * [`Counterpart`]: the bytes of another copy of a walked struct.
+//! * [`restore_sent_fields`]: the fields of the caller in an array that a callee returns.
 //!
 //! This crate does not refer to a driver.
 
@@ -18,31 +19,28 @@
 #![forbid(unsafe_code)]
 
 use core::ops::Range;
+use core::slice::ChunksExactMut;
 
 use ftlproxy_core::walk::{
     Field, Fit, PartialVisitor, RecordList, Report, Rule, SubmittedWork, Visitor, Walk, WalkError,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
+pub use restore::{RestoreError, restore_sent_fields};
+
+mod restore;
 pub mod sent;
 
 /// # Errors
 ///
 /// Fails with [`WalkError::Size`] for bytes that are not a whole number of structs, and with
-/// [`WalkError::Visitor`] for an error of the visitor.
+/// [`WalkError::Visitor`] for an error that the visitor returns.
 pub fn walk_each<W: Walk, V: Visitor>(
     bytes: &mut [u8],
     v: &mut V,
 ) -> Result<(), WalkError<V::Error>> {
-    let (size, got) = (size_of::<W::Struct>(), bytes.len());
-    let not_structs = move || WalkError::Size {
-        expected: size,
-        got,
-    };
-    if got.checked_rem(size) != Some(0) {
-        return Err(not_structs());
-    }
-    for bytes in bytes.chunks_exact_mut(size) {
+    let not_structs = not_whole::<W::Struct, _>(bytes);
+    for bytes in whole_structs::<W::Struct, _>(bytes)? {
         let mut s = W::Struct::read_from_bytes(bytes).map_err(|_| not_structs())?;
         v.inline::<W>(&mut s).map_err(WalkError::Visitor)?;
         s.write_to(bytes).map_err(|_| not_structs())?;
@@ -55,26 +53,33 @@ pub fn walk_each<W: Walk, V: Visitor>(
 /// # Errors
 ///
 /// Fails with [`WalkError::Size`] for bytes that are not a whole number of records, and with
-/// [`WalkError::Visitor`] for an error of the visitor.
+/// [`WalkError::Visitor`] for an error that the visitor returns.
 pub fn walk_each_record<R: RecordList, V: Visitor>(
     bytes: &mut [u8],
     v: &mut V,
     work: SubmittedWork,
 ) -> Result<(), WalkError<V::Error>> {
-    let (size, got) = (size_of::<R::Record>(), bytes.len());
-    let not_records = move || WalkError::Size {
-        expected: size,
-        got,
-    };
-    if got.checked_rem(size) != Some(0) {
-        return Err(not_records());
-    }
-    for bytes in bytes.chunks_exact_mut(size) {
+    let not_records = not_whole::<R::Record, _>(bytes);
+    for bytes in whole_structs::<R::Record, _>(bytes)? {
         let mut record = R::Record::read_from_bytes(bytes).map_err(|_| not_records())?;
         R::walk_record(&mut record, v, work).map_err(WalkError::Visitor)?;
         record.write_to(bytes).map_err(|_| not_records())?;
     }
     Ok(())
+}
+
+/// The structs `T` stored one after the other in `bytes`.
+fn whole_structs<T, E>(bytes: &mut [u8]) -> Result<ChunksExactMut<'_, u8>, WalkError<E>> {
+    if bytes.len().checked_rem(size_of::<T>()) != Some(0) {
+        return Err(not_whole::<T, E>(bytes)());
+    }
+    Ok(bytes.chunks_exact_mut(size_of::<T>()))
+}
+
+/// The error for `bytes` that are not a whole number of structs `T`.
+fn not_whole<T, E>(bytes: &[u8]) -> impl Fn() -> WalkError<E> + use<T, E> {
+    let (struct_size, got) = (size_of::<T>(), bytes.len());
+    move || WalkError::Size { struct_size, got }
 }
 
 /// The lengths of the fields of kind [`Visitor::reported_out`] in a struct.

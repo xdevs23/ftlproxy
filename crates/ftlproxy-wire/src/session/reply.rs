@@ -6,7 +6,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::{ExportId, ExportIdBody, ObjectId, QueueId, TimelineId, TimelinePointBody, WatchId};
 use crate::frame::{Payload, encode, len32, split};
-use crate::message::{ErrnoBody, Kind, encode_object, failed, read_object, userspace_errno};
+use crate::message::{
+    ErrnoBody, Kind, encode_object, encode_queue, failed, read_object, read_queue, userspace_errno,
+};
 use crate::{Buffer, Called, Errno, OutOfMemory, RequestId, WireError};
 
 /// The reply to a [`SessionRequest`] that ran.
@@ -27,6 +29,8 @@ pub enum SessionReply<B> {
     Imported(ObjectId),
     /// The timeline created by a [`SessionRequest::ExportTimeline`].
     TimelineExported(TimelineId),
+    /// The default bind queue for a [`SessionRequest::DefaultBindQueue`].
+    DefaultBindQueue(QueueId),
 }
 
 /// The result of a forwarded ioctl.
@@ -39,8 +43,6 @@ pub struct Executed<B> {
     pub fence: Option<Fence>,
     /// The queue that was found banned when the call failed, if any.
     pub banned_queue: Option<QueueId>,
-    /// The default bind queue created for a new VM with a timeline, if any.
-    pub bind_queue: Option<QueueId>,
 }
 
 /// A point on the timeline of a queue. Points start at 1.
@@ -96,8 +98,6 @@ struct ExecutedBody {
     queue: u32,
     banned_queue: u32,
     point: u64,
-    bind_queue: u32,
-    reserved: u32,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -119,12 +119,6 @@ struct WatchFiredBody {
 #[repr(C)]
 struct TimelineIdBody {
     timeline: u32,
-}
-
-#[derive(FromBytes, IntoBytes, Immutable)]
-#[repr(C)]
-struct QueueIdBody {
-    queue: u32,
 }
 
 impl Fence {
@@ -155,8 +149,6 @@ impl<B: AsRef<[u8]>> Executed<B> {
             queue: QueueId::raw(self.fence.map(|fence| fence.queue)),
             banned_queue: QueueId::raw(self.banned_queue),
             point: self.fence.map_or(0, |fence| fence.point.get()),
-            bind_queue: QueueId::raw(self.bind_queue),
-            reserved: 0,
         };
         encode(out, kind, request, &[body.as_bytes(), args, segments])
     }
@@ -165,15 +157,11 @@ impl<B: AsRef<[u8]>> Executed<B> {
 impl<'a> Executed<&'a mut [u8]> {
     pub(crate) fn read(payload: &mut Payload<'a>) -> Result<Self, WireError> {
         let body: ExecutedBody = payload.head()?;
-        if body.reserved != 0 {
-            return Err(WireError::Malformed);
-        }
         let fence = match (body.queue, body.point) {
             (0, 0) => None,
             (queue, point) => Some(Fence::read(queue, point)?),
         };
         let banned_queue = QueueId::new(body.banned_queue);
-        let bind_queue = QueueId::new(body.bind_queue);
         let args = payload.bytes(body.args_len as usize)?;
         let result = match body.errno {
             0 => Ok(payload.rest()),
@@ -183,7 +171,6 @@ impl<'a> Executed<&'a mut [u8]> {
             called: Called { result, args },
             fence,
             banned_queue,
-            bind_queue,
         })
     }
 
@@ -194,12 +181,12 @@ impl<'a> Executed<&'a mut [u8]> {
             called: self.called.into_owned(),
             fence: self.fence,
             banned_queue: self.banned_queue,
-            bind_queue: self.bind_queue,
         }
     }
 }
 
-pub(crate) const EXECUTED_HEAD_LEN: usize = size_of::<ExecutedBody>();
+/// The length of the fixed header of an [`Executed`] payload after the frame header.
+pub const EXECUTED_HEAD_LEN: usize = size_of::<ExecutedBody>();
 
 impl<B: AsRef<[u8]>> FromHost<B> {
     /// # Errors
@@ -233,8 +220,7 @@ impl<B: AsRef<[u8]>> FromHost<B> {
                 TimelinePointBody::encode(*timeline, *point, Kind::TimelineSignalled, event, out)
             }
             FromHost::Event(SessionEvent::QueueBanned(queue)) => {
-                let body = QueueIdBody { queue: queue.get() };
-                encode(out, Kind::QueueBanned, event, &[body.as_bytes()])
+                encode_queue(*queue, Kind::QueueBanned, event, out)
             }
         }
     }
@@ -257,6 +243,9 @@ impl<B: AsRef<[u8]>> SessionReply<B> {
                     timeline: timeline.get(),
                 };
                 encode(out, Kind::TimelineExported, request, &[body.as_bytes()])
+            }
+            SessionReply::DefaultBindQueue(queue) => {
+                encode_queue(*queue, Kind::DefaultBindQueueId, request, out)
             }
         }
     }
@@ -282,6 +271,9 @@ impl<'a> FromHost<&'a mut [u8]> {
             Kind::TimelineExported => reply(SessionReply::TimelineExported(TimelineId::read(
                 payload.head::<TimelineIdBody>()?.timeline,
             )?)),
+            Kind::DefaultBindQueueId => {
+                reply(SessionReply::DefaultBindQueue(read_queue(&mut payload)?))
+            }
             Kind::Failed => FromHost::Reply(
                 request,
                 Err(userspace_errno(payload.head::<ErrnoBody>()?.errno)?),
@@ -313,8 +305,7 @@ impl<'a> FromHost<&'a mut [u8]> {
                 FromHost::Event(SessionEvent::TimelineSignalled { timeline, point })
             }
             Kind::QueueBanned => {
-                let queue = QueueId::read(payload.head::<QueueIdBody>()?.queue)?;
-                FromHost::Event(SessionEvent::QueueBanned(queue))
+                FromHost::Event(SessionEvent::QueueBanned(read_queue(&mut payload)?))
             }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };
@@ -345,6 +336,7 @@ mod owned {
                 SessionReply::TimelineExported(timeline) => {
                     SessionReply::TimelineExported(timeline)
                 }
+                SessionReply::DefaultBindQueue(queue) => SessionReply::DefaultBindQueue(queue),
             }
         }
     }

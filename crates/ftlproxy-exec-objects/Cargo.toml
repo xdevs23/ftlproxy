@@ -2,7 +2,7 @@
 
 [package]
 name = "ftlproxy-exec-objects"
-description = "The buffer objects of a session of an executor, by the ids that the executor gives them, with the copier that moves their bytes"
+description = "The buffer objects of a session of an executor, by the ids that the executor gives them, with the copier that moves their bytes, and the VMs of the session"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ftlproxy-core.workspace = true
 ftlproxy-executor.workspace = true
 ftlproxy-host-driver.workspace = true
 ftlproxy-log.workspace = true

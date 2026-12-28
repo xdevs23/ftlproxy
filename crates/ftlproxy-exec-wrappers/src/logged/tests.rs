@@ -4,19 +4,22 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::walk::{Completion, Ioctl, Registry, Visitor};
 use ftlproxy_executor::{
     CallError, CallOutcome, CancelFlag, DeferredBind, DisplayFiles, Events, Executor, PendingCall,
-    Session, discard_events,
+    Session, SessionGroup, discard_events,
 };
 use ftlproxy_log::{Event, Log, LogFile};
 use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
-use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
+use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionFile, SessionId};
 
 use super::Logged;
 
 #[derive(Clone, Copy)]
 struct EmptyRegistry;
+
+impl FileRegistry for EmptyRegistry {}
 
 impl Registry for EmptyRegistry {
     fn ioctl<V: Visitor>(&self, _: u32) -> Option<Ioctl<V>> {
@@ -45,7 +48,7 @@ impl Executor for DeferredStubExecutor {
         Err(Errno::EOPNOTSUPP)
     }
 
-    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(&self, _: SessionGroup, _: Events, _: SessionFile) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(DeferredStubSession {
             outcomes: self.outcomes.clone(),
         }))
@@ -81,7 +84,13 @@ impl Session for DeferredStubSession {
         unreachable!("test only exercises call_deferred")
     }
 
-    fn call_deferred(&mut self, _: u32, args: &[u8], _: &[u8]) -> Result<CallOutcome, CallError> {
+    fn call_deferred_bounded(
+        &mut self,
+        _: u32,
+        args: &[u8],
+        _: &[u8],
+        _: u32,
+    ) -> Result<CallOutcome, CallError> {
         let result = self.outcomes.lock().unwrap().pop_front().unwrap();
         Ok(CallOutcome::DeferredBind {
             executed: Executed {
@@ -91,7 +100,6 @@ impl Session for DeferredStubSession {
                 },
                 fence: None,
                 banned_queue: None,
-                bind_queue: None,
             },
             bind: DeferredBind::new(move || result),
         })
@@ -124,7 +132,13 @@ fn deferred_call_is_logged_only_after_wait_completes() {
         log_file.log().clone(),
         EmptyRegistry,
     );
-    let mut session = logged.open(discard_events()).unwrap();
+    let mut session = logged
+        .open(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
 
     let CallOutcome::DeferredBind {
         bind: first_bind, ..
@@ -180,7 +194,7 @@ impl Executor for ConcurrentStubExecutor {
         Err(Errno::EOPNOTSUPP)
     }
 
-    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(&self, _: SessionGroup, _: Events, _: SessionFile) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(ConcurrentStubSession {
             outcomes: self.outcomes.clone(),
         }))
@@ -216,7 +230,13 @@ impl Session for ConcurrentStubSession {
         unreachable!("test only exercises call_deferred")
     }
 
-    fn call_deferred(&mut self, _: u32, args: &[u8], _: &[u8]) -> Result<CallOutcome, CallError> {
+    fn call_deferred_bounded(
+        &mut self,
+        _: u32,
+        args: &[u8],
+        _: &[u8],
+        _: u32,
+    ) -> Result<CallOutcome, CallError> {
         let outcome = self.outcomes.lock().unwrap().pop_front().unwrap();
         let args = args.to_vec();
         Ok(CallOutcome::Concurrent(PendingCall::new(
@@ -228,7 +248,6 @@ impl Session for ConcurrentStubSession {
                     },
                     fence: None,
                     banned_queue: None,
-                    bind_queue: None,
                 }),
                 ConcurrentStubOutcome::Refused(errno) => Err(CallError::Refused(errno)),
             },
@@ -255,7 +274,13 @@ fn concurrent_call_is_logged_only_after_run_completes() {
         log_file.log().clone(),
         EmptyRegistry,
     );
-    let mut session = logged.open(discard_events()).unwrap();
+    let mut session = logged
+        .open(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
 
     let CallOutcome::Concurrent(first) = session.call_deferred(0x50, &[], &[]).unwrap() else {
         panic!("expected CallOutcome::Concurrent");
@@ -295,4 +320,205 @@ fn concurrent_call_is_logged_only_after_run_completes() {
         })
         .collect();
     assert_eq!(refused, [(9, 0x52, Errno::ECANCELED.get())]);
+}
+
+#[test]
+fn a_file_that_the_vendor_does_not_have_is_logged_as_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = LogFile::create(dir.path(), "test-logged-refused-file").unwrap();
+    let logged = Logged::new(
+        DeferredStubExecutor::new([]),
+        log_file.log().clone(),
+        EmptyRegistry,
+    );
+    let opened = logged.open(
+        SessionGroup::distinct(),
+        discard_events(),
+        SessionFile::Character(0),
+    );
+    assert_eq!(opened.err(), Some(Errno::ENODEV));
+    let events: Vec<Event> = (Log::read(log_file.path()).unwrap().into_iter())
+        .map(|record| record.event)
+        .collect();
+    assert_eq!(
+        events,
+        [Event::SessionRefused {
+            errno: Errno::ENODEV.get()
+        }]
+    );
+}
+
+struct FileMappingStubExecutor {
+    outcomes: Arc<Mutex<VecDeque<Result<bool, CallError>>>>,
+}
+
+impl Executor for FileMappingStubExecutor {
+    fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn open(&self, _: SessionGroup, _: Events, _: SessionFile) -> Result<Box<dyn Session>, Errno> {
+        Ok(Box::new(FileMappingStubSession {
+            outcomes: self.outcomes.clone(),
+        }))
+    }
+
+    fn health(&self) -> Health {
+        Health::Ok
+    }
+
+    fn replies(&self) -> bool {
+        true
+    }
+
+    fn release_export(&self, _: ExportId) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    fn display_files(&self) -> Option<&dyn DisplayFiles> {
+        None
+    }
+}
+
+impl ftlproxy_executor::InProcessExecutor for FileMappingStubExecutor {
+    fn open_in_process(
+        &self,
+        _: SessionGroup,
+        _: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn ftlproxy_executor::InProcessSession>, Errno> {
+        Ok(Box::new(FileMappingStubSession {
+            outcomes: self.outcomes.clone(),
+        }))
+    }
+}
+
+struct FileMappingStubSession {
+    outcomes: Arc<Mutex<VecDeque<Result<bool, CallError>>>>,
+}
+
+impl Session for FileMappingStubSession {
+    fn id(&self) -> SessionId {
+        SessionId(11)
+    }
+
+    fn run(&mut self, _: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
+        unreachable!("test only exercises file_mapping")
+    }
+
+    fn drain_binds(&mut self) -> Result<(), CallError> {
+        Ok(())
+    }
+}
+
+impl ftlproxy_executor::InProcess for FileMappingStubSession {
+    fn bind_memory(
+        &mut self,
+        _: ftlproxy_executor::MemoryBind,
+    ) -> Result<(), ftlproxy_executor::MemoryError> {
+        unreachable!()
+    }
+
+    fn bind_call(
+        &mut self,
+        _: ftlproxy_executor::BindCall<'_>,
+    ) -> Result<Executed<Vec<u8>>, CallError> {
+        unreachable!()
+    }
+
+    fn watch_memory(
+        &mut self,
+        _: ftlproxy_wire::session::Watch,
+        _: ftlproxy_executor::MemoryWatch,
+    ) -> Result<(), CallError> {
+        unreachable!()
+    }
+
+    fn unbind(
+        &mut self,
+        _: ftlproxy_wire::session::SessionVm,
+        _: u64,
+        _: u64,
+    ) -> Result<(), ftlproxy_executor::MemoryError> {
+        unreachable!()
+    }
+
+    fn object_file(
+        &mut self,
+        _: ftlproxy_wire::session::ObjectId,
+    ) -> Result<ftlproxy_executor::ObjectFile, ftlproxy_executor::ObjectFileError> {
+        unreachable!()
+    }
+
+    fn file_mapping(&mut self, _: u64) -> Result<ftlproxy_executor::FileMapping, CallError> {
+        let writable = self.outcomes.lock().unwrap().pop_front().unwrap()?;
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        Ok(ftlproxy_executor::FileMapping { file, writable })
+    }
+}
+
+#[test]
+fn file_mapping_is_logged_with_writability_and_errors() {
+    use ftlproxy_executor::InProcessExecutor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = LogFile::create(dir.path(), "test-logged-file-mapping").unwrap();
+    let refused = CallError::Refused(Errno::ENODEV);
+    let logged = Logged::new(
+        FileMappingStubExecutor {
+            outcomes: Arc::new(Mutex::new(VecDeque::from([
+                Ok(true),
+                Ok(false),
+                Err(refused.clone()),
+            ]))),
+        },
+        log_file.log().clone(),
+        EmptyRegistry,
+    );
+    let mut session = logged
+        .open_in_process(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
+
+    assert!(session.file_mapping(4096).unwrap().writable);
+    assert!(!session.file_mapping(8192).unwrap().writable);
+    assert!(matches!(
+        session.file_mapping(16384),
+        Err(CallError::Refused(Errno::ENODEV))
+    ));
+    drop(session);
+
+    let events: Vec<Event> = Log::read(log_file.path())
+        .unwrap()
+        .into_iter()
+        .map(|record| record.event)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            Event::SessionOpened { session: 11 },
+            Event::FileMapping {
+                session: 11,
+                len: 4096,
+                writable: Some(true),
+                error: None,
+            },
+            Event::FileMapping {
+                session: 11,
+                len: 8192,
+                writable: Some(false),
+                error: None,
+            },
+            Event::FileMapping {
+                session: 11,
+                len: 16384,
+                writable: None,
+                error: Some(refused.to_string()),
+            },
+            Event::SessionClosed { session: 11 },
+        ]
+    );
 }

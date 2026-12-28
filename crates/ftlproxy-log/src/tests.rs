@@ -208,6 +208,22 @@ fn memory_records_survive_their_log_with_the_vm_that_they_name() {
 }
 
 #[test]
+fn a_logged_request_for_a_default_bind_queue_is_read_back_with_the_vm_set_in_the_request() {
+    let request = |vm, errno| Event::Request {
+        session: 3,
+        request: Requested::DefaultBindQueue { vm },
+        errno,
+        replied: None,
+        micros: 1,
+    };
+    let events = [
+        request(SessionVm::OfFile, None),
+        request(SessionVm::Created(VmId::new(7).unwrap()), Some(2)),
+    ];
+    assert_eq!(written_and_read(&events), events);
+}
+
+#[test]
 fn a_bound_vm_is_written_as_its_integer_id_or_as_file() {
     let bound_line = r#"{"time":"1970-01-01T00:00:00Z","event":"memory_bound","session":3,"vm":9,"runs":[{"addr":1048576,"len":4096}],"writable":true,"error":null}"#;
     let bound_event = Event::MemoryBound {

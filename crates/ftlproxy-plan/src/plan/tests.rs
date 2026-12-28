@@ -374,12 +374,15 @@ fn a_plan_that_names_an_ioctl_number_lists_its_drivers() {
     let step = "[[step]]\nname = \"s\"\naction = \"transport_device\"\n";
     let step_event = format!("{step}relay_log = [{{ event = \"call\", nr = 0x49 }}]\n");
     let step_direct = format!("{step}direct_relay_log = [{{ event = \"call\", nr = 0x49 }}]\n");
+    let caller_sized = "[[step]]\nname = \"s\"\naction.caller_sized_ioctl = \
+                        { node = \"/dev/null\", nr = 0x49, argument = [], after = [] }\n";
     let naming = [
         format!("relay_log = [{{ event = \"call\", nr = 0x49 }}]\n{step}"),
         format!("direct_relay_log = [{{ event = \"call\", nr = 0x49 }}]\n{step}"),
         format!("[[around_call]]\ncall = 0x49\nvm = \"stop_and_continue\"\n{step}"),
         step_event,
         step_direct,
+        caller_sized.to_owned(),
     ];
     for plan in naming {
         let error = Plan::parse(&plan).unwrap_err().to_string();

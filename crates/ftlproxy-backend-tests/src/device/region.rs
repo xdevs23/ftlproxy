@@ -30,10 +30,16 @@ impl Driver {
 }
 
 fn mapped_offset(message: Shmem) -> u64 {
-    let Shmem::Map { offset, len } = message else {
+    let Shmem::Map {
+        offset,
+        len,
+        writable,
+    } = message
+    else {
         panic!("{message:?} is not a map");
     };
     assert_eq!(len, page_size().get(), "a host object takes one page");
+    assert!(writable, "a host object maps for writes");
     offset
 }
 

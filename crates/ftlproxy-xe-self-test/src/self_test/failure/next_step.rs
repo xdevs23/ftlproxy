@@ -30,9 +30,10 @@ impl StepFailure {
         match self {
             StepFailure::ExecutorUnopened { source, .. } => match source {
                 LocalOpenError::DriverUnserved(_) => "pass the render node of an xe device",
-                LocalOpenError::NodeUnopened(_) | LocalOpenError::VersionUnread(_) => {
-                    source.next_step()
-                }
+                LocalOpenError::NodeUnopened(_)
+                | LocalOpenError::VersionUnread(_)
+                | LocalOpenError::DriverRejected(_)
+                | LocalOpenError::GpuUnread(_) => source.next_step(),
             },
             StepFailure::IdentityUnread(_) => {
                 "check that sysfs shows the PCI function of the render node, and the kernel log \
@@ -45,7 +46,8 @@ impl StepFailure {
             | StepFailure::WatchFailed(_)
             | StepFailure::EventsEnded(_)
             | StepFailure::SessionLost(_) => KERNEL_LOG,
-            StepFailure::WatchRefused(_)
+            StepFailure::BindQueueRefused(_)
+            | StepFailure::WatchRefused(_)
             | StepFailure::WriteRefused(_)
             | StepFailure::ReadRefused(_)
             | StepFailure::ReadChangedRefused(_)

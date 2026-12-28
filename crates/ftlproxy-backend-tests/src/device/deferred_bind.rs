@@ -15,7 +15,7 @@ use ftlproxy_display_redeem::{ClientError, RedeemClient};
 use ftlproxy_executor::{
     BindCall, CallError, CallOutcome, DeferredBind, DisplayFiles, Events, Executor, InProcess,
     InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile,
-    ObjectFileError, Session,
+    ObjectFileError, Session, SessionGroup,
 };
 use ftlproxy_host_driver::page_size;
 use ftlproxy_log::{Cause, Event as LogEvent, Log};
@@ -35,8 +35,8 @@ use ftlproxy_wire::session::{
     SessionVm, TimelineId, Watch, push_change,
 };
 use ftlproxy_wire::{
-    Call, Called, DeviceIdentity, Errno, Event, Health, Loss, Reply, Request, RequestId, SessionId,
-    SessionObject,
+    Call, Called, DeviceIdentity, Errno, Event, Health, Loss, Reply, Request, RequestId,
+    SessionFile, SessionId, SessionObject,
 };
 use ftlproxy_xe::nr::{
     DEVICE_QUERY, EXEC, EXEC_QUEUE_CREATE, EXEC_QUEUE_DESTROY, GEM_CREATE, VM_BIND, VM_CREATE,
@@ -186,7 +186,12 @@ impl Executor for DeferredExecutor {
         Ok(identity())
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(self.open_session_inner(events)))
     }
 
@@ -231,7 +236,12 @@ impl DisplayFiles for DeferredExecutor {
 }
 
 impl InProcessExecutor for DeferredExecutor {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
         Ok(Box::new(self.open_session_inner(events)))
     }
 }
@@ -317,7 +327,6 @@ impl DeferredSession {
             called: Called { result, args: out },
             fence,
             banned_queue: None,
-            bind_queue: None,
         };
         match deferred_bind {
             Some(bind) => CallOutcome::DeferredBind { executed, bind },
@@ -384,7 +393,13 @@ impl Session for DeferredSession {
         }
     }
 
-    fn call_deferred(&mut self, nr: u32, args: &[u8], _: &[u8]) -> Result<CallOutcome, CallError> {
+    fn call_deferred_bounded(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        _: &[u8],
+        _: u32,
+    ) -> Result<CallOutcome, CallError> {
         Ok(self.run_call(nr, args))
     }
 
@@ -423,7 +438,6 @@ impl InProcess for DeferredSession {
             },
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         };
         Ok(match deferred_bind {
             Some(bind) => CallOutcome::DeferredBind { executed, bind },
@@ -909,7 +923,6 @@ fn synchronous_vm_bind_refusal_returns_ioctl_error_without_losing_session_or_rec
             },
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         })
     ));
 

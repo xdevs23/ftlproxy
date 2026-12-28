@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use ftlproxy_core::driver::Condition;
-use ftlproxy_core::walk::{Signal, Syncs};
+use ftlproxy_core::walk::Signal;
 use ftlproxy_host_driver::bind::{
     BindCompletion, BindError, MemoryBindError, MemoryBinder, MemoryMap,
 };
@@ -152,7 +152,7 @@ unsafe fn issue_bind(
         _ => bind.anon_1.bindgen_union_field[0] = ops.as_ptr().addr() as u64,
     }
     let fence = BindFence::new(None);
-    let signal = Sync::signal(fence.signal());
+    let signal = Sync::signal_entry(fence.signal());
     if returns == BindReturn::Waited {
         (bind.num_syncs, bind.syncs) = (1, (&raw const signal).addr() as u64);
     }

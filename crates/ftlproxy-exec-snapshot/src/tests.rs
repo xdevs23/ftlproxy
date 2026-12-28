@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use ftlproxy_executor::SessionGroup;
 
 const RETURNED: u32 = 0;
 const FAILED: u32 = 1;
@@ -22,6 +23,7 @@ fn identity() -> DeviceIdentity<Vec<u8>> {
             date: b"0".to_vec(),
             desc: b"A stand-in for a device".to_vec(),
         },
+        character_minors: CharacterMinors::from_minors([]),
     }
 }
 
@@ -32,7 +34,7 @@ impl Executor for StandInExecutor {
         Ok(identity())
     }
 
-    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(&self, _: SessionGroup, _: Events, _: SessionFile) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(StandInSession))
     }
 
@@ -78,7 +80,6 @@ impl Session for StandInSession {
             called,
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         }))
     }
 
@@ -156,7 +157,13 @@ fn a_replayed_snapshot_answers_its_calls_and_survives_its_file() {
     let replay = Replay::new(Snapshot::read(file.path()).unwrap());
     assert_eq!(replay.identity().unwrap(), identity());
 
-    let mut session = replay.open(discard_events()).unwrap();
+    let mut session = replay
+        .open(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
     for call in &snapshot.calls {
         let called = session.call(call.nr, &call.args, &call.segments);
         assert_eq!(replied(&called.map(|executed| executed.called)), call.reply);
@@ -208,4 +215,69 @@ fn a_snapshot_with_its_format_under_the_old_name_loads() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), json.to_string()).unwrap();
     assert_eq!(Snapshot::read(file.path()).unwrap(), snapshot);
+}
+
+fn of_character_device() -> Recorded {
+    Recorded {
+        nr: RETURNED,
+        args: b"of the file".to_vec(),
+        segments: Vec::new(),
+        reply: Replied::Returned {
+            args: AFTER.to_vec(),
+            segments: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn a_replayed_snapshot_answers_a_character_device_with_its_calls_and_refuses_one_without() {
+    let snapshot = Snapshot {
+        character_calls: BTreeMap::from([(1, vec![of_character_device()])]),
+        ..captured()
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    snapshot.write(file.path()).unwrap();
+    let replay = Replay::new(Snapshot::read(file.path()).unwrap());
+    let open = |file| replay.open(SessionGroup::distinct(), discard_events(), file);
+
+    let mut session = open(SessionFile::Character(1)).unwrap();
+    let call = of_character_device();
+    let called = session.call(call.nr, &call.args, &call.segments);
+    assert_eq!(replied(&called.map(|executed| executed.called)), call.reply);
+    let of_render = &snapshot.calls[0];
+    assert!(matches!(
+        session.call(of_render.nr, &of_render.args, &of_render.segments),
+        Err(CallError::Refused(Errno::EIO))
+    ));
+    assert!(matches!(
+        open(SessionFile::Character(0)),
+        Err(Errno::ENODEV)
+    ));
+}
+
+#[test]
+fn a_replayed_snapshot_replies_as_a_device_with_a_recorded_reply_of_a_character_device() {
+    let snapshot = Snapshot {
+        calls: Vec::new(),
+        character_calls: BTreeMap::from([(0, vec![of_character_device()])]),
+        ..captured()
+    };
+    assert!(Replay::new(snapshot).replies());
+}
+
+#[test]
+fn a_format_1_snapshot_without_character_fields_deserializes() {
+    let snapshot = captured();
+    let mut json = serde_json::to_value(&snapshot).unwrap();
+    let identity = json["identity"].as_object_mut().unwrap();
+    assert!(!identity.contains_key("character_minors"));
+    assert!(!json.as_object().unwrap().contains_key("character_calls"));
+    assert_eq!(json["format"], serde_json::json!(1));
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), json.to_string()).unwrap();
+    let loaded = Snapshot::read(file.path()).unwrap();
+    assert_eq!(loaded, snapshot);
+    assert_eq!(loaded.identity.character_minors, Vec::<u32>::new());
+    assert_eq!(loaded.character_calls, BTreeMap::new());
 }

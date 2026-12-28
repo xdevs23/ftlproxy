@@ -19,6 +19,10 @@ pub(crate) enum MapError {
         len: u64,
     },
     StillMapped,
+    KeptWithOtherLength {
+        len: u64,
+        kept: u64,
+    },
     Refused {
         offset: u64,
         len: u64,
@@ -36,6 +40,7 @@ impl MapError {
             MapError::Source(error) => errno(error),
             MapError::LargerThanRegion { .. } | MapError::NoFreeRange { .. } => Errno::ENOMEM,
             MapError::StillMapped | MapError::Refused { .. } => Errno::EIO,
+            MapError::KeptWithOtherLength { .. } => Errno::EBUSY,
             MapError::Cancelled => Errno::ECANCELED,
         }
     }
@@ -53,6 +58,9 @@ impl From<&MapError> for RegionMapFailure {
             }
             &MapError::NoFreeRange { len } => RegionMapFailure::NoFreeRange { len },
             MapError::StillMapped => RegionMapFailure::StillMapped,
+            &MapError::KeptWithOtherLength { len, kept } => {
+                RegionMapFailure::KeptWithOtherLength { len, kept }
+            }
             MapError::Refused { offset, len, error } => RegionMapFailure::Refused {
                 offset: *offset,
                 len: *len,

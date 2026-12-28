@@ -33,6 +33,8 @@ const NODE_PATH_LINE_START: &str = "DEVNAME=";
 // <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/drivers/pci/pci-driver.c?h=v7.2.9>
 const PCI_ADDRESS_LINE_START: &str = "PCI_SLOT_NAME=";
 
+const DRIVER_LINE_START: &str = "DRIVER=";
+
 pub struct KernelDevices<'a> {
     pub sysfs: &'a Path,
     pub nodes: &'a Path,
@@ -102,16 +104,41 @@ impl KernelDevices<'_> {
         })
     }
 
-    fn pci_address(&self, device: u64) -> io::Result<Option<String>> {
-        let uevent = match fs::read_to_string(self.char_device_entry(device).join("device/uevent"))
-        {
+    /// The PCI address of the device of the character device `device`, which has none when it is
+    /// not on PCI.
+    ///
+    /// # Errors
+    ///
+    /// Fails when [`KernelDevices::device_uevent`] of the device cannot be read.
+    pub fn pci_address(&self, device: u64) -> io::Result<Option<String>> {
+        self.device_value(device, PCI_ADDRESS_LINE_START)
+    }
+
+    /// The name of the driver of the kernel that binds the device of the character device
+    /// `device`, which has none when no driver binds it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when [`KernelDevices::device_uevent`] of the device cannot be read.
+    pub fn driver(&self, device: u64) -> io::Result<Option<String>> {
+        self.device_value(device, DRIVER_LINE_START)
+    }
+
+    fn device_value(&self, device: u64, line_start: &str) -> io::Result<Option<String>> {
+        let uevent = match fs::read_to_string(self.device_uevent(device)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             uevent => uevent?,
         };
         Ok(uevent
             .lines()
-            .find_map(|line| line.strip_prefix(PCI_ADDRESS_LINE_START))
+            .find_map(|line| line.strip_prefix(line_start))
             .map(str::to_owned))
+    }
+
+    /// The file in which the kernel describes the device of the character device `device`.
+    #[must_use]
+    pub fn device_uevent(&self, device: u64) -> PathBuf {
+        self.char_device_entry(device).join("device/uevent")
     }
 
     fn char_device_entry(&self, device: u64) -> PathBuf {
@@ -179,7 +206,9 @@ impl KernelDevices<'_> {
                 ));
             }
         }
-        nodes.sort_by(|(a_rank, a), (b_rank, b)| b_rank.cmp(a_rank).then_with(|| a.path.cmp(&b.path)));
+        nodes.sort_by(|(a_rank, a), (b_rank, b)| {
+            b_rank.cmp(a_rank).then_with(|| a.path.cmp(&b.path))
+        });
         Ok(nodes.into_iter().map(|(_, node)| node).collect())
     }
 

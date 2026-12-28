@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_core::rewrite::Malformed;
@@ -14,7 +15,7 @@ use ftlproxy_uapi_xe::{
     DrmXeExecQueueDestroy, DrmXeGemCreate, DrmXeVmBind, DrmXeVmBindOp, DrmXeVmCreate,
     DrmXeVmDestroy,
 };
-use ftlproxy_wire::session::{ObjectId, QueueId};
+use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_xe::exec::engine_class;
 use ftlproxy_xe_host::query;
 use zerocopy::IntoBytes;
@@ -50,6 +51,10 @@ pub(super) enum Found {
         instance: u16,
     },
     Vm(Vm),
+    BindQueue {
+        vm: Vm,
+        queue: QueueId,
+    },
     Object(ObjectId),
     Bound(Bind),
     Queue {
@@ -87,6 +92,9 @@ impl fmt::Display for Found {
             Found::Engine(instance) => engine(f, instance),
             Found::Memory { instance } => write!(f, "region instance {instance}"),
             Found::Vm(Vm(vm)) => write!(f, "vm {vm}"),
+            Found::BindQueue { vm: Vm(vm), queue } => {
+                write!(f, "default bind queue {queue} of vm {vm}")
+            }
             Found::Object(object) => {
                 write!(f, "object {object} of {SIZE} bytes in system memory")
             }
@@ -117,6 +125,12 @@ impl SelfTest<'_> {
         let create = DrmXeVmCreate::default();
         let vm = Vm(self.call(DRM_IOCTL_XE_VM_CREATE, &create, &[])?.args.vm_id);
         Ok((vm, Found::Vm(vm).into()))
+    }
+
+    pub(super) fn bind_queue(&mut self, vm: Vm) -> Result<((), super::Found), StepFailure> {
+        let queue =
+            (self.session.default_bind_queue(vm_id(vm)?)).map_err(StepFailure::BindQueueRefused)?;
+        Ok(((), Found::BindQueue { vm, queue }.into()))
     }
 
     pub(super) fn object(
@@ -251,4 +265,11 @@ impl SelfTest<'_> {
         let _bound = self.call(DRM_IOCTL_XE_VM_BIND, &call, &[])?;
         Ok(((), Found::Bound(bind).into()))
     }
+}
+
+pub(super) fn vm_id(vm: Vm) -> Result<SessionVm, StepFailure> {
+    let created = NonZeroU32::new(vm.0)
+        .map(VmId)
+        .ok_or(StepFailure::VmIdZero)?;
+    Ok(SessionVm::Created(created))
 }

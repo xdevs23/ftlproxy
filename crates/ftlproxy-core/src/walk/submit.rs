@@ -79,24 +79,67 @@ pub enum SubmittedWork {
     },
 }
 
-/// The walk of the sync entries of a submission, through which a host adds signals of its own.
+impl SubmittedWork {
+    /// The queue on which the binds run, for binds into a VM whose work signals syncobjs. `None`
+    /// for an exec, for binds into a VM whose work writes user fences only and for binds into a VM
+    /// that the visitor does not track.
+    #[must_use]
+    pub fn syncobj_bind_queue(self) -> Option<BindQueue> {
+        match self {
+            SubmittedWork::Bind {
+                queue,
+                completion: Some(Completion::Syncobj),
+                ..
+            } => Some(queue.map_or(BindQueue::Default, BindQueue::Named)),
+            SubmittedWork::Bind { .. } | SubmittedWork::Exec { .. } => None,
+        }
+    }
+}
+
+/// The queue on which binds run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindQueue {
+    /// The queue with this id.
+    Named(u32),
+    /// The default bind queue of the VM.
+    Default,
+}
+
+/// The walk of the sync entries in one array of a submission.
 pub trait Syncs: Walk {
-    /// Maximum number of sync entries the guest may forward to the host before leaving room for
-    /// the host's own appended signal entry, if the driver imposes a fixed limit.
-    const MAX_HOST_SYNCS: Option<u32> = None;
-
-    /// The entry that makes the submission signal `signal` when it completes.
-    fn signal(signal: Signal) -> Self::Struct;
-
-    /// The entry that makes the submission wait for point `point` of the timeline of the
-    /// queue `queue` on the host before it runs. The host finds the timeline by the id of the
-    /// queue, which the entry has in the place of the handle of a timeline syncobj.
-    fn wait_on_queue(queue: u32, point: u64) -> Self::Struct;
+    /// How many entries the driver accepts in the array, if it limits that number.
+    const MAX_ENTRIES: Option<u32>;
 
     /// # Errors
     ///
     /// Fails with the rule that the entry breaks.
     fn check(s: &Self::Struct, work: SubmittedWork) -> Result<(), &'static dyn Rule>;
+}
+
+/// The walk of an array with entries that the submission waits for before it runs.
+pub trait WaitSyncs: Syncs {
+    /// The entry that makes the submission wait for point `point` of the timeline of the
+    /// queue `queue` on the host before it runs. The host finds the timeline by the id of the
+    /// queue, which the entry has in the place of the handle of a timeline syncobj.
+    fn wait_on_queue(queue: u32, point: u64) -> Self::Struct;
+}
+
+/// The walk of an array with entries that the submission signals when it completes.
+pub trait SignalSyncs: Syncs {
+    /// The entry that makes the submission signal `signal` when it completes.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the rule that an entry for `signal` breaks.
+    fn signal(signal: Signal) -> Result<Self::Struct, &'static dyn Rule>;
+}
+
+/// An array of sync entries in the argument struct of a submission.
+pub struct SyncArray<'a> {
+    /// The address of the first entry.
+    pub ptr: &'a mut u64,
+    /// The number of entries.
+    pub count: &'a mut u32,
 }
 
 /// What a submission signals when it completes.
@@ -140,7 +183,7 @@ pub trait RecordList {
     ///
     /// # Errors
     ///
-    /// Fails with the error of the visitor.
+    /// Fails with the error that the visitor returns.
     fn walk_record<V: Visitor>(
         record: &mut Self::Record,
         v: &mut V,

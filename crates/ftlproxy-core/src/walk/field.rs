@@ -18,13 +18,17 @@ impl<T: FromBytes + IntoBytes + Immutable> Field for T {}
 ///
 /// A walk hands a visitor only references into the struct it walks, never a copy of a field:
 /// a visitor may find the offset of a field from its address.
+///
+/// A walk hands the visitor every field that holds an address through which the callee reads or
+/// writes memory, through the visitor method for that kind of field. The host passes every other
+/// field to the callee as the caller set it.
 pub trait Walk {
     /// The struct.
     type Struct: Field;
 
     /// # Errors
     ///
-    /// Fails with the error of the visitor.
+    /// Fails with the error that the visitor returns.
     fn walk<V: Visitor>(s: &mut Self::Struct, v: &mut V) -> Result<(), V::Error>;
 
     /// The sub-operation that the struct selects, for an ioctl that has several, such as the

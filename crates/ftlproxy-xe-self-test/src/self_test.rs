@@ -10,10 +10,13 @@ use ftlproxy_core::EngineClass;
 use ftlproxy_exec::open_policed_local;
 use ftlproxy_exec_local::WakeSignal;
 use ftlproxy_exec_wrappers::Logged;
-use ftlproxy_executor::{Events, Executor, InProcessExecutor, InProcessSession, io_error};
+use ftlproxy_executor::{
+    Events, Executor, InProcessExecutor, InProcessSession, SessionGroup, io_error,
+};
 use ftlproxy_log::LogFile;
 use ftlproxy_uapi::narrow_usize;
 use ftlproxy_vendors_host::Vendor;
+use ftlproxy_wire::SessionFile;
 use ftlproxy_wire::session::{SessionEvent, WatchId};
 
 pub(crate) use failure::SelfTestFailed;
@@ -75,6 +78,7 @@ pub(crate) enum Step {
     Engine,
     Memory,
     Vm,
+    BindQueue,
     Object,
     Batch,
     Bind,
@@ -98,6 +102,7 @@ impl fmt::Display for Step {
             Step::Engine => "engine",
             Step::Memory => "memory",
             Step::Vm => "vm",
+            Step::BindQueue => "default bind queue",
             Step::Object => "object",
             Step::Batch => "batch",
             Step::Bind => "bind",
@@ -161,8 +166,9 @@ pub(crate) fn run(
             .identity()
             .map_err(|errno| StepFailure::IdentityUnread(io_error(errno)))?;
         let name = String::from_utf8_lossy(&identity.drm.name).into_owned();
-        let session = (executor.open_in_process(sink))
-            .map_err(|errno| StepFailure::SessionUnopened(io_error(errno)))?;
+        let session =
+            (executor.open_in_process(SessionGroup::distinct(), sink, SessionFile::Render))
+                .map_err(|errno| StepFailure::SessionUnopened(io_error(errno)))?;
         let found = setup::Found::Opened {
             render: render.display().to_string(),
             driver: name,
@@ -199,6 +205,7 @@ impl SelfTest<'_> {
         let instance = step(Step::Engine, || self.engine(engine))?;
         let placement = step(Step::Memory, || self.system_memory())?;
         let vm = step(Step::Vm, || self.vm())?;
+        step(Step::BindQueue, || self.bind_queue(vm))?;
         let object = step(Step::Object, || self.object(placement))?;
         step(Step::Batch, || self.batch(object, 0, &[ADDRESS + STORED]))?;
         let pat_index = step(Step::Bind, || self.bind_object(vm, object, pat_override))?;

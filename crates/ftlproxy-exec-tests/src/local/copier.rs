@@ -32,7 +32,8 @@ fn session_logging(version: u16, log: Option<Arc<Log>>) -> (Arc<FakeNode>, Local
         log,
         page_size(),
         SessionTables::default(),
-    );
+    )
+    .unwrap();
     (node, session)
 }
 

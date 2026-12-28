@@ -2,7 +2,7 @@
 
 //! Buffer objects: `GEM_CREATE`, `GEM_METADATA`, `GEM_WAIT_IDLE` and `GEM_OP`.
 
-use ftlproxy_core::walk::{Dir, Name, Residence, Visitor, VmRef, Walk};
+use ftlproxy_core::walk::{Dir, Name, Residence, Visitor, VmRef, Walk, report_bits};
 use ftlproxy_uapi_amdgpu::{
     AMDGPU_GEM_CREATE_COHERENT, AMDGPU_GEM_CREATE_CP_MQD_GFX9,
     AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, AMDGPU_GEM_CREATE_CPU_GTT_USWC,
@@ -18,7 +18,7 @@ use ftlproxy_uapi_amdgpu::{
 };
 use ftlproxy_wire::Errno;
 
-use crate::{Refusal, Use, report_bits_u64};
+use crate::{Refusal, Use};
 
 const KNOWN_DOMAINS: u64 = AMDGPU_GEM_DOMAIN_MASK as u64;
 
@@ -99,8 +99,8 @@ impl Walk for GemCreate {
             zerocopy::transmute_mut!(&mut s.bindgen_union_field[0]);
         v.names(&mut out.handle, new)?;
         v.returned::<GemCreateOut>(out)?;
-        report_bits_u64(v, input.domains, Use::GemDomain)?;
-        report_bits_u64(v, input.domain_flags, Use::GemCreateFlag)?;
+        report_bits(v, input.domains, Use::GemDomain)?;
+        report_bits(v, input.domain_flags, Use::GemCreateFlag)?;
         let input_mut: &mut DrmAmdgpuGemCreateIn = zerocopy::transmute_mut!(s);
         v.scalar(&mut input_mut.bo_size)?;
         v.scalar(&mut input_mut.alignment)?;
@@ -195,7 +195,7 @@ impl Walk for GemOp {
                 if s.value & !KNOWN_DOMAINS != 0 {
                     return v.deny(&Refusal::UnknownFlag);
                 }
-                report_bits_u64(v, s.value, Use::GemDomain)?;
+                report_bits(v, s.value, Use::GemDomain)?;
                 v.scalar(&mut s.value)
             }
             _ => v.deny(&Refusal::UnknownValue),

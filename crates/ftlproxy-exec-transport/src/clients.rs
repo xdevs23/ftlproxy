@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use ftlproxy_executor::Executor;
+use ftlproxy_executor::{Executor, SessionGroup};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::ExportId;
 use ftlproxy_wire::{ClientToken, Errno};
@@ -14,10 +14,12 @@ use rustix::rand::{GetRandomFlags, getrandom};
 #[derive(Clone, Default)]
 pub(crate) struct Clients(Arc<Mutex<HashMap<ClientToken, Arc<Client>>>>);
 
-/// A client of the host service: the exports that its sessions made, which it alone may import and
-/// release, and which the host service releases once its control stream ends.
+/// A client of the host service: the group of its sessions, and the exports that its sessions
+/// made, which it alone may import and release, and which the host service releases once its
+/// control stream ends.
 pub(crate) struct Client {
     executor: Arc<dyn Executor>,
+    group: SessionGroup,
     exports: Mutex<Exports>,
 }
 
@@ -39,6 +41,7 @@ impl Clients {
     pub(crate) fn register(&self, executor: Arc<dyn Executor>) -> Result<Registered, Errno> {
         let client = Arc::new(Client {
             executor,
+            group: SessionGroup::distinct(),
             exports: Mutex::new(Exports::Held(HashSet::new())),
         });
         loop {
@@ -86,6 +89,10 @@ impl Drop for Registered {
 }
 
 impl Client {
+    pub(crate) fn group(&self) -> SessionGroup {
+        self.group
+    }
+
     /// Records an export that a session of the client made. Once the client ended, the export is
     /// released at once, and the recording fails with `ECANCELED`.
     pub(crate) fn hold(&self, export: ExportId) -> Result<(), Errno> {

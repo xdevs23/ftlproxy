@@ -12,12 +12,12 @@ use ftlproxy_backend_objects::{Bind, ObjectsConfig, SessionOps};
 use ftlproxy_backend_region::Region;
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_display_redeem::Server as RedeemServer;
-use ftlproxy_executor::{Events, Executor, InProcessExecutor, Session, io_error};
+use ftlproxy_executor::{Events, Executor, InProcessExecutor, Session, SessionGroup, io_error};
 use ftlproxy_host_driver::{huge_page_size, page_size};
 use ftlproxy_log::{Event as LogEvent, Log};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_residency::Residency;
-use ftlproxy_wire::{Errno, Identity, PROTOCOL_VERSION};
+use ftlproxy_wire::{Errno, Identity, PROTOCOL_VERSION, SessionFile};
 use vhost::vhost_user::{Error as VhostUserError, Listener};
 use vhost_user_backend::{Error as DaemonError, VhostUserBackend, VhostUserDaemon};
 
@@ -257,21 +257,36 @@ fn daemon_error(error: &DaemonError) -> io::Error {
 trait DeviceExecutor: Executor + Send + Sync {
     type Session: SessionOps + ?Sized;
 
-    fn open_session(&self, events: Events) -> Result<Box<Self::Session>, Errno>;
+    fn open_session(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<Self::Session>, Errno>;
 }
 
 impl DeviceExecutor for dyn Executor {
     type Session = dyn Session;
 
-    fn open_session(&self, events: Events) -> Result<Box<Self::Session>, Errno> {
-        self.open(events)
+    fn open_session(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<Self::Session>, Errno> {
+        self.open(group, events, file)
     }
 }
 
 impl DeviceExecutor for dyn InProcessExecutor {
     type Session = dyn ftlproxy_executor::InProcessSession;
 
-    fn open_session(&self, events: Events) -> Result<Box<Self::Session>, Errno> {
-        self.open_in_process(events)
+    fn open_session(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<Self::Session>, Errno> {
+        self.open_in_process(group, events, file)
     }
 }

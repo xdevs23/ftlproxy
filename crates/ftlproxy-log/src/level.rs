@@ -33,7 +33,9 @@ impl Event {
             | Event::MemoryBound { .. }
             | Event::MemoryUnbound { .. }
             | Event::ObjectFile { .. }
+            | Event::FileMapping { .. }
             | Event::Region { .. }
+            | Event::FileRegion { .. }
             | Event::SessionClosed { .. }
             | Event::ExportReleased { .. }
             | Event::DisplayRedeemed { .. }

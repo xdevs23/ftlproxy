@@ -3,7 +3,8 @@
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::{
-    ChangeList, ExportId, Fence, ObjectId, QueueWatch, Range, RangeList, TimelineId, Watch, WatchId,
+    ChangeList, ExportId, Fence, ObjectId, QueueWatch, Range, RangeList, SessionVm, TimelineId,
+    Watch, WatchId,
 };
 use crate::frame::{Payload, encode, len32, split};
 use crate::message::{Kind, encode_object, read_object};
@@ -22,6 +23,8 @@ pub enum SessionRequest<B> {
         args: B,
         /// The bytes behind the pointers that are sent.
         segments: B,
+        /// The largest returning segment list, in bytes, that fits the caller's reply room.
+        max_return_segments: u32,
     },
     /// Reads the bytes of `range`. The reply is [`SessionReply::Bytes`] with exactly them.
     Read(Range),
@@ -45,6 +48,12 @@ pub enum SessionRequest<B> {
     /// [`SessionEvent::WatchFired`] follows once the watch ends. A queue that no longer runs work
     /// fails the request with `EIO`, and an id of a watch that runs fails it with `EBUSY`.
     WatchQueue(QueueWatch),
+    /// Starts a watch of the host file of the session, which ends once a read of the file finds
+    /// data, as a poll of the file reports it, and ends with `EIO` once the poll reports an error
+    /// or a hang-up. The reply is [`SessionReply::Done`], and a [`SessionEvent::WatchFired`]
+    /// follows once the watch ends. An id of a watch that runs fails the request with `EBUSY`, as
+    /// does a watch of the file while another one runs.
+    WatchFile(WatchId),
     /// Cancels the watch `watch` if it runs. The reply is [`SessionReply::Done`], after which no
     /// [`SessionEvent::WatchFired`] of that watch comes: a watch that fired before has sent its
     /// event before the reply.
@@ -82,6 +91,14 @@ pub enum SessionRequest<B> {
         /// The point to watch.
         point: u64,
     },
+    /// Returns the default bind queue of a VM in which submitted work signals syncobjs. When a bind
+    /// into the VM does not set a bind queue, the bind signals completion on the timeline of this
+    /// queue, and before the first request it fails with `EINVAL`. The executor creates the queue
+    /// at the first request for the VM and returns the same queue for every later request. The
+    /// reply is [`SessionReply::DefaultBindQueue`]. The request fails with `ENOENT` for a VM that
+    /// the session does not have, and with `EINVAL` for a VM in which submitted work does not
+    /// signal syncobjs.
+    DefaultBindQueue(SessionVm),
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -89,6 +106,7 @@ pub enum SessionRequest<B> {
 struct CallBody {
     nr: u32,
     args_len: u32,
+    max_return_segments: u32,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -101,6 +119,12 @@ struct WatchIdBody {
 #[repr(C)]
 pub(crate) struct ExportIdBody {
     pub(crate) export: u32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct VmBody {
+    vm: u32,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -149,16 +173,23 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
     /// The request, with its byte parts borrowed.
     pub fn shared(&self) -> SessionRequest<&[u8]> {
         match self {
-            SessionRequest::Call { nr, args, segments } => SessionRequest::Call {
+            SessionRequest::Call {
+                nr,
+                args,
+                segments,
+                max_return_segments,
+            } => SessionRequest::Call {
                 nr: *nr,
                 args: args.as_ref(),
                 segments: segments.as_ref(),
+                max_return_segments: *max_return_segments,
             },
             SessionRequest::Read(range) => SessionRequest::Read(*range),
             SessionRequest::Write(changes) => SessionRequest::Write(changes.shared()),
             SessionRequest::ReadChanged(ranges) => SessionRequest::ReadChanged(ranges.shared()),
             SessionRequest::Watch(watch) => SessionRequest::Watch(*watch),
             SessionRequest::WatchQueue(watch) => SessionRequest::WatchQueue(*watch),
+            SessionRequest::WatchFile(watch) => SessionRequest::WatchFile(*watch),
             SessionRequest::CancelWatch { watch } => SessionRequest::CancelWatch { watch: *watch },
             SessionRequest::Export(object) => SessionRequest::Export(*object),
             SessionRequest::Import(export) => SessionRequest::Import(*export),
@@ -176,6 +207,7 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
                 timeline: *timeline,
                 point: *point,
             },
+            SessionRequest::DefaultBindQueue(vm) => SessionRequest::DefaultBindQueue(*vm),
         }
     }
 
@@ -184,11 +216,17 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
     /// Fails without memory in `out`.
     pub fn encode(&self, request: RequestId, out: &mut impl Buffer) -> Result<(), OutOfMemory> {
         match self {
-            SessionRequest::Call { nr, args, segments } => {
+            SessionRequest::Call {
+                nr,
+                args,
+                segments,
+                max_return_segments,
+            } => {
                 let (args, segments) = (args.as_ref(), segments.as_ref());
                 let body = CallBody {
                     nr: *nr,
                     args_len: len32(args.len())?,
+                    max_return_segments: *max_return_segments,
                 };
                 encode(
                     out,
@@ -209,6 +247,10 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
             }
             SessionRequest::WatchQueue(watch) => {
                 encode(out, Kind::WatchQueue, request, &[watch.body().as_bytes()])
+            }
+            SessionRequest::WatchFile(watch) => {
+                let body = WatchIdBody { watch: watch.0 };
+                encode(out, Kind::WatchFile, request, &[body.as_bytes()])
             }
             SessionRequest::CancelWatch { watch } => {
                 let body = WatchIdBody { watch: watch.0 };
@@ -240,6 +282,10 @@ impl<B: AsRef<[u8]>> SessionRequest<B> {
             SessionRequest::WatchTimeline { timeline, point } => {
                 TimelinePointBody::encode(*timeline, *point, Kind::WatchTimeline, request, out)
             }
+            SessionRequest::DefaultBindQueue(vm) => {
+                let body = VmBody { vm: vm.raw() };
+                encode(out, Kind::DefaultBindQueue, request, &[body.as_bytes()])
+            }
         }
     }
 }
@@ -257,6 +303,7 @@ impl<'a> SessionRequest<&'a mut [u8]> {
                     nr: body.nr,
                     args: payload.bytes(body.args_len as usize)?,
                     segments: payload.rest(),
+                    max_return_segments: body.max_return_segments,
                 }
             }
             Kind::Read => SessionRequest::Read(Range::read(&mut payload)?),
@@ -264,6 +311,9 @@ impl<'a> SessionRequest<&'a mut [u8]> {
             Kind::ReadChanged => SessionRequest::ReadChanged(RangeList::read(payload.rest())?),
             Kind::Watch => SessionRequest::Watch(Watch::read(&mut payload)?),
             Kind::WatchQueue => SessionRequest::WatchQueue(QueueWatch::read(&mut payload)?),
+            Kind::WatchFile => {
+                SessionRequest::WatchFile(WatchId(payload.head::<WatchIdBody>()?.watch))
+            }
             Kind::CancelWatch => SessionRequest::CancelWatch {
                 watch: WatchId(payload.head::<WatchIdBody>()?.watch),
             },
@@ -288,6 +338,9 @@ impl<'a> SessionRequest<&'a mut [u8]> {
             Kind::WatchTimeline => {
                 let (timeline, point) = TimelinePointBody::read(&mut payload)?;
                 SessionRequest::WatchTimeline { timeline, point }
+            }
+            Kind::DefaultBindQueue => {
+                SessionRequest::DefaultBindQueue(SessionVm::from_raw(payload.head::<VmBody>()?.vm))
             }
             other => return Err(WireError::UnexpectedKind(other as u16)),
         };

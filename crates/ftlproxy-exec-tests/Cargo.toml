@@ -41,7 +41,6 @@ ftlproxy-vm = { workspace = true, features = ["alloc"] }
 ftlproxy-wire = { workspace = true, features = ["alloc"] }
 ftlproxy-xe.workspace = true
 ftlproxy-xe-host.workspace = true
-ftlproxy-xe-test-support.workspace = true
 
 [[test]]
 name = "rebound_node"

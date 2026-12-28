@@ -140,7 +140,7 @@ impl fmt::Display for Field<'_> {
 
 #[cfg(test)]
 mod tests {
-    use ftlproxy_wire::{DrmVersion, PCI_CONFIG_HEADER_LEN, PciConfigHeader};
+    use ftlproxy_wire::{CharacterMinors, DrmVersion, PCI_CONFIG_HEADER_LEN, PciConfigHeader};
     use serde_json::json;
 
     use super::*;
@@ -159,6 +159,7 @@ mod tests {
                 date: b"0",
                 desc: b"Stub Graphics",
             },
+            character_minors: CharacterMinors::new(&b""[..]).unwrap(),
         })
     }
 

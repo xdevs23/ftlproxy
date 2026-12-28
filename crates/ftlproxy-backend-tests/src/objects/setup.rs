@@ -19,7 +19,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use ftlproxy_log::LogFile;
 use tempfile::TempDir;
 
-use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, Shares};
+use ftlproxy_backend_objects::{Failure, Guest, HoldTimes, Objects, SessionPeers, Shares};
 use ftlproxy_residency::Residency;
 use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_vendors_host::Vendor;
@@ -122,7 +122,10 @@ impl Device {
                 None,
                 Some(region),
                 Box::new(guest),
-                shares,
+                SessionPeers {
+                    shares,
+                    listed: crate::listed_alone(),
+                },
                 Arc::default(),
             ),
             executor,
@@ -156,7 +159,10 @@ impl Setup {
             None,
             None,
             Box::new(guest),
-            unshared(),
+            SessionPeers {
+                shares: unshared(),
+                listed: crate::listed_alone(),
+            },
             Arc::default(),
         );
     }
@@ -180,6 +186,7 @@ impl Setup {
                 args,
                 segments,
                 pages: &mut list,
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         )?;
@@ -343,6 +350,7 @@ impl Setup {
                 args: destroy.as_bytes(),
                 segments: &[],
                 pages: &mut no_pages,
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         )?;

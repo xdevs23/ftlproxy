@@ -9,11 +9,12 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::driver::Condition;
 use ftlproxy_core::policy::{HostRewrite, Policy, UseDenied};
 use ftlproxy_core::walk::{
     Backing, Binding, BoundObject, Completion, Feature, Ioctl, Operation, Registry, Rule, Signal,
-    SubmittedWork, Syncs, Visitor, Walk,
+    SignalSyncs, SubmittedWork, SyncArray, Syncs, Visitor, WaitSyncs, Walk,
 };
 use ftlproxy_executor::{
     BindCall, CallError, GpuAccess, InProcess, MemoryChange, MemoryRun, Session, discard_events,
@@ -24,7 +25,7 @@ use ftlproxy_host_driver::bind::{
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
 use ftlproxy_host_driver::region::RegionSizeError;
 use ftlproxy_host_driver::{
-    DeviceFile, HostDriver, Mapped, Node, SessionCall, UserFenceWait, page_size,
+    DeviceFile, FileCall, HostDriver, Mapped, Node, SessionCall, UserFenceWait, page_size,
 };
 use ftlproxy_log::CountedEngine;
 use ftlproxy_mutex_lock::lock;
@@ -71,25 +72,31 @@ impl Walk for TestSync {
 }
 
 impl Syncs for TestSync {
-    fn signal(signal: Signal) -> Self::Struct {
-        match signal {
-            Signal::UserFence { addr, value } => TestSync { addr, value },
-            Signal::Timeline { handle, point } => TestSync {
-                addr: u64::from(handle),
-                value: point,
-            },
-        }
-    }
+    const MAX_ENTRIES: Option<u32> = None;
 
+    fn check(_: &Self::Struct, _: SubmittedWork) -> Result<(), &'static dyn Rule> {
+        Ok(())
+    }
+}
+
+impl WaitSyncs for TestSync {
     fn wait_on_queue(handle: u32, point: u64) -> Self::Struct {
         TestSync {
             addr: u64::from(handle),
             value: point,
         }
     }
+}
 
-    fn check(_: &Self::Struct, _: SubmittedWork) -> Result<(), &'static dyn Rule> {
-        Ok(())
+impl SignalSyncs for TestSync {
+    fn signal(signal: Signal) -> Result<Self::Struct, &'static dyn Rule> {
+        Ok(match signal {
+            Signal::UserFence { addr, value } => TestSync { addr, value },
+            Signal::Timeline { handle, point } => TestSync {
+                addr: u64::from(handle),
+                value: point,
+            },
+        })
     }
 }
 
@@ -114,8 +121,10 @@ impl Walk for TestBindArgs {
         };
         visitor.binds(BoundObject::Handle(&mut handle), binding)?;
         visitor.syncs::<TestSync>(
-            &mut s.syncs,
-            &mut s.sync_count,
+            SyncArray {
+                ptr: &mut s.syncs,
+                count: &mut s.sync_count,
+            },
             SubmittedWork::Bind {
                 queue: None,
                 completion: None,
@@ -149,6 +158,8 @@ impl TestDriverState {
 struct TestVendor {
     state: &'static TestDriverState,
 }
+
+impl FileRegistry for TestVendor {}
 
 impl Registry for TestVendor {
     fn ioctl<V: Visitor>(&self, nr: u32) -> Option<Ioctl<V>> {
@@ -247,7 +258,7 @@ impl HostDriver for TestVendor {
 
     fn shared_region_size(
         &self,
-        _: &mut SessionCall<'_>,
+        _: &mut FileCall<'_>,
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
         Ok(None)
     }
@@ -308,6 +319,7 @@ fn test_session(state: &'static TestDriverState) -> LocalSession<TestVendor> {
         page_size(),
         SessionTables::default(),
     )
+    .unwrap()
 }
 
 fn map_deferred(
@@ -339,6 +351,7 @@ fn map_deferred(
             }],
             args: args.as_bytes(),
             segments: &[],
+            max_return_segments: u32::MAX,
         })
         .unwrap();
     let ftlproxy_executor::CallOutcome::DeferredBind { executed, bind } = outcome else {
@@ -366,6 +379,7 @@ fn unmap_deferred(
             changes: vec![MemoryChange::Unmap(addr..addr + len)],
             args: args.as_bytes(),
             segments: &[],
+            max_return_segments: u32::MAX,
         })
         .unwrap();
     let ftlproxy_executor::CallOutcome::DeferredBind { executed, bind } = outcome else {

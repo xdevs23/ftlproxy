@@ -7,7 +7,7 @@ use core::num::NonZeroU32;
 
 use ftlproxy_core::walk::{
     Backing, Binding, BoundObject, CallerSpan, Completion, Dir, Fit, MemoryObject, Name, Report,
-    SubmittedWork, Visitor, VmRef, Walk,
+    SubmittedWork, SyncArray, Visitor, VmRef, Walk,
 };
 use ftlproxy_uapi_xe::{
     DRM_XE_MAX_SYNCS, DRM_XE_MEM_RANGE_ATTR_ATOMIC, DRM_XE_MEM_RANGE_ATTR_PAT,
@@ -111,7 +111,13 @@ impl Walk for VmBind {
         if s.num_syncs > DRM_XE_MAX_SYNCS {
             return v.deny(&Refusal::TooManySyncs);
         }
-        v.syncs::<Sync>(&mut s.syncs, &mut s.num_syncs, bind)?;
+        v.syncs::<Sync>(
+            SyncArray {
+                ptr: &mut s.syncs,
+                count: &mut s.num_syncs,
+            },
+            bind,
+        )?;
         v.reserved(&s.reserved)
     }
 }

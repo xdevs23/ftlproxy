@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use ftlproxy_backend_objects::ObjectsConfig;
-use ftlproxy_executor::{DisplayFiles, Events, Executor, Session};
+use ftlproxy_executor::{DisplayFiles, Events, Executor, Session, SessionGroup};
 use ftlproxy_log::LogFile;
 use ftlproxy_residency_mirrored::Mirrored;
 use ftlproxy_wire::session::ExportId;
-use ftlproxy_wire::{DeviceIdentity, Errno, Health, Identity, PROTOCOL_VERSION, QUEUE_SIZE, Queue};
+use ftlproxy_wire::{
+    DeviceIdentity, Errno, Health, Identity, PROTOCOL_VERSION, QUEUE_SIZE, Queue, SessionFile,
+};
 use vhost_user_backend::{VhostUserBackend, VringT};
 use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
 use virtio_queue::QueueOwnedT;
@@ -34,7 +36,7 @@ impl Executor for Idle {
         Ok(identity())
     }
 
-    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(&self, _: SessionGroup, _: Events, _: SessionFile) -> Result<Box<dyn Session>, Errno> {
         unreachable!("no request reaches the device")
     }
 

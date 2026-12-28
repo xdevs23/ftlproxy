@@ -5,7 +5,11 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 
 use ftlproxy_backend_region::{Queues, Run};
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_wire::{Errno, Event, Loss, Queue, Reply, RequestId, SessionId, SessionObject};
+use ftlproxy_wire::session::EXECUTED_HEAD_LEN;
+use ftlproxy_wire::{
+    Errno, Event, HEADER_LEN, Loss, Queue, Reply, RequestId, SessionId, SessionObject,
+    max_called_segments,
+};
 use vhost_user_backend::VringState;
 use virtio_queue::QueueT;
 use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
@@ -153,16 +157,50 @@ fn encode<B: AsRef<[u8]>>(id: RequestId, reply: Result<Reply<B>, Errno>) -> Vec<
     frame
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CallBudget {
+    Segments(u32),
+    TooShort { needed: u32 },
+    Refused(Errno),
+}
+
+pub(crate) fn reply_room(chain: &Chain) -> io::Result<usize> {
+    Ok(chain
+        .clone()
+        .writer(chain.memory())
+        .map_err(io::Error::other)?
+        .available_bytes())
+}
+
+pub(crate) fn call_segment_budget(chain: &Chain, args_len: usize) -> io::Result<CallBudget> {
+    let room = reply_room(chain)?;
+    let Some(wire_max) = max_called_segments(args_len) else {
+        return Ok(CallBudget::Refused(Errno::EINVAL));
+    };
+    let Some(min_reply) = HEADER_LEN
+        .checked_add(EXECUTED_HEAD_LEN)
+        .and_then(|head| head.checked_add(args_len))
+    else {
+        return Ok(CallBudget::Refused(Errno::EINVAL));
+    };
+    let Some(room_segments) = room.checked_sub(min_reply) else {
+        return Ok(match u32::try_from(min_reply) {
+            Ok(needed) => CallBudget::TooShort { needed },
+            Err(_) => CallBudget::Refused(Errno::EINVAL),
+        });
+    };
+    let budget = u32::try_from(room_segments)
+        .unwrap_or(u32::MAX)
+        .min(wire_max);
+    Ok(CallBudget::Segments(budget))
+}
+
 fn fit<B: AsRef<[u8]>>(
     chain: &Chain,
     id: RequestId,
     reply: Result<Reply<B>, Errno>,
 ) -> io::Result<(Vec<u8>, bool)> {
-    let room = chain
-        .clone()
-        .writer(chain.memory())
-        .map_err(io::Error::other)?
-        .available_bytes();
+    let room = reply_room(chain)?;
     let frame = encode(id, reply);
     if frame.len() <= room {
         return Ok((frame, true));

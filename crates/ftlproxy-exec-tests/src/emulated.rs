@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroU64;
 
+use ftlproxy_core::character::VendorFile;
 use ftlproxy_core::drm::GemCloseArgs;
 use ftlproxy_exec_emulated::Emulated;
 use ftlproxy_exec_snapshot::{Origin, Snapshot, SnapshotDrm, SnapshotIdentity};
 use ftlproxy_executor::{
-    BindCall, CallError, Executor, InProcessExecutor, InProcessSession, MemoryError, discard_events,
+    BindCall, CallError, Executor, InProcessExecutor, InProcessSession, MemoryError, SessionGroup,
+    discard_events,
 };
 use ftlproxy_host_driver::sweep::{Recorded, Replied};
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi::ioc_nr;
 use ftlproxy_uapi_xe::*;
-use ftlproxy_wire::session::{ChangeList, ObjectId, Range, SessionVm, VmId};
-use ftlproxy_wire::{Errno, PciConfigHeader};
+use ftlproxy_wire::session::{ChangeList, ObjectId, QueueId, Range, SessionVm, VmId};
+use ftlproxy_wire::{Errno, PciConfigHeader, SessionFile};
 use ftlproxy_xe::Xe;
 use ftlproxy_xe::nr::DEVICE_QUERY;
 use ftlproxy_xe::nr::{GEM_CREATE, VM_BIND, VM_CREATE, VM_DESTROY};
@@ -23,6 +26,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::no_extensions;
 
+mod bind_queue;
 mod file_vm;
 
 const GEM_CLOSE: u32 = ioc_nr(DRM_IOCTL_GEM_CLOSE);
@@ -48,8 +52,10 @@ fn synthetic_snapshot_without_calls() -> Snapshot {
                 date: "0".into(),
                 desc: "emulated".into(),
             },
+            character_minors: Vec::new(),
         },
         calls: Vec::new(),
+        character_calls: BTreeMap::new(),
     }
 }
 
@@ -58,9 +64,17 @@ fn session() -> Box<dyn InProcessSession> {
 }
 
 fn session_with_page(page: NonZeroU64) -> Box<dyn InProcessSession> {
-    Emulated::new(Xe, synthetic_snapshot_without_calls(), page)
-        .open_in_process(discard_events())
-        .unwrap()
+    Emulated::new(
+        VendorFile::render(Xe),
+        synthetic_snapshot_without_calls(),
+        page,
+    )
+    .open_in_process(
+        SessionGroup::distinct(),
+        discard_events(),
+        SessionFile::Render,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -81,8 +95,15 @@ fn an_emulation_replies_as_its_snapshot_does() {
         }],
         ..synthetic_snapshot_without_calls()
     };
-    assert!(!Emulated::new(Xe, synthetic_snapshot_without_calls(), page()).replies());
-    assert!(Emulated::new(Xe, with_a_call, page()).replies());
+    assert!(
+        !Emulated::new(
+            VendorFile::render(Xe),
+            synthetic_snapshot_without_calls(),
+            page()
+        )
+        .replies()
+    );
+    assert!(Emulated::new(VendorFile::render(Xe), with_a_call, page()).replies());
 }
 
 fn call_bytes(
@@ -131,6 +152,13 @@ fn create(session: &mut dyn InProcessSession, size: u64) -> Result<u32, Errno> {
 fn vm(session: &mut dyn InProcessSession) -> u32 {
     let create = DrmXeVmCreate::default();
     call(session, VM_CREATE, &create, &[]).unwrap().vm_id
+}
+
+fn default_bind_queue(session: &mut dyn InProcessSession, vm: u32) -> Result<QueueId, Errno> {
+    let vm = SessionVm::Created(VmId::new(vm).unwrap());
+    session
+        .default_bind_queue(vm)
+        .map_err(|error| error.errno())
 }
 
 fn bind(
@@ -185,6 +213,8 @@ fn binds_run_on_their_vm_until_it_is_destroyed() {
     let mut session = session();
     let object = create(&mut *session, 2 * PAGE).unwrap();
     let vm = vm(&mut *session);
+    let bind_queue = default_bind_queue(&mut *session, vm);
+    assert!(bind_queue.is_ok(), "{bind_queue:?}");
     bind(
         &mut *session,
         vm,
@@ -229,6 +259,7 @@ fn a_bind_call_emulates_the_ioctl_that_it_names() {
         changes: Vec::new(),
         args: destroy.as_bytes(),
         segments: &[],
+        max_return_segments: u32::MAX,
     });
     assert_eq!(destroyed.unwrap().called.result, Ok(Vec::new()));
     let vm = SessionVm::Created(VmId::new(vm).unwrap());
@@ -299,9 +330,25 @@ fn a_call_that_names_nothing_gets_the_reply_of_the_snapshot() {
 
 #[test]
 fn an_emulated_object_moves_to_another_session_through_an_export() {
-    let emulated = Emulated::new(Xe, synthetic_snapshot_without_calls(), page());
-    let mut exporter = emulated.open_in_process(discard_events()).unwrap();
-    let mut importer = emulated.open_in_process(discard_events()).unwrap();
+    let emulated = Emulated::new(
+        VendorFile::render(Xe),
+        synthetic_snapshot_without_calls(),
+        page(),
+    );
+    let mut exporter = emulated
+        .open_in_process(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
+    let mut importer = emulated
+        .open_in_process(
+            SessionGroup::distinct(),
+            discard_events(),
+            SessionFile::Render,
+        )
+        .unwrap();
     let object = create(&mut *exporter, PAGE).unwrap();
     let mut changes = ChangeList::<Vec<u8>>::new();
     changes

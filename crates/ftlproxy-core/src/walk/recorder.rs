@@ -2,11 +2,15 @@
 
 extern crate std;
 
+use core::any::{Any, TypeId};
 use std::vec::Vec;
 
 use zerocopy::FromBytes;
 
-use super::{Dir, Field, Link, Name, RecordList, Rule, SubmittedWork, Syncs, Visitor, Walk};
+use super::{
+    Dir, Field, Link, Name, RecordList, Rule, SignalSyncs, SubmittedWork, SyncArray, Visitor,
+    WaitSyncs, Walk,
+};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Seen {
@@ -16,6 +20,8 @@ pub(crate) enum Seen {
     Reserved,
     Named(u32, Name),
     FileVm,
+    Denied(TypeId),
+    Payload(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -62,8 +68,21 @@ impl Visitor for Recorder {
         unreachable!("the walks of the tests have no chain")
     }
 
-    fn syncs<S: Syncs>(&mut self, _: &mut u64, _: &mut u32, _: SubmittedWork) -> Result<(), ()> {
-        unreachable!("the walks of the tests have no syncs")
+    fn syncs<S: WaitSyncs + SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), ()> {
+        unreachable!("the walks in the tests do not visit sync arrays")
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), ()> {
+        unreachable!("the walks in the tests do not visit sync arrays")
     }
 
     fn record_list<R: RecordList>(
@@ -85,7 +104,15 @@ impl Visitor for Recorder {
         Ok(())
     }
 
-    fn deny(&mut self, _: &'static dyn Rule) -> Result<(), ()> {
-        unreachable!("the walks of the tests break no rule")
+    fn deny(&mut self, rule: &'static dyn Rule) -> Result<(), ()> {
+        let rule: &dyn Any = rule;
+        self.0.push(Seen::Denied(rule.type_id()));
+        Err(())
+    }
+
+    fn payload(&mut self, payload: &mut [u8]) -> Result<(), ()> {
+        self.0.push(Seen::Payload(payload.to_vec()));
+        payload.reverse();
+        Ok(())
     }
 }

@@ -6,18 +6,19 @@ use ftlproxy_wire::{Errno, SessionObject};
 
 use crate::frontend::Sent;
 use crate::guarded::Locked;
-use crate::state::{Mapping, RefusedUnmap, ReleaseConfirmation, RoomStep, UnmapStep};
+use crate::state::{Holder, Mapping, RefusedUnmap, ReleaseConfirmation, RoomStep, UnmapStep};
 use crate::{Queues, Region};
 
 impl Region {
-    pub(crate) fn unmap(&self, generation: u64, object: SessionObject, queues: &dyn Queues) {
+    pub(crate) fn unmap(&self, generation: u64, holder: impl Into<Holder>, queues: &dyn Queues) {
+        let holder = holder.into();
         let mut state = self.state.lock();
         while state.generation() == generation {
-            match state.next_unmap_step(object) {
+            match state.next_unmap_step(holder) {
                 UnmapStep::Done => return,
                 UnmapStep::Wait => state = state.wait(),
                 UnmapStep::Remove(mapping) => {
-                    drop(self.remove(state, object, mapping, queues));
+                    drop(self.remove(state, holder, mapping, queues));
                     return;
                 }
             }
@@ -53,7 +54,7 @@ impl Region {
             RoomStep::Release { object, executor } => {
                 state.change(|state| state.ask_release(object));
                 drop(state);
-                self.log_step(executor, object, RegionStep::Release);
+                self.log_step(executor, object.into(), RegionStep::Release);
                 queues.release(object);
                 Some(self.state.lock())
             }
@@ -76,18 +77,18 @@ impl Region {
             ReleaseConfirmation::NoMapping { executor } => (executor, ReleaseAckOutcome::NoMapping),
         };
         if let Some(executor) = executor {
-            self.log_step(executor, object, RegionStep::ReleaseAck(outcome));
+            self.log_step(executor, object.into(), RegionStep::ReleaseAck(outcome));
         }
     }
 
     pub(crate) fn remove<'a>(
         &'a self,
         mut state: Locked<'a>,
-        object: SessionObject,
+        holder: Holder,
         mapping: Mapping,
         queues: &dyn Queues,
     ) -> Locked<'a> {
-        state.change(|state| state.start_removal(object));
+        state.change(|state| state.start_removal(holder));
         drop(state);
         let sent = self.send(queues, |frontend| {
             frontend.unmap(mapping.offset, mapping.len)
@@ -95,30 +96,30 @@ impl Region {
         let mut state = self.state.lock();
         match sent {
             Sent::Done => {
-                state.change(|state| state.free_mapping(object));
-                self.log_unmap(object, &mapping, RegionUnmapOutcome::Removed);
+                state.change(|state| state.free_mapping(holder));
+                self.log_unmap(holder, &mapping, RegionUnmapOutcome::Removed);
             }
             Sent::Refused(error) => {
-                let range = match state.change(|state| state.refuse_unmap(object)) {
+                let range = match state.change(|state| state.refuse_unmap(holder)) {
                     RefusedUnmap::RangeKept => RangeAfterRefusal::StillAllocated,
                     RefusedUnmap::RangeFreed => RangeAfterRefusal::DroppedByFrontend,
                 };
                 let error = causes(&error);
                 let refused = RegionUnmapOutcome::Refused { error, range };
-                self.log_unmap(object, &mapping, refused);
+                self.log_unmap(holder, &mapping, refused);
             }
-            Sent::Cancelled => state.change(|state| state.cancel_removal(object)),
+            Sent::Cancelled => state.change(|state| state.cancel_removal(holder)),
         }
         state
     }
 
-    fn log_unmap(&self, object: SessionObject, mapping: &Mapping, outcome: RegionUnmapOutcome) {
+    fn log_unmap(&self, holder: Holder, mapping: &Mapping, outcome: RegionUnmapOutcome) {
         let unmap = RegionStep::Unmap {
             offset: mapping.offset,
             len: mapping.len,
             outcome,
         };
-        self.log_step(mapping.executor, object, unmap);
+        self.log_step(mapping.executor, holder, unmap);
     }
 }
 

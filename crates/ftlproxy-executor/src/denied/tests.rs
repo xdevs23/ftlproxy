@@ -63,11 +63,17 @@ fn a_denied_use_fails_with_the_errno_of_the_feature_or_einval_for_a_foreign_use(
 #[test]
 fn every_other_denial_fails_with_einval() {
     let size = WalkError::Size {
-        expected: 8,
+        struct_size: 8,
         got: 5,
     };
+    let length = WalkError::Length(UnacceptedLength {
+        min: 8,
+        max: 8,
+        got: 5,
+    });
     let denials = [
         Denied::Unregistered(0x40),
+        Denied::Walk(length),
         Denied::Walk(size),
         Denied::MustBeZero,
         Denied::Reserved,
@@ -84,11 +90,30 @@ fn a_denial_shows_the_facts_that_it_is_made_of() {
     let unregistered = Denied::Unregistered(0x40).to_string();
     assert!(unregistered.contains("0x40"), "{unregistered}");
     let size = Denied::Walk(WalkError::Size {
-        expected: 8,
+        struct_size: 8,
         got: 5,
     })
     .to_string();
     assert!(size.contains('8') && size.contains('5'), "{size}");
+    let exact = Denied::Walk(WalkError::Length(UnacceptedLength {
+        min: 24,
+        max: 24,
+        got: 23,
+    }))
+    .to_string();
+    assert!(exact.contains("24") && exact.contains("23"), "{exact}");
+    let range = Denied::Walk(WalkError::Length(UnacceptedLength {
+        min: 24,
+        max: 16383,
+        got: 20000,
+    }))
+    .to_string();
+    assert!(
+        ["24", "16383", "20000"]
+            .iter()
+            .all(|fact| range.contains(fact)),
+        "{range}"
+    );
     let rule = Denied::Walk(WalkError::Visitor(&LengthOverflow)).to_string();
     assert!(rule.contains("LengthOverflow"), "{rule}");
 }

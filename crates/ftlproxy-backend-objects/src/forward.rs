@@ -25,6 +25,15 @@ pub struct CallArgs<'a> {
     pub args: &'a [u8],
     pub segments: &'a [u8],
     pub pages: &'a mut [u8],
+    pub max_return_segments: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ForwardCall<'a> {
+    nr: u32,
+    args: &'a [u8],
+    segments: &'a [u8],
+    max_return_segments: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,39 +88,28 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         &mut self,
         session: &mut S,
         memory: &GuestMemoryMmap,
-        CallArgs {
-            nr,
-            args,
-            segments,
-            pages,
-        }: CallArgs<'_>,
+        sent: CallArgs<'_>,
         mut drain: impl FnMut(DrainTarget) -> Result<(), CallError>,
     ) -> Result<Forwarded, CallFailure> {
-        let read = Sent::read(
+        let nr = sent.nr;
+        let max_return_segments = sent.max_return_segments;
+        let walked = Sent::read(
             &self.registry,
             &self.usage,
+            &self.listed,
+            sent,
+            self.bind.is_some(),
+        )?;
+        let (args, segments) = (&*walked.args, &*walked.segments);
+        let forward = ForwardCall {
             nr,
             args,
             segments,
-            pages,
-            self.bind.is_some(),
-        )?;
-        let Some(mut call) = read else {
-            return Ok(match session.call_deferred(nr, args, segments)? {
-                CallOutcome::Ready(executed) => Forwarded::Ready {
-                    executed,
-                    ended: Vec::new(),
-                },
-                CallOutcome::DeferredBind { executed, bind } => Forwarded::DeferredBind {
-                    executed,
-                    ended: Vec::new(),
-                    bind,
-                },
-                CallOutcome::Concurrent(call) => Forwarded::Concurrent {
-                    call,
-                    refs: CallRefs::default(),
-                },
-            });
+            max_return_segments,
+        };
+        let Some(mut call) = walked.call else {
+            let outcome = session.call_deferred_bounded(nr, args, segments, max_return_segments)?;
+            return Ok(forwarded_unwalked(outcome));
         };
         let new = call.new.take();
         let mut new = new
@@ -131,7 +129,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                     .map_err(CallFailure::Refused)?,
             )
         } else if call.vm.is_some() && self.bind.is_some() {
-            self.rewritten_bind(session, memory, nr, args, segments, &call)?
+            self.rewritten_bind(session, memory, forward, &call)?
         } else if let Some(id) = call.closed.filter(|&id| self.guest_object(id)) {
             drain(DrainTarget::Binds)?;
             drain(DrainTarget::Object(id))?;
@@ -148,7 +146,11 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                 drain(DrainTarget::Binds)?;
                 drain(DrainTarget::Queue(queue))?;
             }
-            self.forward_call(session, nr, args, segments, &call)?
+            self.forward_call(session, forward, &call)?
+        };
+        let outcome = match walked.guest_names {
+            Some(names) => names.restore_in(self.registry, outcome)?,
+            None => outcome,
         };
         let (executed, deferred_bind) = match outcome {
             CallOutcome::Ready(executed) => (executed, None),
@@ -196,7 +198,6 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             },
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         })
     }
 
@@ -224,9 +225,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
         &mut self,
         session: &mut S,
         memory: &GuestMemoryMmap,
-        nr: u32,
-        args: &[u8],
-        segments: &[u8],
+        forward: ForwardCall<'_>,
         call: &Call,
     ) -> Result<CallOutcome, CallFailure> {
         let vm = call.vm.ok_or(CallFailure::Refused(Errno::EINVAL))?;
@@ -241,7 +240,7 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             residents: &mut self.residents,
         };
         let rewritten = bind
-            .rewrite(args, segments, vm, context)
+            .rewrite(forward.args, forward.segments, vm, context)
             .map_err(CallFailure::Refused)?;
         let reserved = match &rewritten {
             Rewritten::Ioctl { .. } => call.binds.len(),
@@ -268,11 +267,12 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
                 changes,
             } => {
                 let bind = BindCall {
-                    nr,
+                    nr: forward.nr,
                     vm,
                     changes,
                     args: &args,
                     segments: &segments,
+                    max_return_segments: forward.max_return_segments,
                 };
                 Ok(in_process.bind_call_deferred(bind)?)
             }
@@ -305,7 +305,6 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             },
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         })
     }
 
@@ -337,16 +336,19 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
     fn forward_call(
         &mut self,
         session: &mut S,
-        nr: u32,
-        args: &[u8],
-        segments: &[u8],
+        forward: ForwardCall<'_>,
         call: &Call,
     ) -> Result<CallOutcome, CallFailure> {
         if let Some(vm) = call.vm {
             let reserved = self.usage.reserve(vm, call.binds.len());
             reserved.map_err(|_| CallFailure::Refused(Errno::ENOMEM))?;
         }
-        let outcome = session.call_deferred(nr, args, segments);
+        let outcome = session.call_deferred_bounded(
+            forward.nr,
+            forward.args,
+            forward.segments,
+            forward.max_return_segments,
+        );
         if let Some(id) = call.closed {
             self.remove(session, id)?;
         }
@@ -430,6 +432,24 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
     }
 }
 
+fn forwarded_unwalked(outcome: CallOutcome) -> Forwarded {
+    match outcome {
+        CallOutcome::Ready(executed) => Forwarded::Ready {
+            executed,
+            ended: Vec::new(),
+        },
+        CallOutcome::DeferredBind { executed, bind } => Forwarded::DeferredBind {
+            executed,
+            ended: Vec::new(),
+            bind,
+        },
+        CallOutcome::Concurrent(call) => Forwarded::Concurrent {
+            call,
+            refs: CallRefs::default(),
+        },
+    }
+}
+
 fn apply_memory_changes(
     in_process: &mut dyn InProcess,
     usage: &mut Usage,
@@ -491,7 +511,6 @@ fn apply_memory_changes(
         },
         fence: None,
         banned_queue: None,
-        bind_queue: None,
     }))
 }
 
@@ -506,6 +525,5 @@ fn memory_error_outcome(error: MemoryError, args: Vec<u8>) -> Result<CallOutcome
         },
         fence: None,
         banned_queue: None,
-        bind_queue: None,
     }))
 }

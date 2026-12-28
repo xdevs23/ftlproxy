@@ -41,12 +41,17 @@ struct State {
     seen: Vec<Seen>,
     table: TableContent,
     memory: Arc<GuestMemoryMmap>,
-    mapped: BTreeMap<u64, File>,
+    mapped: BTreeMap<u64, Mapped>,
     ram: u64,
     refuse: usize,
     mapping_limit: Option<usize>,
     held_map_answer: Option<Hold>,
     held_unmap_answer: Option<Hold>,
+}
+
+struct Mapped {
+    file: File,
+    writable: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -149,7 +154,16 @@ impl Fake {
     ///
     /// Panics if there is no mapping at `offset`, or its file cannot be duplicated.
     pub fn mapped_file(&self, offset: u64) -> File {
-        self.lock().mapped[&offset].try_clone().unwrap()
+        self.lock().mapped[&offset].file.try_clone().unwrap()
+    }
+
+    /// Whether the mapping at `offset` writes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no mapping at `offset`.
+    pub fn mapped_writable(&self, offset: u64) -> bool {
+        self.lock().mapped[&offset].writable
     }
 
     fn saw(&self, seen: Seen) {
@@ -168,7 +182,13 @@ impl Fake {
         }
     }
 
-    fn add_mapping(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
+    fn add_mapping(
+        &self,
+        offset: u64,
+        len: u64,
+        source: &Source,
+        writable: bool,
+    ) -> io::Result<()> {
         let mut state = self.lock();
         state.refused()?;
         state.at_mapping_limit()?;
@@ -182,7 +202,11 @@ impl Fake {
             .map_err(io::Error::other)?;
             state.memory = Arc::new(state.memory.insert_region(Arc::new(range)).unwrap());
         }
-        let _none_mapped_there = state.mapped.insert(offset, source.file.try_clone()?);
+        let mapped = Mapped {
+            file: source.file.try_clone()?,
+            writable,
+        };
+        let _none_mapped_there = state.mapped.insert(offset, mapped);
         drop(state);
         self.saw(Seen::Map(offset, len));
         self.changed_table();
@@ -225,8 +249,8 @@ impl Fake {
 }
 
 impl Frontend for Fake {
-    fn map(&self, offset: u64, len: u64, source: &Source) -> io::Result<()> {
-        let mapped = self.add_mapping(offset, len, source);
+    fn map(&self, offset: u64, len: u64, source: &Source, writable: bool) -> io::Result<()> {
+        let mapped = self.add_mapping(offset, len, source, writable);
         self.hold(|state| state.held_map_answer.take());
         mapped
     }

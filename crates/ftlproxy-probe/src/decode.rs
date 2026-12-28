@@ -44,20 +44,24 @@ impl Identity {
 }
 
 impl Decoded {
-    pub(crate) fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("a decoding is JSON")
+    pub(crate) fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
     }
 }
 
-pub(crate) fn snapshot(snapshot: &Snapshot, vendor: Vendor) -> Decoded {
+pub(crate) fn snapshot(snapshot: &Snapshot, vendor: Vendor) -> Result<Decoded, serde_json::Error> {
     decode(identity(&snapshot.identity), &snapshot.calls, &vendor)
 }
 
-fn decode(identity: Identity, calls: &[Recorded], reporter: &dyn SweepReport) -> Decoded {
-    Decoded {
+fn decode(
+    identity: Identity,
+    calls: &[Recorded],
+    reporter: &dyn SweepReport,
+) -> Result<Decoded, serde_json::Error> {
+    Ok(Decoded {
         identity,
-        queries: reporter.report_sweep(calls),
-    }
+        queries: reporter.report_sweep(calls)?,
+    })
 }
 
 fn identity(identity: &SnapshotIdentity) -> Identity {
@@ -83,7 +87,7 @@ fn identity(identity: &SnapshotIdentity) -> Identity {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use ftlproxy_exec_snapshot::{Origin, SnapshotDrm};
     use ftlproxy_host_driver::sweep::{JsonPointer, Replied};
@@ -96,7 +100,7 @@ pub(crate) mod tests {
     pub(crate) struct StandIn;
 
     impl SweepReport for StandIn {
-        fn report_sweep(&self, calls: &[Recorded]) -> Value {
+        fn report_sweep(&self, calls: &[Recorded]) -> Result<Value, serde_json::Error> {
             let calls: Vec<Value> = calls
                 .iter()
                 .map(|call| match &call.reply {
@@ -106,7 +110,7 @@ pub(crate) mod tests {
                     Replied::Lost => json!([call.nr, "lost"]),
                 })
                 .collect();
-            calls.into()
+            Ok(calls.into())
         }
 
         fn guest_rewritten(
@@ -145,8 +149,10 @@ pub(crate) mod tests {
                     date: "0".into(),
                     desc: "a device".into(),
                 },
+                character_minors: Vec::new(),
             },
             calls,
+            character_calls: BTreeMap::new(),
         }
     }
 
@@ -182,7 +188,7 @@ pub(crate) mod tests {
         );
         let identity = identity(&snapshot.identity);
         assert_eq!(
-            decode(identity, &snapshot.calls, &StandIn),
+            decode(identity, &snapshot.calls, &StandIn).unwrap(),
             Decoded {
                 identity: Identity {
                     pci: Pci {

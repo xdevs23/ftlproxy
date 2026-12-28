@@ -2,11 +2,11 @@
 
 use ftlproxy_exec_wrappers::Logged;
 use ftlproxy_executor::{
-    DisplayFiles, Events, Executor, InProcessExecutor, InProcessSession, Session,
+    DisplayFiles, Events, Executor, InProcessExecutor, InProcessSession, Session, SessionGroup,
 };
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::ExportId;
-use ftlproxy_wire::{DeviceIdentity, Errno, Health};
+use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionFile};
 
 pub(crate) enum MaybeLogged<E> {
     Bare(E),
@@ -27,8 +27,13 @@ impl<E: Executor> Executor for MaybeLogged<E> {
         self.executor().identity()
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        self.executor().open(events)
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        self.executor().open(group, events, file)
     }
 
     fn health(&self) -> Health {
@@ -53,10 +58,15 @@ impl<E: Executor> Executor for MaybeLogged<E> {
 }
 
 impl<E: InProcessExecutor> InProcessExecutor for MaybeLogged<E> {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
         match self {
-            MaybeLogged::Bare(executor) => executor.open_in_process(events),
-            MaybeLogged::Logged(executor) => executor.open_in_process(events),
+            MaybeLogged::Bare(executor) => executor.open_in_process(group, events, file),
+            MaybeLogged::Logged(executor) => executor.open_in_process(group, events, file),
         }
     }
 }

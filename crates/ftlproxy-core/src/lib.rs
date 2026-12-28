@@ -9,6 +9,9 @@
 //! * [`rewrite`] contains the data that the guest and a vendor crate use when the guest rewrites
 //!   the reply to a device query: the readings of a clock, the system memory that the guest
 //!   reports, and the error for data of the wrong layout.
+//! * [`character`] contains the [`character::CharacterDevices`] that a vendor presents besides the
+//!   DRM device of a GPU, and the [`character::VendorFile`], the registry of one host file of a
+//!   vendor.
 //! * [`driver`] contains the trait [`driver::Driver`], which the vendor crate of a driver
 //!   implements for the guest, and the types that the guest and that crate use to handle the
 //!   ioctls of the driver: the [`driver::Rewrite`] of the data that a call returns, the
@@ -40,6 +43,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod character;
 pub mod driver;
 pub mod drm;
 pub mod host;

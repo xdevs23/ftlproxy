@@ -3,6 +3,8 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::iter;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 use ftlproxy_qemu::SocketPath;
@@ -85,6 +87,7 @@ pub(crate) struct ServedVm<'a> {
     pub(crate) qemu_group: &'a str,
     pub(crate) display_socket: Option<&'a SocketPath>,
     pub(crate) render_node: &'a RenderNode,
+    pub(crate) character_files: &'a [PathBuf],
     pub(crate) relay_command: Vec<OsString>,
 }
 
@@ -166,6 +169,7 @@ impl ServedVm<'_> {
         RelaySandbox {
             service: service_unit(self.vm),
             render_node: self.render_node,
+            character_files: self.character_files,
         }
     }
 
@@ -182,21 +186,27 @@ struct RelaySandbox<'a> {
     // <https://github.com/systemd/systemd/blob/v262/man/systemd.exec.xml>
     service: String,
     render_node: &'a RenderNode,
+    character_files: &'a [PathBuf],
 }
 
 impl<'a> RelaySandbox<'a> {
-    fn properties(&self) -> [Property<'a>; 9] {
+    fn properties(self) -> impl Iterator<Item = Property<'a>> {
+        let device_files = iter::once(self.render_node.path())
+            .chain(self.character_files.iter().map(PathBuf::as_path));
         [
             Property::DynamicUser(true),
             Property::SupplementaryGroups(self.render_node.group()),
             Property::ClosedDevicePolicy,
-            Property::DeviceAllowReadWrite(self.render_node),
+        ]
+        .into_iter()
+        .chain(device_files.map(Property::DeviceAllowReadWrite))
+        .chain([
             Property::StrictProtectSystem,
             Property::ProtectHome(true),
             Property::NoNewPrivileges(true),
             Property::UnixSocketsOnly,
             Property::PrivateNetwork(true),
-        ]
+        ])
     }
 }
 
@@ -209,12 +219,18 @@ impl fmt::Display for RelaySandbox<'_> {
             f,
             "The relay runs as a user that systemd names after {service}, creates for the relay \
              and removes once it ends, in the group with the id {group}, which owns \
-             {render_node}. It may open {render_node} and the standard pseudo-devices, such as \
-             /dev/null and /dev/urandom, sees the system read-only and without home directories, \
-             cannot gain privileges, and uses only unix sockets, without a network",
+             {render_node}. It may open {render_node}",
             service = self.service,
             group = self.render_node.group(),
             render_node = self.render_node.path().display(),
+        )?;
+        for file in self.character_files {
+            write!(f, ", {}", file.display())?;
+        }
+        f.write_str(
+            " and the standard pseudo-devices, such as /dev/null and /dev/urandom, sees the system \
+             read-only and without home directories, cannot gain privileges, and uses only unix \
+             sockets, without a network",
         )
     }
 }
@@ -256,7 +272,7 @@ enum Property<'a> {
     DynamicUser(bool),
     SupplementaryGroups(u32),
     ClosedDevicePolicy,
-    DeviceAllowReadWrite(&'a RenderNode),
+    DeviceAllowReadWrite(&'a Path),
     StrictProtectSystem,
     ProtectHome(bool),
     NoNewPrivileges(bool),
@@ -287,9 +303,7 @@ impl fmt::Display for Property<'_> {
             Property::DynamicUser(dynamic) => write!(f, "DynamicUser={}", yes_or_no(*dynamic)),
             Property::SupplementaryGroups(group) => write!(f, "SupplementaryGroups={group}"),
             Property::ClosedDevicePolicy => f.write_str("DevicePolicy=closed"),
-            Property::DeviceAllowReadWrite(node) => {
-                write!(f, "DeviceAllow={} rw", node.path().display())
-            }
+            Property::DeviceAllowReadWrite(file) => write!(f, "DeviceAllow={} rw", file.display()),
             Property::StrictProtectSystem => f.write_str("ProtectSystem=strict"),
             Property::ProtectHome(protect) => write!(f, "ProtectHome={}", yes_or_no(*protect)),
             Property::NoNewPrivileges(none) => write!(f, "NoNewPrivileges={}", yes_or_no(*none)),

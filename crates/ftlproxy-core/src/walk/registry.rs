@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
 use core::convert::Infallible;
+use core::ops::RangeInclusive;
 
-use ftlproxy_uapi::{ioc_nr, ioc_size};
+use ftlproxy_uapi::drm::_IOC_SIZEMASK;
+use ftlproxy_uapi::{ioc_nr, ioc_resized, ioc_size};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{
-    Completion, Dir, Field, Link, RecordList, Report, Rule, SubmittedWork, Syncs, Visitor, Walk,
+    Completion, Dir, Field, Link, PayloadWalk, RecordList, Report, Rule, SignalSyncs,
+    SubmittedWork, SyncArray, Visitor, WaitSyncs, Walk,
 };
 
 /// What a call does: the number of its ioctl, and the sub-operation it selects if the ioctl has
@@ -22,10 +25,12 @@ pub struct Operation {
 /// Why the walk of the argument bytes of a call stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkError<E> {
-    /// The bytes are not the argument struct: they have another length than its size.
+    /// The ioctl does not accept the number of argument bytes of the call.
+    Length(UnacceptedLength),
+    /// The bytes of a struct or of an array of structs have a length that does not fit the struct.
     Size {
         /// The size of the struct.
-        expected: usize,
+        struct_size: usize,
         /// The length of the bytes.
         got: usize,
     },
@@ -34,11 +39,33 @@ pub enum WalkError<E> {
 }
 
 impl<E> WalkError<E> {
-    /// The error of the visitor, or `size` for bytes of another length than the struct.
+    /// The error that the visitor returned, or `size` for bytes with a length that the ioctl or
+    /// the struct does not accept.
     pub fn or_size(self, size: E) -> E {
         match self {
-            WalkError::Size { .. } => size,
+            WalkError::Length(_) | WalkError::Size { .. } => size,
             WalkError::Visitor(error) => error,
+        }
+    }
+}
+
+/// A number of argument bytes that an ioctl does not accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnacceptedLength {
+    /// The fewest argument bytes that the ioctl accepts.
+    pub min: usize,
+    /// The most argument bytes that the ioctl accepts.
+    pub max: usize,
+    /// The number of argument bytes of the call.
+    pub got: usize,
+}
+
+impl UnacceptedLength {
+    fn new(accepted: &RangeInclusive<usize>, got: usize) -> UnacceptedLength {
+        UnacceptedLength {
+            min: *accepted.start(),
+            max: *accepted.end(),
+            got,
         }
     }
 }
@@ -60,6 +87,12 @@ pub trait Registry {
     fn selector(&self, nr: u32, args: &[u8]) -> Option<u32> {
         self.operation(nr, args)
             .and_then(|operation| operation.selector)
+    }
+
+    /// How many argument bytes the callee uses for ioctl `nr`, if `nr` is registered.
+    fn argument_size(&self, nr: u32) -> Option<ArgumentSize> {
+        self.ioctl::<Infallible>(nr)
+            .map(|ioctl| ioctl.argument_size())
     }
 
     /// How the work of the implicit VM that every open DRM file of the driver owns completes,
@@ -113,10 +146,18 @@ impl Visitor for Infallible {
         match *self {}
     }
 
-    fn syncs<S: Syncs>(
+    fn syncs<S: WaitSyncs + SignalSyncs>(
         &mut self,
-        _: &mut u64,
-        _: &mut u32,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), Infallible> {
+        match *self {}
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SyncArray<'_>,
         _: SubmittedWork,
     ) -> Result<(), Infallible> {
         match *self {}
@@ -136,10 +177,20 @@ impl Visitor for Infallible {
     }
 }
 
+/// How many argument bytes the callee uses for an ioctl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgumentSize {
+    /// The size of the argument struct, which the command of the ioctl encodes.
+    Struct,
+    /// As many bytes as the command of the call encodes, at least the size of the argument
+    /// struct: first the struct, then a payload.
+    CallerSized,
+}
+
 /// A registered ioctl, with its walk run by visitors of type `V`.
 pub struct Ioctl<V: Visitor> {
-    /// The command, which encodes the number of the ioctl and the size of its argument struct.
-    pub cmd: u32,
+    cmd: u32,
+    size: ArgumentSize,
     walk: WalkArgs<V>,
     select: fn(&[u8]) -> Option<u32>,
 }
@@ -147,14 +198,29 @@ pub struct Ioctl<V: Visitor> {
 type WalkArgs<V> = fn(&mut [u8], &mut V) -> Result<(), WalkError<<V as Visitor>::Error>>;
 
 impl<V: Visitor> Ioctl<V> {
-    /// The ioctl of the command `CMD`, whose argument struct `W` walks. A struct of another size
+    /// The ioctl with the command `CMD`. `W` walks the argument struct. A struct of a size other
     /// than the one `CMD` encodes does not compile.
     #[must_use]
     pub const fn new<W: Walk, const CMD: u32>() -> Ioctl<V> {
         const { assert!(size_of::<W::Struct>() == ioc_size(CMD)) };
         Ioctl {
             cmd: CMD,
-            walk: walk_args::<W, V>,
+            size: ArgumentSize::Struct,
+            walk: walk_struct::<W, V>,
+            select: select::<W>,
+        }
+    }
+
+    /// The ioctl with the command `CMD` and the argument size [`ArgumentSize::CallerSized`]. `W`
+    /// walks the argument struct and checks the payload. A struct of a size other than the one
+    /// `CMD` encodes does not compile.
+    #[must_use]
+    pub const fn caller_sized<W: PayloadWalk, const CMD: u32>() -> Ioctl<V> {
+        const { assert!(size_of::<W::Struct>() == ioc_size(CMD)) };
+        Ioctl {
+            cmd: CMD,
+            size: ArgumentSize::CallerSized,
+            walk: walk_struct_and_payload::<W, V>,
             select: select::<W>,
         }
     }
@@ -165,144 +231,99 @@ impl<V: Visitor> Ioctl<V> {
         ioc_nr(self.cmd)
     }
 
-    /// What the call with the argument bytes `args` does. Bytes of another length than the struct
-    /// select nothing.
+    /// How many argument bytes the callee uses.
+    #[must_use]
+    pub const fn argument_size(&self) -> ArgumentSize {
+        self.size
+    }
+
+    /// What the call with the argument bytes `args` does. The selector is `None` when the ioctl
+    /// does not accept the length of `args`.
     #[must_use]
     pub fn operation(&self, args: &[u8]) -> Operation {
+        let accepted = self.accepted_lengths().contains(&args.len());
         Operation {
             nr: self.nr(),
-            selector: (self.select)(args),
+            selector: if accepted { (self.select)(args) } else { None },
         }
     }
 
+    /// The command for a call with `len` argument bytes, which encodes that length.
+    ///
     /// # Errors
     ///
-    /// Fails when `args` has another length than the struct, or with the error of the visitor.
+    /// Fails when the ioctl does not accept `len` argument bytes.
+    pub fn command(&self, len: usize) -> Result<u32, UnacceptedLength> {
+        let accepted = self.accepted_lengths();
+        match ioc_resized(self.cmd, len) {
+            Some(cmd) if accepted.contains(&len) => Ok(cmd),
+            _ => Err(UnacceptedLength::new(&accepted, len)),
+        }
+    }
+
+    /// Walks the argument bytes `args` with the visitor `v`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WalkError::Length`] when the ioctl does not accept the length of `args`, or
+    /// with the error that `v` returns.
     pub fn walk(&self, args: &mut [u8], v: &mut V) -> Result<(), WalkError<V::Error>> {
+        let accepted = self.accepted_lengths();
+        if !accepted.contains(&args.len()) {
+            return Err(WalkError::Length(UnacceptedLength::new(
+                &accepted,
+                args.len(),
+            )));
+        }
         (self.walk)(args, v)
+    }
+
+    fn accepted_lengths(&self) -> RangeInclusive<usize> {
+        let struct_size = ioc_size(self.cmd);
+        match self.size {
+            ArgumentSize::Struct => struct_size..=struct_size,
+            ArgumentSize::CallerSized => struct_size..=LARGEST_ARGUMENT_SIZE,
+        }
     }
 }
 
+const LARGEST_ARGUMENT_SIZE: usize = _IOC_SIZEMASK as usize;
+
 fn select<W: Walk>(args: &[u8]) -> Option<u32> {
-    W::selector(&W::Struct::read_from_bytes(args).ok()?)
+    W::selector(&W::Struct::read_from_prefix(args).ok()?.0)
 }
 
-fn walk_args<W: Walk, V: Visitor>(args: &mut [u8], v: &mut V) -> Result<(), WalkError<V::Error>> {
-    let Ok(mut s) = W::Struct::read_from_bytes(args) else {
-        return Err(WalkError::Size {
-            expected: size_of::<W::Struct>(),
-            got: args.len(),
-        });
-    };
+fn walk_struct<W: Walk, V: Visitor>(args: &mut [u8], v: &mut V) -> Result<(), WalkError<V::Error>> {
+    let mut s = W::Struct::read_from_bytes(args).map_err(|_| size::<W, _>(args.len()))?;
     v.args::<W>(&mut s).map_err(WalkError::Visitor)?;
     args.copy_from_slice(s.as_bytes());
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    extern crate std;
-
-    use std::vec::Vec;
-
-    use ftlproxy_uapi::drm::{_IOC_NRSHIFT, _IOC_SIZESHIFT};
-    use zerocopy::{FromBytes, Immutable, IntoBytes};
-
-    use super::super::recorder::{Recorder, Seen};
-    use super::*;
-
-    const TOY_SIZE: u32 = 24;
-    const _: () = assert!(size_of::<Toy>() == TOY_SIZE as usize);
-
-    const TOY_CMD: u32 = (0x40 << _IOC_NRSHIFT) | (TOY_SIZE << _IOC_SIZESHIFT);
-
-    #[derive(FromBytes, IntoBytes, Immutable, Default)]
-    #[repr(C)]
-    struct Inner {
-        value: u32,
+fn walk_struct_and_payload<W: PayloadWalk, V: Visitor>(
+    args: &mut [u8],
+    v: &mut V,
+) -> Result<(), WalkError<V::Error>> {
+    let got = args.len();
+    let (fields, payload) = args
+        .split_at_mut_checked(size_of::<W::Struct>())
+        .ok_or_else(|| size::<W, _>(got))?;
+    let mut s = W::Struct::read_from_bytes(fields).map_err(|_| size::<W, _>(got))?;
+    if let Err(rule) = W::check_payload(&s, payload) {
+        v.deny(rule).map_err(WalkError::Visitor)?;
     }
+    v.args::<W>(&mut s).map_err(WalkError::Visitor)?;
+    W::walk_payload(payload, v).map_err(WalkError::Visitor)?;
+    fields.copy_from_slice(s.as_bytes());
+    Ok(())
+}
 
-    #[derive(FromBytes, IntoBytes, Immutable, Default)]
-    #[repr(C)]
-    struct Toy {
-        count: u32,
-        inner: Inner,
-        data: u64,
-        handle: u32,
-        pad: u32,
-    }
-
-    struct InnerWalk;
-
-    impl Walk for InnerWalk {
-        type Struct = Inner;
-
-        fn walk<V: Visitor>(s: &mut Inner, v: &mut V) -> Result<(), V::Error> {
-            v.scalar(&mut s.value)
-        }
-    }
-
-    struct ToyWalk;
-
-    impl Walk for ToyWalk {
-        type Struct = Toy;
-
-        fn walk<V: Visitor>(s: &mut Toy, v: &mut V) -> Result<(), V::Error> {
-            v.scalar(&mut s.count)?;
-            v.inline::<InnerWalk>(&mut s.inner)?;
-            v.blob(&mut s.data, s.count, Dir::Out)?;
-            v.scalar(&mut s.handle)?;
-            v.reserved(&s.pad)
-        }
-    }
-
-    fn toy_bytes() -> Vec<u8> {
-        let toy = Toy {
-            count: 2,
-            inner: Inner { value: 7 },
-            data: 0x1000,
-            handle: 5,
-            pad: 0,
-        };
-        toy.as_bytes().to_vec()
-    }
-
-    #[test]
-    fn a_walk_visits_every_field_in_order_and_stores_the_struct_back() {
-        let ioctl = Ioctl::<Recorder>::new::<ToyWalk, TOY_CMD>();
-        assert_eq!(ioctl.nr(), 0x40);
-        let mut args = toy_bytes();
-        let mut recorder = Recorder::default();
-        ioctl.walk(&mut args, &mut recorder).unwrap();
-        assert_eq!(
-            recorder.0,
-            [
-                Seen::Scalar(2),
-                Seen::Scalar(7),
-                Seen::Blob(0x1000, 2, Dir::Out),
-                Seen::Scalar(5),
-                Seen::Reserved,
-            ]
-        );
-        let toy = Toy::read_from_bytes(&args).unwrap();
-        assert_eq!((toy.count, toy.data), (2, 0));
-    }
-
-    #[test]
-    fn arguments_of_another_size_are_no_struct() {
-        let ioctl = Ioctl::<Recorder>::new::<ToyWalk, TOY_CMD>();
-        let mut args = toy_bytes();
-        args.truncate(args.len() - 1);
-        let before = args.clone();
-        let mut recorder = Recorder::default();
-        assert_eq!(
-            ioctl.walk(&mut args, &mut recorder),
-            Err(WalkError::Size {
-                expected: size_of::<Toy>(),
-                got: size_of::<Toy>() - 1
-            })
-        );
-        assert_eq!(recorder.0, []);
-        assert_eq!(args, before);
+fn size<W: Walk, E>(got: usize) -> WalkError<E> {
+    WalkError::Size {
+        struct_size: size_of::<W::Struct>(),
+        got,
     }
 }
+
+#[cfg(test)]
+mod tests;

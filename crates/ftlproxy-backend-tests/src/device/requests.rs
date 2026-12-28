@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use ftlproxy_log::{Event as LogEvent, Log};
-use ftlproxy_wire::session::{Compare, ObjectId, Watch, WatchId};
+use ftlproxy_wire::session::{Compare, ObjectId, SessionVm, VmId, Watch, WatchId};
 use ftlproxy_wire::{Errno, Event, Loss, Reply, Request, RequestId, SessionId};
 use vhost::VhostBackend;
 use vm_memory::Bytes;
 
 use super::driver::REPLY_LEN;
-use super::fake::{BLOCK, ECHO, LOSE, LOSE_LATER, PANIC, SIGNAL, gated_executor, point_2};
-use super::{call, connect, echoed, failed, reply};
+use super::fake::{
+    BLOCK, ECHO, FILE_VM_BIND_QUEUE, LOSE, LOSE_LATER, PANIC, SIGNAL, gated_executor, point_2,
+};
+use super::{call, connect, echoed, failed, reply, serve};
 
 #[test]
 fn the_device_answers_requests_through_the_vhost_user_protocol() {
@@ -265,4 +267,156 @@ fn a_reply_that_does_not_fit_names_its_length() {
         .filter(|record| matches!(record.event, LogEvent::RequestFailed { .. }))
         .count();
     assert_eq!(unwritten, 2);
+}
+
+#[test]
+fn a_request_for_the_default_bind_queue_of_a_vm_runs_in_the_session_set_in_the_request() {
+    let (mut driver, served) = serve(gated_executor().0);
+    let session = driver.open(1);
+    let of_file = Request::DefaultBindQueue {
+        session,
+        vm: SessionVm::OfFile,
+    };
+    let mut frame = driver.request(2, &of_file);
+    assert_eq!(
+        reply(&mut frame, 2),
+        Reply::DefaultBindQueue {
+            queue: FILE_VM_BIND_QUEUE
+        }
+    );
+    let created = Request::DefaultBindQueue {
+        session,
+        vm: SessionVm::Created(VmId::new(1).unwrap()),
+    };
+    let mut frame = driver.request(3, &created);
+    assert_eq!(failed(&mut frame, 3), Some(Errno::ENOENT));
+    let unknown = Request::DefaultBindQueue {
+        session: SessionId(99),
+        vm: SessionVm::OfFile,
+    };
+    let mut frame = driver.request(4, &unknown);
+    assert_eq!(failed(&mut frame, 4), Some(Errno::EINVAL));
+
+    drop(driver);
+    served.serving.join().unwrap().unwrap();
+}
+
+mod budget {
+    use std::sync::{Arc, Mutex};
+
+    use ftlproxy_backend_test_support::identity;
+    use ftlproxy_executor::{CallError, DisplayFiles, Events, Executor, Session, SessionGroup};
+    use ftlproxy_wire::session::{Executed, ExportId, SessionReply, SessionRequest};
+    use ftlproxy_wire::{
+        Called, DeviceIdentity, Errno, Health, Reply, RequestId, SessionFile, SessionId, called_len,
+    };
+
+    use super::super::fake::ECHO;
+    use super::super::{call, echoed, reply, serve};
+
+    struct BudgetExecutor {
+        budgets: Arc<Mutex<Vec<u32>>>,
+    }
+
+    struct BudgetSession {
+        budgets: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl Executor for BudgetExecutor {
+        fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
+            Ok(identity())
+        }
+
+        fn open(
+            &self,
+            _: SessionGroup,
+            _: Events,
+            _: SessionFile,
+        ) -> Result<Box<dyn Session>, Errno> {
+            Ok(Box::new(BudgetSession {
+                budgets: self.budgets.clone(),
+            }))
+        }
+
+        fn health(&self) -> Health {
+            Health::Ok
+        }
+
+        fn replies(&self) -> bool {
+            true
+        }
+
+        fn release_export(&self, _: ExportId) -> Result<(), Errno> {
+            Ok(())
+        }
+
+        fn display_files(&self) -> Option<&dyn DisplayFiles> {
+            None
+        }
+    }
+
+    impl Session for BudgetSession {
+        fn id(&self) -> SessionId {
+            SessionId(1)
+        }
+
+        fn run(
+            &mut self,
+            request: SessionRequest<&[u8]>,
+        ) -> Result<SessionReply<Vec<u8>>, CallError> {
+            let SessionRequest::Call {
+                args,
+                max_return_segments,
+                ..
+            } = request
+            else {
+                return Err(Errno::EINVAL.into());
+            };
+            self.budgets.lock().unwrap().push(max_return_segments);
+            Ok(SessionReply::Executed(Executed {
+                called: Called {
+                    result: Ok(Vec::new()),
+                    args: args.to_vec(),
+                },
+                fence: None,
+                banned_queue: None,
+            }))
+        }
+
+        fn drain_binds(&mut self) -> Result<(), CallError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn call_reply_room_is_enforced_and_forwarded_as_segment_budget() {
+        let budgets = Arc::new(Mutex::new(Vec::new()));
+        let (mut driver, served) = serve(BudgetExecutor {
+            budgets: budgets.clone(),
+        });
+        let session = driver.open(1);
+
+        let mut frame = Vec::new();
+        call(session, ECHO)
+            .encode(RequestId(2), &mut frame)
+            .unwrap();
+        let min_reply = u32::try_from(called_len(8, 0)).unwrap();
+
+        driver.send_frame(&frame, min_reply - 1);
+        let mut short = driver.used(0);
+        assert_eq!(
+            reply(&mut short, 2),
+            Reply::TooShort { needed: min_reply },
+            "a call whose reply buffer cannot hold the Executed header is refused before execution"
+        );
+        assert_eq!(*budgets.lock().unwrap(), Vec::<u32>::new());
+
+        let extra = 96u32;
+        driver.send_frame(&frame, min_reply + extra);
+        assert!(echoed(&mut driver.used(0), 2));
+        assert_eq!(*budgets.lock().unwrap(), [extra]);
+
+        drop(driver);
+        served.serving.join().unwrap().unwrap();
+    }
 }

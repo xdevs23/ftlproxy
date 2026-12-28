@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use ftlproxy_backend::Immediate;
 use ftlproxy_executor::{
-    BindCall, CallError, Events, InProcess, InProcessExecutor, InProcessSession, MemoryBind,
-    MemoryError, MemoryWatch, ObjectFile, ObjectFileError,
+    BindCall, CallError, Events, FileMapping, InProcess, InProcessExecutor, InProcessSession,
+    MemoryBind, MemoryError, MemoryWatch, ObjectFile, ObjectFileError, SessionGroup,
 };
 use ftlproxy_log::{Event as LogEvent, Log};
 use ftlproxy_residency_direct::Direct;
@@ -13,7 +13,7 @@ use ftlproxy_uapi_xe::{
     DRM_XE_VM_CREATE_FLAG_FAULT_MODE, DRM_XE_VM_CREATE_FLAG_LR_MODE, DrmXeVmCreate,
 };
 use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
-use ftlproxy_wire::{Call, Errno, Request};
+use ftlproxy_wire::{Call, Errno, Request, SessionFile};
 use ftlproxy_xe::nr::VM_CREATE;
 use zerocopy::IntoBytes;
 
@@ -22,7 +22,12 @@ use super::{failed, serve_device};
 use crate::xe_vendor;
 
 impl InProcessExecutor for FakeExecutor {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        _: SessionGroup,
+        events: Events,
+        _: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
         Ok(Box::new(self.session(events)))
     }
 }
@@ -46,6 +51,16 @@ impl InProcess for FakeSession {
 
     fn object_file(&mut self, _: ObjectId) -> Result<ObjectFile, ObjectFileError> {
         unreachable!("no test in direct mode maps an object")
+    }
+
+    fn file_mapping(&mut self, _: u64) -> Result<FileMapping, CallError> {
+        if self.refuses_file_mapping() {
+            return Err(CallError::Refused(Errno::EINVAL));
+        }
+        Ok(FileMapping {
+            file: Arc::new(tempfile::tempfile().unwrap()),
+            writable: self.files_writable,
+        })
     }
 }
 

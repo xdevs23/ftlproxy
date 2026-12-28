@@ -100,7 +100,7 @@ fn an_exec_hands_the_host_its_user_fence_and_its_waits_for_the_work_of_the_sessi
     let args = DrmXeExec::read_from_bytes(&sent.args).unwrap();
     assert_eq!((args.num_syncs, args.syncs), (2, 0));
     let host = <[DrmXeSync; 2]>::read_from_bytes(&sent.segments[0]).unwrap();
-    let wait = <ftlproxy_xe::sync::Sync as ftlproxy_core::walk::Syncs>::wait_on_queue(QUEUE, 2);
+    let wait = <ftlproxy_xe::sync::Sync as ftlproxy_core::walk::WaitSyncs>::wait_on_queue(QUEUE, 2);
     assert_eq!(host.as_bytes(), [wait, user_fence].as_bytes());
     assert_eq!(
         setup.file.waited,
@@ -310,4 +310,25 @@ fn exec_reserves_host_sync_room_for_user_fence_signals_alongside_waits() {
         1,
         "one host-fence wait must fall back to local wait so user-fence + host signal fit"
     );
+}
+
+#[test]
+fn an_exec_with_an_invalid_later_sync_runs_zero_waits_and_zero_signals() {
+    let mut setup = Setup::new();
+    let vm = setup.vm(0);
+    let queue = setup.queue(vm, 1);
+    let calls_before = setup.host.sent.len();
+    let bad = DrmXeSync {
+        reserved: [0, 1],
+        ..sync(DRM_XE_SYNC_TYPE_SYNCOBJ, 0, 9, 0)
+    };
+    let syncs = [
+        sync(DRM_XE_SYNC_TYPE_SYNCOBJ, 0, 3, 0),
+        sync(DRM_XE_SYNC_TYPE_SYNCOBJ, DRM_XE_SYNC_FLAG_SIGNAL, 5, 0),
+        bad,
+    ];
+    assert_eq!(setup.exec(queue, 1, &syncs), Err(Errno::EINVAL));
+    assert_eq!(setup.file.waited, []);
+    assert_eq!(setup.file.signalled, []);
+    assert_eq!(setup.host.sent.len(), calls_before);
 }

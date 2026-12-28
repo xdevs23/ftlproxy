@@ -7,7 +7,7 @@ use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::Errno;
 use zerocopy::IntoBytes;
 
-use super::{bind, call, create, create_vm, session};
+use super::{bind, call, create, create_vm, create_vm_with_bind_queue, session};
 use crate::fake::FIRST_HANDLE;
 
 fn bound_object(bind: &DrmXeVmBind) -> u32 {
@@ -19,7 +19,7 @@ fn bound_object(bind: &DrmXeVmBind) -> u32 {
 fn objects_cross_by_their_ids_and_reach_the_kernel_by_their_handles() {
     let (node, mut session) = session();
     assert_eq!((create(&mut session), create(&mut session)), (1, 2));
-    let vm = create_vm(&mut session, 0);
+    let vm = create_vm_with_bind_queue(&mut session);
     let bound = call(&mut session, DRM_IOCTL_XE_VM_BIND, &bind(vm, 2), &[]).unwrap();
     assert_eq!(
         bound_object(&bound),
@@ -63,4 +63,28 @@ fn the_id_of_a_closed_object_names_nothing() {
         object + 1,
         "ids are never given twice"
     );
+}
+
+#[test]
+fn a_vm_id_that_the_kernel_gives_twice_loses_the_session() {
+    let (node, mut session) = session();
+    let vm = create_vm(&mut session, 0);
+    node.state().last = vm - 1;
+    let create = DrmXeVmCreate::default();
+    assert!(matches!(
+        session.call(
+            ftlproxy_uapi::ioc_nr(DRM_IOCTL_XE_VM_CREATE),
+            create.as_bytes(),
+            &[]
+        ),
+        Err(CallError::Lost)
+    ));
+    assert!(matches!(
+        session.call(
+            ftlproxy_uapi::ioc_nr(DRM_IOCTL_XE_VM_BIND),
+            bind(vm, 0).as_bytes(),
+            &[]
+        ),
+        Err(CallError::Lost)
+    ));
 }

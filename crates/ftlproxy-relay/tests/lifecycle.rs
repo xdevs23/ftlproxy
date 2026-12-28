@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -16,7 +17,8 @@ use ftlproxy_exec_snapshot::{Origin, Snapshot, SnapshotDrm, SnapshotIdentity};
 use ftlproxy_log::{Event, Record};
 use ftlproxy_vhost_test_frontend::{self as vhost_frontend, SplitQueue};
 use ftlproxy_wire::{
-    Call, PROTOCOL_VERSION, PciConfigHeader, Queue, Reply, Request, RequestId, SessionId,
+    Call, PROTOCOL_VERSION, PciConfigHeader, Queue, Reply, Request, RequestId, SessionFile,
+    SessionId,
 };
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -130,8 +132,10 @@ fn write_snapshot(path: &Path) {
                 date: "0".into(),
                 desc: String::new(),
             },
+            character_minors: Vec::new(),
         },
         calls: Vec::new(),
+        character_calls: BTreeMap::new(),
     };
     snapshot.write(path).unwrap();
 }
@@ -193,7 +197,13 @@ fn run_relay(calls: u64, call_reply_len: u32, stderr: Stdio) -> Run {
         Reply::decode(&mut identity).unwrap(),
         (RequestId(1), Reply::Identity(_))
     ));
-    let mut opened = guest.request(2, &Request::OpenSession, REPLY_LEN);
+    let mut opened = guest.request(
+        2,
+        &Request::OpenSession {
+            file: SessionFile::Render,
+        },
+        REPLY_LEN,
+    );
     let (RequestId(2), Reply::SessionOpened { session }) = Reply::decode(&mut opened).unwrap()
     else {
         panic!("a session opens");

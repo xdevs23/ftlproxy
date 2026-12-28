@@ -11,7 +11,7 @@ mod record;
 pub mod step;
 mod value;
 
-pub use action::{Action, DriverIoctlsError, DrmIoctls, IoctlCommand, Run};
+pub use action::{Action, CallerSizedIoctl, DriverIoctlsError, DrmIoctls, IoctlCommand, Run};
 pub use boot::{BootRecord, PlanService};
 pub use identity::{Field, Identity, IdentityField};
 pub use parameter::Argument;

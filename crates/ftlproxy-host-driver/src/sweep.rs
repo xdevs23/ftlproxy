@@ -63,7 +63,10 @@ impl fmt::Display for JsonPointer {
 }
 
 pub trait SweepReport {
-    fn report_sweep(&self, calls: &[Recorded]) -> Value;
+    /// # Errors
+    ///
+    /// Fails when the report does not serialize.
+    fn report_sweep(&self, calls: &[Recorded]) -> Result<Value, serde_json::Error>;
 
     /// # Errors
     ///

@@ -2,7 +2,7 @@
 
 //! Virtual address mapping: `DRM_IOCTL_AMDGPU_GEM_VA`.
 
-use ftlproxy_core::walk::{Backing, Binding, BoundObject, Visitor, Walk};
+use ftlproxy_core::walk::{Backing, Binding, BoundObject, Visitor, Walk, report_bits};
 use ftlproxy_uapi_amdgpu::{
     AMDGPU_VA_OP_CLEAR, AMDGPU_VA_OP_MAP, AMDGPU_VA_OP_REPLACE, AMDGPU_VA_OP_UNMAP,
     AMDGPU_VM_DELAY_UPDATE, AMDGPU_VM_MTYPE_CC, AMDGPU_VM_MTYPE_DEFAULT, AMDGPU_VM_MTYPE_MASK,
@@ -11,7 +11,7 @@ use ftlproxy_uapi_amdgpu::{
     AMDGPU_VM_PAGE_WRITEABLE, DrmAmdgpuGemVa,
 };
 
-use crate::{Refusal, Use, report_bits_u32};
+use crate::{Refusal, Use};
 
 const KNOWN_VA_BIT_FLAGS: u32 = AMDGPU_VM_DELAY_UPDATE
     | AMDGPU_VM_PAGE_READABLE
@@ -52,7 +52,7 @@ impl Walk for GemVa {
             return v.deny(&Refusal::UnknownFlag);
         }
         v.uses(Use::VaOp(s.operation))?;
-        report_bits_u32(v, s.flags & KNOWN_VA_BIT_FLAGS, Use::VaFlag)?;
+        report_bits(v, s.flags & KNOWN_VA_BIT_FLAGS, Use::VaFlag)?;
         if mtype != AMDGPU_VM_MTYPE_DEFAULT {
             v.uses(Use::VaFlag(mtype))?;
         }

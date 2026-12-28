@@ -5,18 +5,22 @@ pub use ftlproxy_uapi::Ioctl;
 #[doc(hidden)]
 pub use ftlproxy_wire::Errno;
 #[doc(hidden)]
+pub use ftlproxy_wire::SessionFile;
+#[doc(hidden)]
 pub use ftlproxy_wire::session::ObjectId;
 
 /// Defines the type that chooses a registered vendor and passes every call to it.
 ///
 /// `registered_vendors!(pub Vendor(Registered) { Name(Type), .. })` defines the private enum
 /// `Registered` with one variant for each vendor, and `Vendor`, which wraps it. `Vendor` chooses a
-/// vendor by the name of its DRM driver and implements [`walk::Registry`] and [`driver::Driver`]
-/// by passing each call to the chosen vendor. The registry type of each vendor in the list must be
-/// [`Copy`], [`Default`] and [`Debug`](core::fmt::Debug), and implement [`DrmName`],
-/// [`walk::Registry`] and [`driver::Driver`]. The list may be empty, and then no name chooses a
-/// vendor.
+/// vendor by the name of its DRM driver. It is the registry of one host file of that vendor, its
+/// render node or one of its character devices, and implements [`walk::Registry`] and
+/// [`driver::Driver`] by passing each call to the registry of that file. The registry type of each
+/// vendor in the list must be [`Copy`], [`Default`] and [`Debug`](core::fmt::Debug), and implement
+/// [`DrmName`], [`CharacterDevices`], [`walk::Registry`] and [`driver::Driver`]. The list may be
+/// empty, and then no name chooses a vendor.
 ///
+/// [`CharacterDevices`]: crate::character::CharacterDevices
 /// [`DrmName`]: crate::DrmName
 /// [`driver::Driver`]: crate::driver::Driver
 /// [`walk::Registry`]: crate::walk::Registry
@@ -25,15 +29,16 @@ macro_rules! registered_vendors {
     ($visibility:vis $chosen:ident($registered:ident) { $($name:ident($vendor:ty)),* $(,)? }) => {
         #[derive(Clone, Copy, Debug)]
         enum $registered {
-            $($name($vendor),)*
+            $($name($crate::character::VendorFile<$vendor>),)*
         }
 
-        /// The vendor of a device: the registry of its driver.
+        /// The vendor of a device, as the registry of the ioctls of one of its host files.
         #[derive(Clone, Copy, Debug)]
         $visibility struct $chosen($registered);
 
         impl $chosen {
-            /// The vendor whose DRM driver has the name `name`, as `DRM_IOCTL_VERSION` reports it.
+            /// The render node of the vendor whose DRM driver has the name `name`, as
+            /// `DRM_IOCTL_VERSION` reports it.
             #[must_use]
             $visibility fn from_drm_name(name: &[u8]) -> Option<$chosen> {
                 $chosen::listed().find(|vendor| vendor.drm_name().as_bytes() == name)
@@ -47,8 +52,57 @@ macro_rules! registered_vendors {
                 }
             }
 
+            /// The nodes of the character devices of the vendor, each with the index that
+            /// [`SessionFile::Character`] gives its host file.
+            ///
+            /// [`SessionFile::Character`]: $crate::registered::SessionFile::Character
+            $visibility fn character_nodes(
+                self,
+            ) -> impl Iterator<Item = (u8, $crate::character::CharacterNode)> {
+                (0..=u8::MAX).map_while(move |index| match (self.0, index) {
+                    $(
+                        ($registered::$name(_), index) => {
+                            $crate::character::VendorFile::<$vendor>::character_node(index)
+                                .map(|node| (index, node))
+                        }
+                    )*
+                })
+            }
+
             fn listed() -> impl Iterator<Item = $chosen> {
-                [$($chosen($registered::$name(<$vendor>::default()))),*].into_iter()
+                [
+                    $(
+                        $chosen($registered::$name($crate::character::VendorFile::render(
+                            <$vendor>::default(),
+                        ))),
+                    )*
+                ]
+                .into_iter()
+            }
+        }
+
+        impl $crate::character::FileRegistry for $chosen {
+            fn on(self, file: $crate::registered::SessionFile) -> Option<$chosen> {
+                match (self.0, file) {
+                    $(
+                        ($registered::$name(vendor), file) => {
+                            $crate::character::FileRegistry::on(vendor, file)
+                                .map(|on| $chosen($registered::$name(on)))
+                        }
+                    )*
+                }
+            }
+
+            fn file(&self) -> $crate::registered::SessionFile {
+                match self.0 {
+                    $($registered::$name(vendor) => $crate::character::FileRegistry::file(&vendor),)*
+                }
+            }
+
+            fn maps(&self) -> $crate::character::Memory {
+                match self.0 {
+                    $($registered::$name(vendor) => $crate::character::FileRegistry::maps(&vendor),)*
+                }
             }
         }
 
@@ -74,6 +128,16 @@ macro_rules! registered_vendors {
                     $(
                         ($registered::$name(vendor), nr, args) => {
                             $crate::walk::Registry::selector(&vendor, nr, args)
+                        }
+                    )*
+                }
+            }
+
+            fn argument_size(&self, nr: u32) -> Option<$crate::walk::ArgumentSize> {
+                match (self.0, nr) {
+                    $(
+                        ($registered::$name(vendor), nr) => {
+                            $crate::walk::Registry::argument_size(&vendor, nr)
                         }
                     )*
                 }

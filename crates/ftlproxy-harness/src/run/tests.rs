@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -94,8 +95,10 @@ fn snapshot_of_driver(driver: &str) -> Snapshot {
                 date: "0".into(),
                 desc: String::new(),
             },
+            character_minors: Vec::new(),
         },
         calls: Vec::new(),
+        character_calls: BTreeMap::new(),
     }
 }
 

@@ -26,6 +26,7 @@ pub(super) enum RecordedRequest {
     ReadChanged(Vec<u32>),
     Watch(Watch),
     WatchQueue(QueueWatch),
+    WatchFile(WatchId),
     Cancel(WatchId),
     Hold(Vec<u8>),
     Resume(Vec<u8>),
@@ -56,6 +57,47 @@ impl RecordingSession {
     }
 }
 
+impl RecordingSession {
+    fn call(&mut self, nr: u32, args: &[u8]) -> SessionReply<Vec<u8>> {
+        self.seen.push(RecordedRequest::Call(nr));
+        let mut args = args.to_vec();
+        let mut fence = None;
+        if nr == GEM_CREATE {
+            self.objects += 1;
+            DrmXeGemCreate::mut_from_bytes(&mut args).unwrap().handle = self.objects;
+        } else if nr == VM_CREATE {
+            let create = DrmXeVmCreate::mut_from_bytes(&mut args).unwrap();
+            create.vm_id = 7 + self.vms;
+            self.vms += 1;
+            if create.flags & DRM_XE_VM_CREATE_FLAG_LR_MODE != 0 {
+                assert!(self.long_running.insert(create.vm_id));
+            }
+        } else if nr == EXEC_QUEUE_CREATE {
+            let create = DrmXeExecQueueCreate::mut_from_bytes(&mut args).unwrap();
+            create.exec_queue_id = QUEUE + u32::try_from(self.queues.len()).unwrap();
+            let replaced = self.queues.insert(create.exec_queue_id, create.vm_id);
+            assert_eq!(replaced, None);
+        } else if nr == EXEC {
+            let queue = DrmXeExec::ref_from_bytes(&args).unwrap().exec_queue_id;
+            if !self.long_running.contains(&self.queues[&queue]) {
+                self.points += 1;
+                fence = Some(Fence {
+                    queue: QueueId::new(queue).unwrap(),
+                    point: NonZeroU64::new(self.points).unwrap(),
+                });
+            }
+        }
+        SessionReply::Executed(Executed {
+            called: Called {
+                result: Ok(Vec::new()),
+                args,
+            },
+            fence,
+            banned_queue: None,
+        })
+    }
+}
+
 impl Session for RecordingSession {
     fn id(&self) -> SessionId {
         SessionId(1)
@@ -63,45 +105,7 @@ impl Session for RecordingSession {
 
     fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
         match request {
-            SessionRequest::Call { nr, args, .. } => {
-                self.seen.push(RecordedRequest::Call(nr));
-                let mut args = args.to_vec();
-                let mut fence = None;
-                if nr == GEM_CREATE {
-                    self.objects += 1;
-                    DrmXeGemCreate::mut_from_bytes(&mut args).unwrap().handle = self.objects;
-                } else if nr == VM_CREATE {
-                    let create = DrmXeVmCreate::mut_from_bytes(&mut args).unwrap();
-                    create.vm_id = 7 + self.vms;
-                    self.vms += 1;
-                    if create.flags & DRM_XE_VM_CREATE_FLAG_LR_MODE != 0 {
-                        assert!(self.long_running.insert(create.vm_id));
-                    }
-                } else if nr == EXEC_QUEUE_CREATE {
-                    let create = DrmXeExecQueueCreate::mut_from_bytes(&mut args).unwrap();
-                    create.exec_queue_id = QUEUE + u32::try_from(self.queues.len()).unwrap();
-                    let replaced = self.queues.insert(create.exec_queue_id, create.vm_id);
-                    assert_eq!(replaced, None);
-                } else if nr == EXEC {
-                    let queue = DrmXeExec::ref_from_bytes(&args).unwrap().exec_queue_id;
-                    if !self.long_running.contains(&self.queues[&queue]) {
-                        self.points += 1;
-                        fence = Some(Fence {
-                            queue: QueueId::new(queue).unwrap(),
-                            point: NonZeroU64::new(self.points).unwrap(),
-                        });
-                    }
-                }
-                Ok(SessionReply::Executed(Executed {
-                    called: Called {
-                        result: Ok(Vec::new()),
-                        args,
-                    },
-                    fence,
-                    banned_queue: None,
-                    bind_queue: None,
-                }))
-            }
+            SessionRequest::Call { nr, args, .. } => Ok(self.call(nr, args)),
             SessionRequest::Write(changes) => {
                 let changes = changes.iter().map(|change| {
                     let bytes = change.bytes.to_vec();
@@ -145,6 +149,10 @@ impl Session for RecordingSession {
                 }
                 Ok(SessionReply::Done)
             }
+            SessionRequest::WatchFile(watch) => {
+                self.seen.push(RecordedRequest::WatchFile(watch));
+                Ok(SessionReply::Done)
+            }
             SessionRequest::CancelWatch { watch } => {
                 self.seen.push(RecordedRequest::Cancel(watch));
                 Ok(SessionReply::Done)
@@ -160,7 +168,8 @@ impl Session for RecordingSession {
             }
             SessionRequest::ExportTimeline
             | SessionRequest::SignalTimeline { .. }
-            | SessionRequest::WatchTimeline { .. } => Err(CallError::Refused(Errno::EOPNOTSUPP)),
+            | SessionRequest::WatchTimeline { .. }
+            | SessionRequest::DefaultBindQueue(_) => Err(CallError::Refused(Errno::EOPNOTSUPP)),
         }
     }
 

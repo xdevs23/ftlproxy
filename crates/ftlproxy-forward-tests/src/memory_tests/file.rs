@@ -6,11 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
 
 use ftlproxy_core::driver::DriverState;
-use ftlproxy_core::walk::{CallerMemory, MemoryObject, Queue, Residence};
+use ftlproxy_core::walk::{
+    CallerMemory, DeviceFact, FactObject, MemoryObject, ObjectFact, Queue, Residence,
+};
 use ftlproxy_guest::share::{Home, HomeList, Homes};
-use ftlproxy_guest::{CallerObject, File, NewObject, Submitted, shared};
+use ftlproxy_guest::{CallerObject, File, NewObject, Submitted, VmMap, shared};
 use ftlproxy_wire::pages::{self, PageRun};
-use ftlproxy_wire::session::{Fence, ObjectId, QueueId};
+use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm};
 use ftlproxy_wire::{Buffer, Errno, OutOfMemory, SessionId, SessionObject};
 
 use super::CREATOR;
@@ -93,14 +95,16 @@ pub(super) struct GuestFile {
     pub(super) session: Session,
     pub(super) vms: Vms<Ref>,
     pub(super) handles: BTreeMap<u32, (Ref, u64)>,
-    pub(super) held: Vec<Ref>,
+    held: Vec<Ref>,
     allocated: Option<(NewObject, Option<ObjectId>)>,
     pub(super) pins: Vec<Weak<CallerMemory>>,
     pub(super) pin_failure: Option<Errno>,
     of_memory: Vec<Weak<TestObject>>,
-    pub(super) mapped: Vec<(CallerMemory, MemoryObject)>,
+    mapped: Vec<(CallerMemory, MemoryObject)>,
     pub(super) state: DriverState,
     pub(super) serialized: usize,
+    serial: bool,
+    pub(super) bind_queue_recorded_while_serializing: Option<(SessionVm, QueueId)>,
     prepared: Vec<(u32, Option<u64>)>,
     pub(super) proxy: bool,
     pub(super) signalled: Vec<(u32, Option<u64>)>,
@@ -109,15 +113,23 @@ pub(super) struct GuestFile {
     pub(super) pending: BTreeMap<u32, Fence>,
     pub(super) queues: BTreeMap<QueueId, Queue>,
     pub(super) bind_queues: BTreeSet<QueueId>,
+    pub(super) bind_queue_failure: Option<Errno>,
     pub(super) banned_queues: BTreeSet<QueueId>,
     room: bool,
     pub(super) idled: Vec<QueueId>,
     pub(super) waited_fences: Vec<Fence>,
     pub(super) wait_fence_error: Option<Errno>,
     pub(super) removed: Vec<QueueId>,
+    pub(super) fact_failure: Option<Errno>,
+    pub(super) handle_failure: Option<Errno>,
+    pub(super) character_files: BTreeMap<u32, SessionId>,
 }
 
 pub(super) const PAGES: u64 = 0x4000_0000;
+
+pub(super) fn mmap_offset(handle: u32) -> u64 {
+    u64::from(handle) << 20
+}
 
 pub(super) fn user_pages(count: u64) -> Vec<PageRun> {
     (0..count)
@@ -137,10 +149,14 @@ impl GuestFile {
     }
 
     pub(super) fn insert(&mut self, object: Ref, size: u64) -> u32 {
-        let handle = u32::try_from(self.handles.len()).unwrap() + 1;
+        let handle = self.next_handle();
         let replaced = self.handles.insert(handle, (object, size));
         assert!(replaced.is_none(), "handle {handle} is new");
         handle
+    }
+
+    fn next_handle(&self) -> u32 {
+        u32::try_from(self.handles.len()).unwrap() + 1
     }
 
     pub(super) fn pinned(&self) -> Vec<CallerMemory> {
@@ -149,6 +165,18 @@ impl GuestFile {
             .filter_map(Weak::upgrade)
             .map(|pins| *pins)
             .collect()
+    }
+
+    /// The id that the backend gave the object that the call allocated, which got no handle.
+    pub(super) fn created_without_handle(&self) -> Option<ObjectId> {
+        self.allocated.as_ref().and_then(|(_, created)| *created)
+    }
+
+    pub(super) fn end_call(&mut self) {
+        self.held.clear();
+        self.mapped.clear();
+        self.prepared.clear();
+        self.serial = false;
     }
 }
 
@@ -161,7 +189,13 @@ impl File for GuestFile {
     }
 
     fn serialize(&mut self) -> Result<(), Errno> {
-        self.serialized += 1;
+        if !std::mem::replace(&mut self.serial, true) {
+            self.serialized += 1;
+        }
+        if let Some((vm, queue)) = self.bind_queue_recorded_while_serializing.take() {
+            self.vms.get(vm).unwrap().bind_queue = Some(queue);
+            assert!(self.bind_queues.insert(queue), "{queue:?} is new");
+        }
         Ok(())
     }
 
@@ -261,6 +295,9 @@ impl File for GuestFile {
     }
 
     fn handle(&mut self) -> Result<u32, Errno> {
+        if let Some(errno) = self.handle_failure {
+            return Err(errno);
+        }
         let (new, id) = self.allocated.take().unwrap();
         let home = SessionObject {
             session: self.session.0,
@@ -270,11 +307,32 @@ impl File for GuestFile {
         Ok(self.insert(object, new.size))
     }
 
-    fn mmap_offset(&mut self, handle: u32) -> Result<u64, Errno> {
-        self.handles
-            .contains_key(&handle)
-            .then_some(u64::from(handle) << 20)
-            .ok_or(Errno::ENOENT)
+    fn object_fact(&mut self, object: FactObject, fact: ObjectFact) -> Result<u64, Errno> {
+        if let Some(errno) = self.fact_failure {
+            return Err(errno);
+        }
+        let (handle, size) = match object {
+            FactObject::New => {
+                let (new, _) = self.allocated.as_ref().ok_or(Errno::EIO)?;
+                (self.next_handle(), new.size)
+            }
+            FactObject::Handle(handle) => {
+                let (_, size) = self.handles.get(&handle).ok_or(Errno::ENOENT)?;
+                (handle, *size)
+            }
+        };
+        Ok(match fact {
+            ObjectFact::MmapOffset => mmap_offset(handle),
+            ObjectFact::Size => size,
+        })
+    }
+
+    fn device_fact(&mut self, _: DeviceFact) -> Result<u32, Errno> {
+        unreachable!("an xe call names no fact of the device")
+    }
+
+    fn character_file(&mut self, fd: u32) -> Result<Option<SessionId>, Errno> {
+        Ok(self.character_files.get(&fd).copied())
     }
 
     fn queue(&mut self, queue: QueueId) -> Result<Queue, Errno> {
@@ -317,6 +375,9 @@ impl File for GuestFile {
             std::mem::take(&mut self.room),
             "the call made room for its bind queue"
         );
+        if let Some(errno) = self.bind_queue_failure {
+            return Err(errno);
+        }
         assert!(
             !self.queues.contains_key(&id),
             "{id:?} must not collide with a user queue"

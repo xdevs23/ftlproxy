@@ -3,8 +3,8 @@
 use ftlproxy_core::host::HostVendor;
 use ftlproxy_executor::CallError;
 use ftlproxy_residency::ExecutorForm;
-use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{QueueWatch, Watch, WatchId};
+use ftlproxy_wire::{Errno, SessionFile};
 use vm_memory::GuestMemoryMmap;
 
 use super::sync::synced_objects;
@@ -88,6 +88,24 @@ impl<R: HostVendor, S: SessionOps + ?Sized> Objects<R, S> {
             queue: watch.queue,
         };
         self.watches.insert(id, purpose, Vec::new());
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// Fails with `ENODEV` on a render session, with `EBUSY` for an id of a watch of the guest
+    /// that runs, and with the error of the executor otherwise.
+    pub fn watch_file(&mut self, session: &mut S, watch: WatchId) -> Result<(), CallError> {
+        if self.registry.file() == SessionFile::Render {
+            return Err(Errno::ENODEV.into());
+        }
+        if self.watches.of_guest(watch).is_some() {
+            return Err(Errno::EBUSY.into());
+        }
+        let id = self.watches.next();
+        session.watch_file(id.into())?;
+        self.watches
+            .insert(id, Purpose::GuestFile { watch }, Vec::new());
         Ok(())
     }
 

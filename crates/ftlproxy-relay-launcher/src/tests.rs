@@ -10,9 +10,7 @@ use std::process::ExitStatus;
 
 use clap::Parser;
 use ftlproxy_qemu::{SocketPath, SocketPathError, TransportDevice};
-use ftlproxy_render_nodes::{
-    KernelDevices, RenderNodeRefused, RenderNodeUnchosen,
-};
+use ftlproxy_render_nodes::{KernelDevices, RenderNodeRefused, RenderNodeUnchosen};
 use ftlproxy_report::NextStep;
 use nix::sys::stat::{major, minor};
 use tempfile::TempDir;
@@ -143,6 +141,7 @@ fn a_link_to_a_render_node_leads_to_the_path_of_its_node_which_its_sandbox_allow
         qemu_group: "kvm",
         display_socket: None,
         render_node: &render_node,
+        character_files: &[],
         relay_command: arguments(&["/bin/ftlproxy-relay"]),
     };
 
@@ -203,6 +202,7 @@ fn the_socket_and_the_scope_stop_together_and_the_units_unload_and_end_with_the_
         qemu_group: "kvm",
         display_socket: None,
         render_node: &render_node,
+        character_files: &[],
         relay_command: relay.clone(),
     };
     let scope = scope_unit(&vm);
@@ -225,6 +225,7 @@ fn the_host_changes_name_each_unit_the_socket_the_groups_and_the_device() {
         qemu_group: "kvm",
         display_socket: None,
         render_node: &render_node,
+        character_files: &[],
         relay_command: arguments(&["/bin/ftlproxy-relay"]),
     };
 
@@ -241,6 +242,48 @@ fn the_host_changes_name_each_unit_the_socket_the_groups_and_the_device() {
     );
     assert!(
         told.contains(&render_node.path().display().to_string()),
+        "{told}"
+    );
+}
+
+#[test]
+fn the_sandbox_lets_the_relay_open_the_host_files_of_the_character_devices_and_tells_it() {
+    let vm = "blender".parse::<VmName>().unwrap();
+    let (_tree, render_node) = render_node_tree();
+    let character_files = [
+        PathBuf::from(LISTED_DEVICE),
+        PathBuf::from(SECOND_LISTED_DEVICE),
+    ];
+    let served = ServedVm {
+        vm: &vm,
+        qemu_group: "kvm",
+        display_socket: None,
+        render_node: &render_node,
+        character_files: &character_files,
+        relay_command: arguments(&["/bin/ftlproxy-relay"]),
+    };
+
+    let allowed: Vec<_> = (served.units_arguments().into_iter())
+        .filter_map(|argument| {
+            (argument.to_str()?.strip_prefix("--property=DeviceAllow=")).map(str::to_owned)
+        })
+        .collect();
+    let told = HostChanges(&served).to_string();
+
+    assert_eq!(
+        allowed,
+        [
+            format!("{} rw", render_node.path().display()),
+            format!("{LISTED_DEVICE} rw"),
+            format!("{SECOND_LISTED_DEVICE} rw"),
+        ]
+    );
+    assert!(
+        told.contains(&format!(
+            "It may open {}, {LISTED_DEVICE}, {SECOND_LISTED_DEVICE} and the standard \
+             pseudo-devices",
+            render_node.path().display()
+        )),
         "{told}"
     );
 }
@@ -415,6 +458,7 @@ fn serve_with_display_export_adds_seqpacket_listener_without_widening_sandbox() 
         qemu_group: "kvm",
         display_socket: None,
         render_node: &render_node,
+        character_files: &[],
         relay_command: relay.clone(),
     };
     let with = ServedVm {
@@ -422,6 +466,7 @@ fn serve_with_display_export_adds_seqpacket_listener_without_widening_sandbox() 
         qemu_group: "kvm",
         display_socket: Some(&display_socket),
         render_node: &render_node,
+        character_files: &[],
         relay_command: relay,
     };
 

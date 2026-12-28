@@ -15,7 +15,7 @@ use ftlproxy_host_driver::bind::{
 };
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
 use ftlproxy_host_driver::region::RegionSizeError;
-use ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait, call};
+use ftlproxy_host_driver::{FileCall, HostDriver, Node, SessionCall, UserFenceWait, call};
 use ftlproxy_log::CountedEngine;
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::segment::{self, Segments};
@@ -65,7 +65,7 @@ impl HostDriver for StandIn {
 
     fn shared_region_size(
         &self,
-        _: &mut SessionCall<'_>,
+        _: &mut FileCall<'_>,
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
         Ok(None)
     }

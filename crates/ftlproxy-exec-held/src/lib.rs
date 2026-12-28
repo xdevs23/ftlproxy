@@ -8,15 +8,15 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use ftlproxy_executor::{
-    BindCall, CallError, CallOutcome, CancelFlag, DisplayFiles, Events, Executor, InProcess,
-    InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile,
-    ObjectFileError, Session,
+    BindCall, CallError, CallOutcome, CancelFlag, DisplayFiles, Events, Executor, FileMapping,
+    InProcess, InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch,
+    ObjectFile, ObjectFileError, Session, SessionGroup,
 };
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::{
     Executed, ExportId, ObjectId, SessionReply, SessionRequest, SessionVm, Watch,
 };
-use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
+use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionFile, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::StreamDeserializer;
 use serde_json::de::IoRead;
@@ -89,9 +89,14 @@ impl<E: Executor> Executor for Held<E> {
         self.inner.identity()
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
         Ok(Box::new(HeldSession {
-            inner: self.inner.open(events)?,
+            inner: self.inner.open(group, events, file)?,
             calls: self.calls.clone(),
             peer: self.peer.clone(),
         }))
@@ -119,9 +124,14 @@ impl<E: Executor> Executor for Held<E> {
 }
 
 impl<E: InProcessExecutor> InProcessExecutor for Held<E> {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
+    fn open_in_process(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
         Ok(Box::new(HeldSession {
-            inner: self.inner.open_in_process(events)?,
+            inner: self.inner.open_in_process(group, events, file)?,
             calls: self.calls.clone(),
             peer: self.peer.clone(),
         }))
@@ -181,6 +191,10 @@ impl<S: InProcessSession + ?Sized> InProcess for HeldSession<S> {
     fn object_file(&mut self, object: ObjectId) -> Result<ObjectFile, ObjectFileError> {
         self.inner.object_file(object)
     }
+
+    fn file_mapping(&mut self, len: u64) -> Result<FileMapping, CallError> {
+        self.inner.file_mapping(len)
+    }
 }
 
 impl<S: Session + ?Sized> Session for HeldSession<S> {
@@ -195,17 +209,20 @@ impl<S: Session + ?Sized> Session for HeldSession<S> {
         self.held(nr, |inner| inner.run(request))
     }
 
-    fn call_deferred(
+    fn call_deferred_bounded(
         &mut self,
         nr: u32,
         args: &[u8],
         segments: &[u8],
+        max_return_segments: u32,
     ) -> Result<CallOutcome, CallError> {
         if !self.calls.contains(&nr) {
-            return self.inner.call_deferred(nr, args, segments);
+            return self
+                .inner
+                .call_deferred_bounded(nr, args, segments, max_return_segments);
         }
         self.held(nr, |inner| {
-            match inner.call_deferred(nr, args, segments)? {
+            match inner.call_deferred_bounded(nr, args, segments, max_return_segments)? {
                 CallOutcome::Concurrent(pending) => {
                     pending.run(&CancelFlag::new()).map(CallOutcome::Ready)
                 }

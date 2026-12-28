@@ -3,13 +3,14 @@
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
 
+use ftlproxy_core::walk::Completion;
 use ftlproxy_guest::share::Liveness;
 use ftlproxy_guest::wait::{Slept, Target, WatchState};
 use ftlproxy_guest::{Backend, Wait, Waits};
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::pages::{Entries, PageRun};
 use ftlproxy_wire::segment::Segments;
-use ftlproxy_wire::session::{Executed, Fence, ObjectId, QueueId, WatchId};
+use ftlproxy_wire::session::{Executed, Fence, ObjectId, QueueId, SessionVm, VmId, WatchId};
 use ftlproxy_wire::{Called, Errno, Reply, Request, RequestId, SessionId, SessionObject, ShareId};
 use ftlproxy_xe::nr::GEM_MMAP_OFFSET;
 use ftlproxy_xe::nr::{
@@ -64,9 +65,14 @@ pub(super) struct Host {
     pub(super) pointless: bool,
     pub(super) banned_queue: Option<QueueId>,
     pub(super) woken: usize,
-    vm_bind_queues: BTreeMap<u32, QueueId>,
+    vms: BTreeMap<(SessionId, u32), HostVm>,
     request: Vec<u8>,
     reply: Vec<u8>,
+}
+
+struct HostVm {
+    completion: Completion,
+    bind_queue: Option<QueueId>,
 }
 
 impl Backend for Host {
@@ -100,12 +106,18 @@ impl Backend for Host {
                 let reply = self.import(session, share);
                 return Ok(self.reply(id, &reply));
             }
-            _ => panic!("only calls and shares reach this host"),
+            Request::DefaultBindQueue { session, vm } => {
+                let reply = self.default_bind_queue(session, vm);
+                return Ok(self.reply(id, &reply));
+            }
+            _ => {
+                panic!("this host receives only calls, shares and requests for default bind queues")
+            }
         };
-        let nr = call.nr;
+        let (session, nr) = (call.session, call.nr);
         let mut args = call.args.to_vec();
         let sent = Sent {
-            session: call.session,
+            session,
             args: args.clone(),
             segments: Segments::new(call.segments)
                 .map(|segment| segment.unwrap().to_vec())
@@ -115,7 +127,7 @@ impl Backend for Host {
                 .collect(),
             wait,
         };
-        let (result, bind_queue) = self.dispatch_call(nr, &mut args);
+        let result = self.dispatch_call(session, nr, &mut args);
         self.sent.push(sent);
         self.reply.clear();
         let called = Called {
@@ -123,7 +135,7 @@ impl Backend for Host {
             args: &args[..],
         };
         let point = if result.is_ok() && !self.pointless {
-            self.fence_for(nr, &args)
+            self.fence_for(session, nr, &args)
         } else {
             None
         };
@@ -131,7 +143,6 @@ impl Backend for Host {
             called,
             fence: point,
             banned_queue: self.banned_queue.filter(|_| result.is_err()),
-            bind_queue,
         };
         Reply::Called(executed).encode(id, &mut self.reply).unwrap();
         Ok(Reply::decode(&mut self.reply).unwrap().1)
@@ -143,12 +154,11 @@ impl Backend for Host {
 }
 
 impl Host {
-    fn dispatch_call(&mut self, nr: u32, args: &mut [u8]) -> (Result<(), Errno>, Option<QueueId>) {
+    fn dispatch_call(&mut self, session: SessionId, nr: u32, args: &mut [u8]) -> Result<(), Errno> {
         let failure = self
             .failure
             .filter(|_| self.failing.is_none_or(|failing| failing == nr));
-        let mut bind_queue = None;
-        let result = match (failure, nr) {
+        match (failure, nr) {
             (Some(errno), _) => Err(errno),
             (None, GEM_CREATE) => {
                 let create = DrmXeGemCreate::mut_from_bytes(args).unwrap();
@@ -164,12 +174,17 @@ impl Host {
             (None, VM_CREATE) => {
                 let create = DrmXeVmCreate::mut_from_bytes(args).unwrap();
                 create.vm_id = VM;
-                if create.flags & DRM_XE_VM_CREATE_FLAG_LR_MODE == 0 {
-                    let queue = queue_id(BIND_QUEUE);
-                    bind_queue = Some(queue);
-                    let previous = self.vm_bind_queues.insert(VM, queue);
-                    assert!(previous.is_none() || previous == Some(queue));
-                }
+                let completion = if create.flags & DRM_XE_VM_CREATE_FLAG_LR_MODE == 0 {
+                    Completion::Syncobj
+                } else {
+                    Completion::UserFence
+                };
+                let vm = HostVm {
+                    completion,
+                    bind_queue: None,
+                };
+                let replaced = self.vms.insert((session, VM), vm);
+                assert!(replaced.is_none(), "this host gives a session one VM");
                 Ok(())
             }
             (None, EXEC_QUEUE_CREATE) => {
@@ -179,32 +194,43 @@ impl Host {
             }
             (None, VM_DESTROY) => {
                 let destroy = DrmXeVmDestroy::read_from_bytes(args).unwrap();
-                let removed = self.vm_bind_queues.remove(&destroy.vm_id);
-                assert!(removed.is_none() || removed == Some(queue_id(BIND_QUEUE)));
+                let removed = self.vms.remove(&(session, destroy.vm_id));
+                assert!(removed.is_some(), "the guest destroys a VM of its session");
                 Ok(())
             }
             (None, EXEC_QUEUE_DESTROY) => {
                 let id = DrmXeExecQueueDestroy::read_from_bytes(args)
                     .unwrap()
                     .exec_queue_id;
-                if self.is_bind_queue(id) {
+                if self.is_bind_queue(session, id) {
                     Err(Errno::ENOENT)
                 } else {
                     Ok(())
                 }
             }
-            (None, VM_BIND | EXEC) => Ok(()),
+            (None, VM_BIND) => {
+                let bind = DrmXeVmBind::read_from_bytes(args).unwrap();
+                match self.vms.get(&(session, bind.vm_id)) {
+                    Some(HostVm {
+                        completion: Completion::Syncobj,
+                        bind_queue: None,
+                    }) if bind.exec_queue_id == 0 => Err(Errno::EINVAL),
+                    _ => Ok(()),
+                }
+            }
+            (None, EXEC) => Ok(()),
             (None, GEM_MMAP_OFFSET) => panic!("the guest handles GEM_MMAP_OFFSET itself"),
             (None, nr) => panic!("no call {nr} reaches this host"),
-        };
-        (result, bind_queue)
+        }
     }
 
-    fn is_bind_queue(&self, queue: u32) -> bool {
-        self.vm_bind_queues.values().any(|id| id.get() == queue)
+    fn is_bind_queue(&self, session: SessionId, queue: u32) -> bool {
+        self.vms.iter().any(|(&(of, _), vm)| {
+            of == session && vm.bind_queue.is_some_and(|id| id.get() == queue)
+        })
     }
 
-    fn fence_for(&self, nr: u32, args: &[u8]) -> Option<Fence> {
+    fn fence_for(&self, session: SessionId, nr: u32, args: &[u8]) -> Option<Fence> {
         match nr {
             EXEC => Some(Fence {
                 queue: queue_id(QUEUE),
@@ -212,19 +238,39 @@ impl Host {
             }),
             VM_BIND => {
                 let bind = DrmXeVmBind::read_from_bytes(args).unwrap();
-                self.vm_bind_queues.get(&bind.vm_id).map(|&default_queue| {
-                    let queue = if bind.exec_queue_id != 0 {
-                        queue_id(bind.exec_queue_id)
-                    } else {
-                        default_queue
-                    };
-                    Fence {
-                        queue,
-                        point: NonZeroU64::new(BIND_POINT).unwrap(),
-                    }
+                let vm = self.vms.get(&(session, bind.vm_id))?;
+                if vm.completion != Completion::Syncobj {
+                    return None;
+                }
+                let queue = match bind.exec_queue_id {
+                    0 => vm.bind_queue?,
+                    explicit => queue_id(explicit),
+                };
+                Some(Fence {
+                    queue,
+                    point: NonZeroU64::new(BIND_POINT).unwrap(),
                 })
             }
             _ => None,
+        }
+    }
+
+    fn default_bind_queue(&mut self, session: SessionId, vm: SessionVm) -> Reply<&'static [u8]> {
+        let SessionVm::Created(VmId(vm)) = vm else {
+            panic!("xe does not create a VM for each file");
+        };
+        match self.vms.get_mut(&(session, vm.get())) {
+            None => Reply::Failed(Errno::ENOENT),
+            Some(HostVm {
+                completion: Completion::UserFence,
+                ..
+            }) => Reply::Failed(Errno::EINVAL),
+            Some(HostVm {
+                completion: Completion::Syncobj,
+                bind_queue,
+            }) => Reply::DefaultBindQueue {
+                queue: *bind_queue.get_or_insert(queue_id(BIND_QUEUE)),
+            },
         }
     }
 

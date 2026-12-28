@@ -9,7 +9,7 @@ use std::thread;
 
 use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
 use vhost::VhostBackend;
-use vhost::vhost_user::message::VhostUserMMap;
+use vhost::vhost_user::message::{VhostUserMMap, VhostUserMMapFlags};
 use vhost::vhost_user::{
     self, FrontendReqHandler, HandlerResult, VhostUserFrontend, VhostUserFrontendReqHandler,
 };
@@ -20,8 +20,15 @@ use super::driver::Driver;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Shmem {
-    Map { offset: u64, len: u64 },
-    Unmap { offset: u64, len: u64 },
+    Map {
+        offset: u64,
+        len: u64,
+        writable: bool,
+    },
+    Unmap {
+        offset: u64,
+        len: u64,
+    },
 }
 
 struct Messages {
@@ -66,7 +73,13 @@ impl BackendRequests {
 impl VhostUserFrontendReqHandler for Messages {
     fn shmem_map(&self, request: &VhostUserMMap, _: &dyn AsRawFd) -> HandlerResult<u64> {
         let (offset, len) = (request.shm_offset, request.len);
-        lock(&self.sent).send(Shmem::Map { offset, len }).unwrap();
+        let writable = request.flags == VhostUserMMapFlags::WRITABLE.bits();
+        let map = Shmem::Map {
+            offset,
+            len,
+            writable,
+        };
+        lock(&self.sent).send(map).unwrap();
         Ok(0)
     }
 

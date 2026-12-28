@@ -15,10 +15,13 @@
 //! a chain and of the sync entries are walked after the segment that contains them.
 
 mod bind;
+mod bits;
+mod fact;
 mod feature;
 mod field;
 mod name;
 mod partial;
+mod payload;
 #[cfg(test)]
 pub(crate) mod recorder;
 mod registry;
@@ -28,14 +31,18 @@ mod submit;
 mod visitor;
 
 pub use bind::{Backing, Binding, BoundObject, CallerMemory, CallerSpan, MemoryObject};
+pub use bits::{FlagWord, report_bits};
+pub use fact::{DeviceFact, FactObject, ObjectFact};
 pub use feature::Feature;
 pub use field::{Dir, Field, Link, Walk};
-pub use name::{Name, Residence, VmRef};
+pub use name::{NO_FILE, Name, Residence, VmRef};
 pub use partial::PartialVisitor;
-pub use registry::{Ioctl, Operation, Registry, WalkError};
+pub use payload::PayloadWalk;
+pub use registry::{ArgumentSize, Ioctl, Operation, Registry, UnacceptedLength, WalkError};
 pub use report::{Fit, Report};
 pub use rule::{LengthOverflow, Rule};
 pub use submit::{
-    Completion, DriverQueueState, Queue, RecordList, Signal, SubmittedWork, SyncUse, Syncs,
+    BindQueue, Completion, DriverQueueState, Queue, RecordList, Signal, SignalSyncs, SubmittedWork,
+    SyncArray, SyncUse, Syncs, WaitSyncs,
 };
 pub use visitor::Visitor;

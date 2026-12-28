@@ -665,3 +665,5 @@ fn invalid_huge_page_sizes_are_ignored() {
         Ok(odd_page.get())
     );
 }
+
+mod files;

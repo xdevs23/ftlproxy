@@ -7,17 +7,22 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use ftlproxy_host_driver::bind::{BindError, MemoryBindError};
-use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{Executed, ObjectId, SessionVm, Watch};
+use ftlproxy_wire::{Errno, SessionFile};
 use vm_memory::MmapRegion;
 
-use crate::{CallError, CallOutcome, Events, Executor, Session, io_error};
+use crate::{CallError, CallOutcome, Events, Executor, Session, SessionGroup, io_error};
 
 pub trait InProcessExecutor: Executor {
     /// # Errors
     ///
     /// Fails as [`Executor::open`] fails.
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno>;
+    fn open_in_process(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno>;
 }
 
 pub trait InProcessSession: Session + InProcess {}
@@ -56,6 +61,18 @@ pub trait InProcess {
     ///
     /// Fails with [`ObjectFileError`].
     fn object_file(&mut self, object: ObjectId) -> Result<ObjectFile, ObjectFileError>;
+
+    /// The host file of the session, for a shared mapping of its first `len` bytes, whose memory
+    /// the calls of the session prepared.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CallError::Lost`] once the session is lost, with the error of the host kernel
+    /// when it refuses the mapping, and by default with `ENODEV` for a session without a host file
+    /// of its own.
+    fn file_mapping(&mut self, _len: u64) -> Result<FileMapping, CallError> {
+        Err(CallError::Refused(Errno::ENODEV))
+    }
 }
 
 #[derive(Debug)]
@@ -72,6 +89,7 @@ pub struct BindCall<'a> {
     pub changes: Vec<MemoryChange>,
     pub args: &'a [u8],
     pub segments: &'a [u8],
+    pub max_return_segments: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +275,14 @@ pub struct ObjectFile {
     pub file: Arc<File>,
     pub offset: u64,
     pub len: u64,
+}
+
+/// The host file of a session, as a shared mapping of its first bytes finds it.
+#[derive(Clone, Debug)]
+pub struct FileMapping {
+    pub file: Arc<File>,
+    /// Whether the host kernel lets the mapping write.
+    pub writable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

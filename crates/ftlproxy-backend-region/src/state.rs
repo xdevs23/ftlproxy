@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -18,7 +17,7 @@ pub(crate) struct State {
     device_reset_generation: u64,
     free: FreeRanges,
     huge_page: Option<NonZeroU64>,
-    mappings: HashMap<SessionObject, Mapping>,
+    mappings: HashMap<Holder, Mapping>,
     retained: Vec<Retained>,
     sessions: HashMap<SessionId, SessionId>,
     table: Table,
@@ -26,6 +25,24 @@ pub(crate) struct State {
     removed: u64,
     retry_reservation: Option<RetryTicket>,
     next_retry_ticket: u64,
+}
+
+/// What a mapping of the region maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Holder {
+    /// A host object, which the guest maps again on its next fault once it gave the mapping up.
+    Object(SessionObject),
+    /// The host file of a session, from its start. It maps what the calls of the session prepared
+    /// on it, which the guest cannot map again once it gave the mapping up, so the region never
+    /// asks for its release. The host files of all sessions on a device share one inode, so its
+    /// source has no id to tell it apart.
+    File(SessionId),
+}
+
+impl From<SessionObject> for Holder {
+    fn from(object: SessionObject) -> Holder {
+        Holder::Object(object)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,9 +58,10 @@ pub(crate) struct Counts {
 pub(crate) struct Mapping {
     pub(crate) offset: u64,
     pub(crate) len: u64,
-    pub(crate) source: SourceId,
+    pub(crate) source: Option<SourceId>,
     phase: Phase,
     pub(crate) executor: SessionId,
+    writable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,16 +76,22 @@ pub(crate) enum Phase {
 struct Retained {
     offset: u64,
     len: u64,
-    source: SourceId,
+    source: Option<SourceId>,
 }
 
 pub(crate) enum MapStep {
-    RemoveAbandoned(SessionObject, Mapping),
-    Kept(u64),
+    RemoveAbandoned(Holder, Mapping),
+    Kept(Kept),
     Wait,
     StillMapped,
     MakeRoom,
     Claim(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kept {
+    Same { offset: u64, writable: bool },
+    OtherLength(u64),
 }
 
 pub(crate) enum RoomStep {
@@ -97,13 +121,31 @@ pub(crate) enum RefusedUnmap {
 }
 
 impl Mapping {
-    pub(crate) fn new(offset: u64, len: u64, source: SourceId, executor: SessionId) -> Mapping {
+    pub(crate) fn new(
+        offset: u64,
+        len: u64,
+        source: Option<SourceId>,
+        executor: SessionId,
+        writable: bool,
+    ) -> Mapping {
         Mapping {
             offset,
             len,
             source,
             phase: Phase::Sending,
             executor,
+            writable,
+        }
+    }
+
+    fn kept(&self, len: u64) -> Kept {
+        if self.len == len {
+            Kept::Same {
+                offset: self.offset,
+                writable: self.writable,
+            }
+        } else {
+            Kept::OtherLength(self.len)
         }
     }
 
@@ -227,12 +269,12 @@ impl State {
         self.sources().collect()
     }
 
-    pub(crate) fn abandoned_mapping(&self) -> Option<(SessionObject, Mapping)> {
+    pub(crate) fn abandoned_mapping(&self) -> Option<(Holder, Mapping)> {
         let mappings = self.mappings.iter();
         let abandoned =
             mappings.filter(|(_, mapping)| matches!(mapping.phase, Phase::Abandoned(_)));
-        let (&object, &mapping) = abandoned.min_by_key(|(object, _)| **object)?;
-        Some((object, mapping))
+        let (&holder, &mapping) = abandoned.min_by_key(|(holder, _)| **holder)?;
+        Some((holder, mapping))
     }
 
     pub(crate) fn any_changing(&self) -> bool {
@@ -249,34 +291,37 @@ impl State {
 
     pub(crate) fn next_map_step(
         &self,
-        object: SessionObject,
-        source: SourceId,
+        holder: Holder,
+        source: Option<SourceId>,
         len: u64,
         retry: Option<RetryTicket>,
     ) -> MapStep {
         if self.retry_reservation.is_some() && self.retry_reservation != retry {
-            return match self.mappings.get(&object) {
-                Some(mapping) if mapping.phase.mapped_by_guest() => MapStep::Kept(mapping.offset),
-                _ => MapStep::Wait,
-            };
+            return self.kept(holder, len).map_or(MapStep::Wait, MapStep::Kept);
         }
         if let Some((abandoned, mapping)) = self.abandoned_mapping() {
             return MapStep::RemoveAbandoned(abandoned, mapping);
         }
-        match self.mappings.get(&object) {
-            Some(mapping) if mapping.phase.mapped_by_guest() => {
-                return MapStep::Kept(mapping.offset);
-            }
-            Some(_) => return MapStep::Wait,
-            None => {}
+        if let Some(kept) = self.kept(holder, len) {
+            return MapStep::Kept(kept);
         }
-        if self.sources().any(|known| known == source) || self.table.contains(source) {
+        if self.mappings.contains_key(&holder) {
+            return MapStep::Wait;
+        }
+        if let Some(source) = source
+            && (self.sources().any(|known| known == source) || self.table.contains(source))
+        {
             return MapStep::StillMapped;
         }
         match self.fit(len) {
             Some(offset) => MapStep::Claim(offset),
             None => MapStep::MakeRoom,
         }
+    }
+
+    pub(crate) fn kept(&self, holder: Holder, len: u64) -> Option<Kept> {
+        let mapping = self.mappings.get(&holder)?;
+        mapping.phase.mapped_by_guest().then(|| mapping.kept(len))
     }
 
     fn fit(&self, len: u64) -> Option<u64> {
@@ -289,19 +334,16 @@ impl State {
         }
     }
 
-    pub(crate) fn claim(&mut self, object: SessionObject, mapping: Mapping) {
-        let Entry::Vacant(slot) = self.mappings.entry(object) else {
-            panic!("a new mapping is claimed only for an object without one");
-        };
+    pub(crate) fn claim(&mut self, holder: Holder, mapping: Mapping) {
         self.free.take(mapping.offset, mapping.len);
-        let _reached_later_by_its_object = slot.insert(mapping);
+        let earlier = self.mappings.insert(holder, mapping);
+        assert!(
+            earlier.is_none(),
+            "a new mapping is claimed only for a holder without one"
+        );
     }
 
-    pub(crate) fn complete(
-        &mut self,
-        object: SessionObject,
-        generation: u64,
-    ) -> Result<(), Cancelled> {
+    pub(crate) fn complete(&mut self, holder: Holder, generation: u64) -> Result<(), Cancelled> {
         let current = self.ensure_current(generation);
         let phase = if current.is_ok() {
             self.completed += 1;
@@ -313,7 +355,7 @@ impl State {
         };
         let ours = self
             .mappings
-            .get_mut(&object)
+            .get_mut(&holder)
             .expect("only the thread that sends a mapping takes it out");
         ours.phase = phase;
         current
@@ -324,8 +366,8 @@ impl State {
         if !self.mappings.values().all(complete) {
             return RoomStep::Wait;
         }
-        let ages = self.mappings.iter().filter_map(|(&object, mapping)| {
-            let Phase::Mapped { age } = mapping.phase else {
+        let ages = self.mappings.iter().filter_map(|(&holder, mapping)| {
+            let (Holder::Object(object), Phase::Mapped { age }) = (holder, mapping.phase) else {
                 return None;
             };
             Some((age, object, mapping.executor))
@@ -339,7 +381,7 @@ impl State {
     pub(crate) fn ask_release(&mut self, object: SessionObject) {
         let mapping = self
             .mappings
-            .get_mut(&object)
+            .get_mut(&Holder::Object(object))
             .expect("a release is asked for a mapping");
         let Phase::Mapped { .. } = mapping.phase else {
             panic!("only a complete mapping is asked to be given up");
@@ -348,7 +390,7 @@ impl State {
     }
 
     pub(crate) fn confirm_release(&mut self, object: SessionObject) -> ReleaseConfirmation {
-        match self.mappings.get_mut(&object) {
+        match self.mappings.get_mut(&Holder::Object(object)) {
             Some(mapping) if mapping.phase == Phase::Asked => {
                 mapping.phase = Phase::Abandoned(Reset::DeviceRunning);
                 ReleaseConfirmation::Abandoned {
@@ -364,8 +406,8 @@ impl State {
         }
     }
 
-    pub(crate) fn next_unmap_step(&self, object: SessionObject) -> UnmapStep {
-        let Some(&mapping) = self.mappings.get(&object) else {
+    pub(crate) fn next_unmap_step(&self, holder: Holder) -> UnmapStep {
+        let Some(&mapping) = self.mappings.get(&holder) else {
             return UnmapStep::Done;
         };
         match mapping.phase {
@@ -374,10 +416,10 @@ impl State {
         }
     }
 
-    pub(crate) fn start_removal(&mut self, object: SessionObject) {
+    pub(crate) fn start_removal(&mut self, holder: Holder) {
         let mapping = self
             .mappings
-            .get_mut(&object)
+            .get_mut(&holder)
             .expect("a removal starts for a mapping");
         mapping.phase = match mapping.phase {
             Phase::Mapped { .. } | Phase::Asked => Phase::Removing(Reset::DeviceRunning),
@@ -388,10 +430,10 @@ impl State {
         };
     }
 
-    pub(crate) fn cancel_removal(&mut self, object: SessionObject) {
+    pub(crate) fn cancel_removal(&mut self, holder: Holder) {
         let mapping = self
             .mappings
-            .get_mut(&object)
+            .get_mut(&holder)
             .expect("only the thread that removes a mapping takes it out");
         let Phase::Removing(reset) = mapping.phase else {
             panic!("only a removal that a thread sends is cancelled");
@@ -399,13 +441,16 @@ impl State {
         mapping.phase = Phase::Abandoned(reset);
     }
 
-    pub(crate) fn refuse_unmap(&mut self, object: SessionObject) -> RefusedUnmap {
+    pub(crate) fn refuse_unmap(&mut self, holder: Holder) -> RefusedUnmap {
         let mapping = self
             .mappings
-            .remove(&object)
+            .remove(&holder)
             .expect("only the thread that removes a mapping takes it out");
         let dropped_at_reset = mapping.phase == Phase::Removing(Reset::DeviceReset);
-        if dropped_at_reset && !self.table.contains(mapping.source) {
+        let in_table = mapping
+            .source
+            .is_some_and(|source| self.table.contains(source));
+        if dropped_at_reset && !in_table {
             self.free.release(mapping.offset, mapping.len);
             RefusedUnmap::RangeFreed
         } else {
@@ -418,10 +463,10 @@ impl State {
         }
     }
 
-    pub(crate) fn free_mapping(&mut self, object: SessionObject) {
+    pub(crate) fn free_mapping(&mut self, holder: Holder) {
         let mapping = self
             .mappings
-            .remove(&object)
+            .remove(&holder)
             .expect("only the thread that sends or removes a mapping takes it out");
         if matches!(mapping.phase, Phase::Removing(_)) {
             self.removed += 1;
@@ -430,8 +475,8 @@ impl State {
     }
 
     fn sources(&self) -> impl Iterator<Item = SourceId> {
-        let mapped = self.mappings.values().map(|mapping| mapping.source);
-        let retained = self.retained.iter().map(|retained| retained.source);
+        let mapped = self.mappings.values().filter_map(|mapping| mapping.source);
+        let retained = self.retained.iter().filter_map(|retained| retained.source);
         mapped.chain(retained)
     }
 
@@ -444,8 +489,10 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(crate) fn phase(&self, object: SessionObject) -> Option<Phase> {
-        self.mappings.get(&object).map(|mapping| mapping.phase)
+    pub(crate) fn phase(&self, holder: impl Into<Holder>) -> Option<Phase> {
+        self.mappings
+            .get(&holder.into())
+            .map(|mapping| mapping.phase)
     }
 
     #[cfg(test)]

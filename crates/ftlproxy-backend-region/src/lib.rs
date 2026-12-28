@@ -26,7 +26,7 @@ pub use frontend::Frontend;
 use guarded::Guarded;
 pub use reset::Reset;
 pub use session::{SessionIds, SessionRegion};
-use state::State;
+use state::{Holder, State};
 use table::source_of;
 
 pub trait Queues: Send {
@@ -113,11 +113,15 @@ impl Region {
             .change(|state| state.reset(generation, reset));
     }
 
-    fn log_step(&self, executor: SessionId, object: SessionObject, step: RegionStep) {
-        self.log.write(Event::Region {
-            session: executor.0,
-            object: object.object.get(),
-            step,
+    fn log_step(&self, executor: SessionId, holder: Holder, step: RegionStep) {
+        let session = executor.0;
+        self.log.write(match holder {
+            Holder::Object(object) => Event::Region {
+                session,
+                object: object.object.get(),
+                step,
+            },
+            Holder::File(_) => Event::FileRegion { session, step },
         });
     }
 }

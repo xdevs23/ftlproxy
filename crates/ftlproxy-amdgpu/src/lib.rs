@@ -9,8 +9,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use ftlproxy_core::character::{CharacterDevice, CharacterDevices, NoCharacterDevices};
 use ftlproxy_core::drm::GemClose;
-use ftlproxy_core::walk::{Completion, Feature, Ioctl, Operation, Registry, Rule, Visitor};
+use ftlproxy_core::walk::{
+    Completion, Feature, Ioctl, Operation, Registry, Rule, Visitor, report_bits,
+};
 use ftlproxy_core::{DrmName, EngineClass};
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
 use ftlproxy_uapi_amdgpu::{
@@ -125,6 +128,12 @@ impl DrmName for Amdgpu {
     const DRM_NAME: &'static str = DRIVER_NAME;
 }
 
+impl CharacterDevices for Amdgpu {
+    type Registry = NoCharacterDevices;
+
+    const CHARACTER_DEVICES: &'static [CharacterDevice<NoCharacterDevices>] = &[];
+}
+
 impl Registry for Amdgpu {
     fn ioctl<V: Visitor>(&self, nr: u32) -> Option<Ioctl<V>> {
         [
@@ -191,34 +200,8 @@ pub(crate) fn flags_u32<V: Visitor>(
     if *field & !known != 0 {
         return v.deny(&Refusal::UnknownFlag);
     }
-    report_bits_u32(v, *field, used)?;
+    report_bits(v, *field, used)?;
     v.scalar(field)
-}
-
-pub(crate) fn report_bits_u32<V: Visitor>(
-    v: &mut V,
-    mut rest: u32,
-    used: fn(u32) -> Use,
-) -> Result<(), V::Error> {
-    while rest != 0 {
-        let bit = rest.isolate_lowest_one();
-        v.uses(used(bit))?;
-        rest &= !bit;
-    }
-    Ok(())
-}
-
-pub(crate) fn report_bits_u64<V: Visitor>(
-    v: &mut V,
-    mut rest: u64,
-    used: fn(u64) -> Use,
-) -> Result<(), V::Error> {
-    while rest != 0 {
-        let bit = rest.isolate_lowest_one();
-        v.uses(used(bit))?;
-        rest &= !bit;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

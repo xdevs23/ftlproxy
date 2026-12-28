@@ -2,18 +2,24 @@
 
 use crate::message::tests::session_object;
 use crate::session;
-use crate::tests::{Limited, assert_same, fence, queue_watch, request_frame, watch};
+use crate::tests::{Limited, assert_same, created_vm, fence, queue_watch, request_frame, watch};
 use crate::{
-    CANCEL_WATCH_LEN, Call, DisplayToken, HEADER_LEN, HOLD_ACK_LEN, OBJECT_REQUEST_LEN,
-    OutOfMemory, Request, RequestId, SHARE_REQUEST_LEN, SessionId, ShareId, WireError, call_len,
+    CANCEL_WATCH_LEN, Call, DisplayToken, HEADER_LEN, HOLD_ACK_LEN, MAP_FILE_LEN,
+    OBJECT_REQUEST_LEN, OutOfMemory, Request, RequestId, SHARE_REQUEST_LEN, SessionFile, SessionId,
+    ShareId, UNMAP_FILE_LEN, WireError, call_len,
 };
 
 #[test]
 fn requests_survive_encoding() {
     let token = DisplayToken([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
-    let requests: [Request<&[u8]>; 21] = [
+    let requests: [Request<&[u8]>; 25] = [
         Request::Hello { version: 1 },
-        Request::OpenSession,
+        Request::OpenSession {
+            file: SessionFile::Render,
+        },
+        Request::OpenSession {
+            file: SessionFile::Character(1),
+        },
         Request::CloseSession {
             session: SessionId(3),
         },
@@ -36,6 +42,10 @@ fn requests_survive_encoding() {
         Request::WatchQueue {
             session: SessionId(3),
             watch: queue_watch(),
+        },
+        Request::WatchFile {
+            session: SessionId(3),
+            watch: session::WatchId(u32::MAX),
         },
         Request::CancelWatch {
             session: SessionId(3),
@@ -85,12 +95,38 @@ fn requests_survive_encoding() {
             session: SessionId(3),
             token,
         },
+        Request::DefaultBindQueue {
+            session: SessionId(3),
+            vm: session::SessionVm::OfFile,
+        },
+        Request::DefaultBindQueue {
+            session: SessionId(3),
+            vm: created_vm(u32::MAX),
+        },
     ];
     for (id, request) in requests.iter().enumerate() {
         let mut frame = request_frame(request, id as u64);
         let (decoded_id, decoded) = Request::decode(&mut frame).unwrap();
         assert_eq!(decoded_id, RequestId(id as u64));
         assert_same(decoded, request);
+    }
+}
+
+#[test]
+fn file_requests_survive_encoding() {
+    let session = SessionId(3);
+    let requests: [Request<&[u8]>; 2] = [
+        Request::MapFile {
+            session,
+            len: 1 << 33,
+        },
+        Request::UnmapFile { session },
+    ];
+    for request in requests {
+        let mut frame = request_frame(&request, 9);
+        let (id, decoded) = Request::decode(&mut frame).unwrap();
+        assert_eq!(id, RequestId(9));
+        assert_same(decoded, &request);
     }
 }
 
@@ -121,18 +157,40 @@ fn a_region_request_has_the_object_request_length() {
 }
 
 #[test]
+fn a_file_request_has_its_length() {
+    let session = SessionId(1);
+    let map = Request::<&[u8]>::MapFile { session, len: 4096 };
+    assert_eq!(request_frame(&map, 0).len(), MAP_FILE_LEN);
+    let unmap = Request::<&[u8]>::UnmapFile { session };
+    assert_eq!(request_frame(&unmap, 0).len(), UNMAP_FILE_LEN);
+}
+
+#[test]
+fn a_mapping_of_a_file_with_reserved_bytes_set_does_not_decode() {
+    let map = Request::<&[u8]>::MapFile {
+        session: SessionId(1),
+        len: 4096,
+    };
+    let mut frame = request_frame(&map, 0);
+    frame[HEADER_LEN + 4] = 1;
+    assert_eq!(Request::decode(&mut frame), Err(WireError::Malformed));
+}
+
+#[test]
 fn a_confirmation_of_a_hold_has_its_length() {
     let ack = Request::<&[u8]>::HoldAck(SessionId(1));
     assert_eq!(request_frame(&ack, 0).len(), HOLD_ACK_LEN);
 }
 
 #[test]
-fn a_cancel_of_a_watch_has_the_cancel_length() {
-    let cancel = Request::<&[u8]>::CancelWatch {
-        session: SessionId(1),
-        watch: session::WatchId(2),
-    };
-    assert_eq!(request_frame(&cancel, 0).len(), CANCEL_WATCH_LEN);
+fn a_watch_of_a_file_and_a_cancel_of_a_watch_have_the_cancel_length() {
+    let (session, watch) = (SessionId(1), session::WatchId(2));
+    for request in [
+        Request::<&[u8]>::WatchFile { session, watch },
+        Request::CancelWatch { session, watch },
+    ] {
+        assert_eq!(request_frame(&request, 0).len(), CANCEL_WATCH_LEN);
+    }
 }
 
 #[test]

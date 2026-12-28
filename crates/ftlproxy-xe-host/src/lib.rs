@@ -12,7 +12,9 @@ use ftlproxy_host_driver::bind::{
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure};
 use ftlproxy_host_driver::region::RegionSizeError;
 use ftlproxy_host_driver::sweep::{JsonPointer, Recorded, SweepReport};
-use ftlproxy_host_driver::{HostDriver, Node, SessionCall, UserFenceWait, call};
+use ftlproxy_host_driver::{
+    FileCall, HostDriver, Node, SessionCall, UserFenceWait, call, on_render,
+};
 use ftlproxy_log::{CountedClass, CountedEngine};
 use ftlproxy_uapi_xe::{DRM_IOCTL_XE_GEM_MMAP_OFFSET, DrmXeGemMmapOffset};
 use ftlproxy_wire::Errno;
@@ -98,9 +100,9 @@ impl HostDriver for XeHost {
 
     fn shared_region_size(
         &self,
-        call: &mut SessionCall<'_>,
+        query: &mut FileCall<'_>,
     ) -> Result<Option<NonZeroU64>, RegionSizeError> {
-        region::shared_region_size(call)
+        region::shared_region_size(&mut on_render(query))
     }
 
     fn queue_banned(&self, node: &dyn Node, handle: u32) -> Result<bool, Errno> {
@@ -126,7 +128,7 @@ impl GuestBindRewrite for XeHost {
 }
 
 impl SweepReport for XeHost {
-    fn report_sweep(&self, calls: &[Recorded]) -> Value {
+    fn report_sweep(&self, calls: &[Recorded]) -> Result<Value, serde_json::Error> {
         sweep::report::report(calls)
     }
 

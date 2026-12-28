@@ -7,7 +7,7 @@ use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_wire::session::{ObjectId, QueueId, SessionVm, VmId};
 use ftlproxy_wire::{Errno, SessionId};
-use ftlproxy_xe::nr::{GEM_CREATE, VM_CREATE};
+use ftlproxy_xe::nr::{GEM_CREATE, VM_BIND, VM_CREATE};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use self::file::GuestFile;
@@ -20,6 +20,7 @@ mod execs;
 mod file;
 mod file_vm;
 mod host;
+mod named_files;
 mod shares;
 mod userptr;
 
@@ -98,8 +99,7 @@ impl Setup {
             nr,
             args,
         );
-        file.held.clear();
-        file.mapped.clear();
+        file.end_call();
         result
     }
 
@@ -127,6 +127,14 @@ impl Setup {
 
     fn vm(&mut self, flags: u32) -> u32 {
         self.vm_of(Caller::Creator, flags)
+    }
+
+    fn vm_after_a_default_bind(&mut self) -> u32 {
+        let handle = self.create(0x1000);
+        let vm = self.vm(0);
+        let mut first = bind(vm, bind_op(handle, 0, 0x1000), 0);
+        self.forward(VM_BIND, &mut first).unwrap();
+        vm
     }
 
     fn vm_of(&mut self, caller: Caller, flags: u32) -> u32 {

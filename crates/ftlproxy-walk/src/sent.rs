@@ -14,11 +14,11 @@ use crate::{walk_each, walk_each_record};
 pub trait SentSegments<'a>: Visitor {
     /// # Errors
     ///
-    /// Fails with the error of the visitor when the call does not have a segment left.
+    /// Fails with the error that the visitor returns when the call does not have a segment left.
     fn next_segment(&mut self) -> Result<&'a mut [u8], Self::Error>;
 
-    /// The error of the visitor for a segment that is not a whole number of the structs of its
-    /// array.
+    /// The error that the visitor returns for a segment that is not a whole number of the structs
+    /// of its array.
     fn not_structs() -> Self::Error;
 }
 

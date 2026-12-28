@@ -8,7 +8,7 @@ use core::num::TryFromIntError;
 
 use ftlproxy_core::EngineClass;
 use ftlproxy_core::walk::{
-    Completion, Dir, DriverQueueState, Link, Name, SubmittedWork, Visitor, VmRef, Walk,
+    Completion, Dir, DriverQueueState, Link, Name, SubmittedWork, SyncArray, Visitor, VmRef, Walk,
 };
 use ftlproxy_uapi_xe::{
     DRM_XE_ENGINE_CLASS_COMPUTE, DRM_XE_ENGINE_CLASS_COPY, DRM_XE_ENGINE_CLASS_RENDER,
@@ -191,7 +191,13 @@ impl Walk for Exec {
         if s.num_syncs > DRM_XE_MAX_SYNCS {
             return v.deny(&Refusal::TooManySyncs);
         }
-        v.syncs::<Sync>(&mut s.syncs, &mut s.num_syncs, exec)?;
+        v.syncs::<Sync>(
+            SyncArray {
+                ptr: &mut s.syncs,
+                count: &mut s.num_syncs,
+            },
+            exec,
+        )?;
         if s.num_batch_buffer > 1 {
             let len = u32::from(s.num_batch_buffer).saturating_mul(8);
             v.blob(&mut s.address, len, Dir::In)?;

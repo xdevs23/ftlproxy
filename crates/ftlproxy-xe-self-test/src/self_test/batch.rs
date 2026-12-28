@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use ftlproxy_core::walk::{Signal, Syncs};
+use ftlproxy_core::walk::Signal;
 use ftlproxy_executor::io_error;
 use ftlproxy_uapi::narrow_u32;
 use ftlproxy_uapi_xe::{DRM_IOCTL_XE_EXEC, DrmXeExec};
@@ -135,7 +135,8 @@ impl SelfTest<'_> {
             num_batch_buffer: 1,
             ..Default::default()
         };
-        let fence = user_fence.map(|addr| Sync::signal(Signal::UserFence { addr, value: DONE }));
+        let fence =
+            user_fence.map(|addr| Sync::signal_entry(Signal::UserFence { addr, value: DONE }));
         let syncs: Vec<&[u8]> = fence.iter().map(IntoBytes::as_bytes).collect();
         let called = self.call(DRM_IOCTL_XE_EXEC, &exec, &syncs)?;
         let fence = called.fence.ok_or(StepFailure::ExecWithoutPoint)?;

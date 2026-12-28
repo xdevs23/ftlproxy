@@ -29,6 +29,8 @@ pub enum RegionSizeError {
     NotRun,
     Failed(Errno),
     Malformed,
+    /// The driver lists the devices it drives without the device of the session.
+    Unlisted,
 }
 
 impl fmt::Display for RegionSizeError {
@@ -42,6 +44,9 @@ impl fmt::Display for RegionSizeError {
                 write!(f, "the query of the memory failed: {errno:?}")
             }
             RegionSizeError::Malformed => f.write_str("the reply of the query does not parse"),
+            RegionSizeError::Unlisted => {
+                f.write_str("the driver lists its devices without the device of the session")
+            }
         }
     }
 }

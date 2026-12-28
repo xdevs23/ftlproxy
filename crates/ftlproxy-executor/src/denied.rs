@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use ftlproxy_core::policy::UseDenied;
-use ftlproxy_core::walk::{Feature, Rule, WalkError};
+use ftlproxy_core::walk::{Feature, Rule, UnacceptedLength, WalkError};
 use ftlproxy_log::{Cause, Event};
 use ftlproxy_wire::Errno;
 
@@ -25,7 +25,7 @@ impl Denied {
             Denied::Walk(WalkError::Visitor(rule)) => rule.errno(),
             Denied::Use(denied) => denied.errno(),
             Denied::Unregistered(_)
-            | Denied::Walk(WalkError::Size { .. })
+            | Denied::Walk(WalkError::Length(_) | WalkError::Size { .. })
             | Denied::MustBeZero
             | Denied::Reserved
             | Denied::Segments => Errno::EINVAL,
@@ -55,8 +55,20 @@ impl fmt::Display for Denied {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Denied::Unregistered(nr) => write!(f, "ioctl {nr:#x} is not registered"),
-            Denied::Walk(WalkError::Size { expected, got }) => {
-                write!(f, "{got} argument bytes for a struct of {expected}")
+            Denied::Walk(WalkError::Length(UnacceptedLength { min, max, got })) if min == max => {
+                write!(f, "{got} argument bytes for an ioctl that accepts {min}")
+            }
+            Denied::Walk(WalkError::Length(UnacceptedLength { min, max, got })) => {
+                write!(
+                    f,
+                    "{got} argument bytes for an ioctl that accepts {min} to {max}"
+                )
+            }
+            Denied::Walk(WalkError::Size { struct_size, got }) => {
+                write!(
+                    f,
+                    "{got} argument bytes for a struct of {struct_size} bytes"
+                )
             }
             Denied::Walk(WalkError::Visitor(rule)) => {
                 write!(f, "the call breaks the rule {rule:?}")

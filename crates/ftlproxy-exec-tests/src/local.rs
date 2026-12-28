@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
-use ftlproxy_exec_local::{Exports, SessionTables};
+use ftlproxy_exec_local::{Exports, GroupFiles, SessionTables};
 use ftlproxy_executor::{CallError, Session};
 use ftlproxy_host_driver::page_size;
 use ftlproxy_uapi_xe::*;
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::segment;
-use ftlproxy_wire::session::{Fence, QueueId, SessionEvent};
+use ftlproxy_wire::session::{Fence, QueueId, SessionEvent, SessionVm, VmId};
 use ftlproxy_wire::{Errno, SessionId};
 use ftlproxy_xe::nr::EXEC;
 use zerocopy::{FromBytes, IntoBytes};
@@ -23,6 +23,7 @@ mod copier;
 mod device_query;
 mod display_timelines;
 mod file_vm;
+mod file_watches;
 mod ids;
 mod in_process;
 mod objects;
@@ -67,8 +68,11 @@ fn session_sharing_exports(
         SessionTables {
             exports,
             timelines: Arc::default(),
+            character_files: GroupFiles::default(),
+            gpu: None,
         },
-    );
+    )
+    .unwrap();
     (session, events)
 }
 
@@ -161,6 +165,22 @@ fn create_queue(session: &mut LocalSession, vm: u32) -> u32 {
     call(session, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &create, &segments)
         .unwrap()
         .exec_queue_id
+}
+
+fn created_vm(vm: u32) -> SessionVm {
+    SessionVm::Created(VmId::new(vm).unwrap())
+}
+
+fn default_bind_queue(session: &mut impl Session, vm: SessionVm) -> Result<u32, Errno> {
+    let queue = session.default_bind_queue(vm);
+    queue.map(QueueId::get).map_err(|error| error.errno())
+}
+
+fn create_vm_with_bind_queue(session: &mut LocalSession) -> u32 {
+    let vm = create_vm(session, 0);
+    let bind_queue = default_bind_queue(session, created_vm(vm));
+    assert!(bind_queue.is_ok(), "{bind_queue:?}");
+    vm
 }
 
 fn fence(queue: u32, point: u64) -> Fence {

@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
-use ftlproxy_executor::{CallError, Events, Executor, Session, discard_events};
+use ftlproxy_executor::{CallError, Events, Executor, Session, SessionGroup, discard_events};
 use ftlproxy_log::{Event, Log, LogFile, Record};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_wire::session::SessionOpen;
@@ -18,8 +18,8 @@ use ftlproxy_wire::session::{
     SessionRequest, Watch, WatchId,
 };
 use ftlproxy_wire::{
-    Called, ClientToken, DeviceIdentity, DrmVersion, Errno, Health, PciConfigHeader, Reply,
-    RequestId, SessionId,
+    Called, CharacterMinors, ClientToken, DeviceIdentity, DrmVersion, Errno, Health,
+    PciConfigHeader, Reply, RequestId, SessionFile, SessionId,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Builder;
@@ -51,12 +51,14 @@ fn identity() -> DeviceIdentity<Vec<u8>> {
             date: b"0".to_vec(),
             desc: b"A stand-in for a device".to_vec(),
         },
+        character_minors: CharacterMinors::from_minors([]),
     }
 }
 
 #[derive(Default)]
 pub(crate) struct StandInExecutor {
     opened: AtomicU32,
+    files: Arc<Mutex<Vec<(SessionGroup, SessionFile)>>>,
     identified: Arc<Mutex<u32>>,
     dropped: Arc<AtomicBool>,
     exports: Arc<AtomicU32>,
@@ -86,7 +88,13 @@ impl Executor for StandInExecutor {
         Ok(identity())
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        lock(&self.files).push((group, file));
         Ok(Box::new(StandInSession {
             id: SessionId(self.opened.fetch_add(1, Ordering::Relaxed) + 1),
             events,
@@ -172,7 +180,6 @@ impl Session for StandInSession {
                     called,
                     fence: None,
                     banned_queue: None,
-                    bind_queue: None,
                 }))
             }
             SessionRequest::Write(changes) => {
@@ -296,7 +303,13 @@ fn the_remote_executor_runs_calls_on_the_host_service() {
         let status = remote.status().unwrap();
         assert_eq!((status.version, status.health), (7, Health::Ok));
 
-        let mut session = remote.open(discard_events()).unwrap();
+        let mut session = remote
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         assert_eq!(open_sessions(&remote), 1);
         let (args, segments) = ([1, 2], [3, 4, 5]);
         let echoed = Executed {
@@ -306,7 +319,6 @@ fn the_remote_executor_runs_calls_on_the_host_service() {
             },
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         };
         assert_eq!(session.call(ECHOED, &args, &segments).unwrap(), echoed);
         assert!(matches!(
@@ -347,7 +359,13 @@ fn a_remote_session_is_closed_on_the_host_service_once_it_dropped() {
     let dropped = executor.dropped.clone();
     with_host_service(executor, |address| {
         let remote = Remote::connect(address).unwrap();
-        let session = remote.open(discard_events()).unwrap();
+        let session = remote
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         assert_eq!(open_sessions(&remote), 1);
         assert!(!dropped.load(Ordering::SeqCst));
         drop(session);
@@ -362,7 +380,9 @@ fn object_requests_and_their_events_cross_the_session_stream() {
         let remote = Remote::connect(address).unwrap();
         let (sender, events) = mpsc::channel();
         let sent: Events = Arc::new(move |event| sender.send(event).unwrap());
-        let mut session = remote.open(sent).unwrap();
+        let mut session = remote
+            .open(SessionGroup::distinct(), sent, SessionFile::Render)
+            .unwrap();
         let mut changes = ChangeList::<Vec<u8>>::new();
         changes.push(OBJECT, 8, &[1, 2, 3]).unwrap();
         let write = SessionRequest::Write(changes.shared());
@@ -415,7 +435,9 @@ fn a_handler_of_events_may_run_requests_of_its_session() {
                 .send(session.run(SessionRequest::Read(read)))
                 .unwrap();
         });
-        let session = remote.open(sink).unwrap();
+        let session = remote
+            .open(SessionGroup::distinct(), sink, SessionFile::Render)
+            .unwrap();
         let mut held = lock(&shared);
         let session = held.insert(session);
         assert_eq!(
@@ -444,7 +466,9 @@ fn a_handler_of_events_may_drop_its_session() {
             drop(lock(&handed).recv().unwrap());
             closing.send(()).unwrap();
         });
-        let mut session = remote.open(handler).unwrap();
+        let mut session = remote
+            .open(SessionGroup::distinct(), handler, SessionFile::Render)
+            .unwrap();
         assert_eq!(
             session.run(SessionRequest::Watch(watch(1))).unwrap(),
             SessionReply::Done
@@ -460,8 +484,20 @@ fn a_handler_of_events_may_drop_its_session() {
 fn a_session_that_breaks_is_lost_alone() {
     let events = log_of_host_service(StandInExecutor::default(), |address| {
         let remote = Remote::connect(address).unwrap();
-        let mut broken = remote.open(discard_events()).unwrap();
-        let mut other = remote.open(discard_events()).unwrap();
+        let mut broken = remote
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
+        let mut other = remote
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         assert!(matches!(
             broken.call(BREAKS, NO_ARGS, NO_SEGMENTS),
             Err(CallError::Lost)
@@ -474,7 +510,15 @@ fn a_session_that_breaks_is_lost_alone() {
             "a lost session stays lost"
         );
         assert!(other.call(ECHOED, NO_ARGS, NO_SEGMENTS).is_ok());
-        assert!(remote.open(discard_events()).is_ok());
+        assert!(
+            remote
+                .open(
+                    SessionGroup::distinct(),
+                    discard_events(),
+                    SessionFile::Render
+                )
+                .is_ok()
+        );
     });
     assert!(
         events
@@ -489,17 +533,33 @@ fn a_client_alone_imports_and_releases_the_exports_of_its_sessions() {
         let exporter = Remote::connect(address.clone()).unwrap();
         let other = Remote::connect(address).unwrap();
         let export = exporter
-            .open(discard_events())
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
             .unwrap()
             .export(OBJECT)
             .unwrap();
-        let mut stranger = other.open(discard_events()).unwrap();
+        let mut stranger = other
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         assert!(matches!(
             stranger.import(export),
             Err(CallError::Refused(Errno::ENOENT))
         ));
         assert_eq!(other.release_export(export), Err(Errno::ENOENT));
-        let mut importer = exporter.open(discard_events()).unwrap();
+        let mut importer = exporter
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         assert_eq!(importer.import(export).unwrap(), OBJECT);
         assert_eq!(exporter.release_export(export), Ok(()));
         assert!(matches!(
@@ -516,7 +576,13 @@ fn the_exports_of_a_client_are_released_before_its_control_stream_closes() {
     let released = executor.releases();
     with_host_service(executor, |address| {
         let client = Remote::connect(address).unwrap();
-        let mut session = client.open(discard_events()).unwrap();
+        let mut session = client
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render,
+            )
+            .unwrap();
         let exports = [
             session.export(OBJECT).unwrap(),
             session.export(OBJECT).unwrap(),
@@ -532,11 +598,50 @@ fn the_exports_of_a_client_are_released_before_its_control_stream_closes() {
 }
 
 #[test]
+fn a_remote_session_opens_on_the_host_file_that_it_names() {
+    let executor = StandInExecutor::default();
+    let files = executor.files.clone();
+    let named = [SessionFile::Character(2), SessionFile::Render];
+    with_host_service(executor, |address| {
+        let remote = Remote::connect(address).unwrap();
+        for file in named {
+            assert!(
+                remote
+                    .open(SessionGroup::distinct(), discard_events(), file)
+                    .is_ok()
+            );
+        }
+    });
+    let opened: Vec<SessionFile> = lock(&files).iter().map(|&(_, file)| file).collect();
+    assert_eq!(opened, named);
+}
+
+#[test]
+fn the_sessions_of_one_client_form_a_group_apart_from_those_of_another() {
+    let executor = StandInExecutor::default();
+    let files = executor.files.clone();
+    with_host_service(executor, |address| {
+        let clients = [Remote::connect(address.clone()), Remote::connect(address)];
+        for client in clients.map(Result::unwrap) {
+            for file in [SessionFile::Render, SessionFile::Character(0)] {
+                let opened = client.open(SessionGroup::distinct(), discard_events(), file);
+                assert!(opened.is_ok());
+            }
+        }
+    });
+    let groups: Vec<SessionGroup> = lock(&files).iter().map(|&(group, _)| group).collect();
+    assert_eq!(groups[0], groups[1], "one client");
+    assert_eq!(groups[2], groups[3], "one client");
+    assert_ne!(groups[0], groups[2], "two clients");
+}
+
+#[test]
 fn a_session_stream_needs_the_token_of_an_open_control_stream() {
     with_host_service(StandInExecutor::default(), |address| {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let open = SessionOpen {
             client: ClientToken(0),
+            file: SessionFile::Render,
         };
         let id = RequestId(1);
         let mut frame = runtime.block_on(async {

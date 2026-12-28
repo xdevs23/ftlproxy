@@ -29,6 +29,8 @@ impl Event {
             | Event::CopierOff { .. }
             | Event::MemoryBound { .. }
             | Event::MemoryUnbound { .. }
+            | Event::FileMapping { .. }
+            | Event::FileRegion { .. }
             | Event::SessionClosed { .. }
             | Event::ExportReleased { .. }
             | Event::DisplayRedeemed { .. }

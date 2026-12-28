@@ -9,10 +9,14 @@ use core::ptr;
 use std::vec::Vec;
 
 use ftlproxy_uapi::drm::DRM_IOCTL_GEM_CLOSE;
-use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::{ObjectId, QueueId};
+use ftlproxy_wire::{Errno, SessionFile};
 
 use crate::DrmName;
+use crate::character::{
+    CharacterDevice, CharacterDevices, CharacterNode, FileRegistry, Memory, Minor,
+    NoCharacterDevices, VendorFile,
+};
 use crate::driver::{Condition, Create, Driver, DriverState, GuestServices, Rewrite};
 use crate::rewrite::ClockId;
 use crate::walk::{Completion, Ioctl, Operation, Registry, Visitor};
@@ -28,18 +32,54 @@ impl DrmName for Fake<2> {
     const DRM_NAME: &'static str = "alphabet";
 }
 
+impl CharacterDevices for Fake<1> {
+    type Registry = NoCharacterDevices;
+
+    const CHARACTER_DEVICES: &'static [CharacterDevice<NoCharacterDevices>] = &[];
+}
+
+const CONTROL: CharacterNode = CharacterNode {
+    name: c"alphactl",
+    major: 240,
+    minor: Minor::Fixed(7),
+    mode: 0o666,
+    maps: Memory::System,
+};
+
+impl CharacterDevices for Fake<2> {
+    type Registry = Fake<3>;
+
+    const CHARACTER_DEVICES: &'static [CharacterDevice<Fake<3>>] = &[CharacterDevice {
+        node: CONTROL,
+        registry: Fake,
+    }];
+}
+
 registered_vendors!(Vendor(Registered) {
     First(Fake<1>),
     Second(Fake<2>),
 });
 
 mod without_vendors {
+    use crate::character::FileRegistry;
+
     registered_vendors!(Vendor(Registered) {});
 
     #[test]
     fn no_name_chooses_a_vendor_when_none_is_registered() {
         assert_eq!(Vendor::listed().count(), 0);
         assert!(Vendor::from_drm_name(b"alpha").is_none());
+    }
+
+    #[test]
+    fn no_vendor_has_files_when_none_is_registered() {
+        let files = Vendor::listed().filter_map(|vendor| {
+            let nodes = vendor.character_nodes().count();
+            vendor
+                .on(super::SessionFile::Render)
+                .map(|render| (render.file(), nodes))
+        });
+        assert_eq!(files.count(), 0);
     }
 }
 
@@ -69,9 +109,10 @@ fn recorded() -> Vec<Call> {
 
 static REWRITE: Rewrite = Rewrite::SystemMemory(|_, _| Ok(()));
 
-const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; 2] = [
+const COMMANDS: [Option<ftlproxy_uapi::Ioctl>; 3] = [
     Some(ftlproxy_uapi::Ioctl::new(DRM_IOCTL_GEM_CLOSE, c"ONE")),
     Some(ftlproxy_uapi::Ioctl::new(DRM_IOCTL_GEM_CLOSE, c"TWO")),
+    Some(ftlproxy_uapi::Ioctl::new(DRM_IOCTL_GEM_CLOSE, c"THREE")),
 ];
 
 impl<const ID: u8> Registry for Fake<ID> {
@@ -173,11 +214,22 @@ impl<const ID: u8> Driver for Fake<ID> {
     }
 }
 
-fn vendors() -> [(u8, Vendor); 2] {
-    [
-        (1, Vendor(Registered::First(Fake))),
-        (2, Vendor(Registered::Second(Fake))),
-    ]
+fn first() -> Vendor {
+    Vendor(Registered::First(VendorFile::render(Fake)))
+}
+
+fn second() -> Vendor {
+    Vendor(Registered::Second(VendorFile::render(Fake)))
+}
+
+fn second_control() -> Vendor {
+    second().on(SessionFile::Character(0)).unwrap()
+}
+
+/// Each fake with the registry that serves it: the render nodes of both vendors, and the character
+/// device of the second, which the fake 3 serves.
+fn vendors() -> [(u8, Vendor); 3] {
+    [(1, first()), (2, second()), (3, second_control())]
 }
 
 #[test]
@@ -211,8 +263,9 @@ fn a_name_that_is_not_exactly_one_of_the_names_chooses_no_vendor() {
 
 #[test]
 fn a_vendor_reports_the_name_of_its_driver() {
-    assert_eq!(Vendor(Registered::First(Fake)).drm_name(), "alpha");
-    assert_eq!(Vendor(Registered::Second(Fake)).drm_name(), "alphabet");
+    assert_eq!(first().drm_name(), "alpha");
+    assert_eq!(second().drm_name(), "alphabet");
+    assert_eq!(second_control().drm_name(), "alphabet");
 }
 
 #[test]
@@ -314,4 +367,25 @@ fn the_driver_passes_the_creation_of_a_memory_object_to_its_vendor() {
         assert_eq!(created, [u32::from(fake)]);
         assert_eq!(recorded(), [Call::CreateMemoryObject { fake, size: 4096 }]);
     }
+}
+
+#[test]
+fn a_vendor_has_the_files_of_its_character_devices_besides_its_render_node() {
+    assert_eq!(second().file(), SessionFile::Render);
+    assert_eq!(second_control().file(), SessionFile::Character(0));
+    assert_eq!(
+        second_control()
+            .on(SessionFile::Render)
+            .map(|render| render.file()),
+        Some(SessionFile::Render)
+    );
+    assert!(second().on(SessionFile::Character(1)).is_none());
+    assert!(first().on(SessionFile::Character(0)).is_none());
+}
+
+#[test]
+fn a_vendor_lists_the_nodes_of_its_character_devices() {
+    assert_eq!(first().character_nodes().count(), 0);
+    let nodes: Vec<_> = second_control().character_nodes().collect();
+    assert_eq!(nodes, [(0, CONTROL)]);
 }

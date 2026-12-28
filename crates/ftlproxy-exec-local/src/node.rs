@@ -115,7 +115,7 @@ impl WakeSignal {
         Ok(WakeSignal(()))
     }
 
-    fn interrupt(self, thread: RawPthread) -> Result<(), Errno> {
+    pub(crate) fn interrupt(self, thread: RawPthread) -> Result<(), Errno> {
         let WakeSignal(()) = self;
         let thread = thread as libc::pthread_t;
         // SAFETY: the thread is not joined yet, so its id is valid.

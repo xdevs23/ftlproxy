@@ -6,16 +6,16 @@ use std::error::Error;
 use std::os::fd::OwnedFd;
 use std::os::unix::thread::RawPthread;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{fmt, io};
 
-use ftlproxy_host_driver::wire_errno_from_raw;
+use ftlproxy_host_driver::wire_errno_from_io;
 use ftlproxy_log::Cause;
 use ftlproxy_wire::session::{
-    ChangeList, Executed, ExportId, Fence, ObjectId, QueueWatch, Range, RangeList, SessionEvent,
-    SessionReply, SessionRequest, TimelineId, Watch, WatchId,
+    ChangeList, Executed, ExportId, Fence, ObjectId, QueueId, QueueWatch, Range, RangeList,
+    SessionEvent, SessionReply, SessionRequest, SessionVm, TimelineId, Watch, WatchId,
 };
-use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId};
+use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionFile, SessionId, max_called_segments};
 
 mod denied;
 mod in_process;
@@ -25,8 +25,9 @@ mod tests;
 pub use denied::{Denied, DeniedUse};
 
 pub use in_process::{
-    BindCall, GpuAccess, InProcess, InProcessExecutor, InProcessSession, MemoryBind, MemoryChange,
-    MemoryError, MemoryRun, MemoryWatch, ObjectFile, ObjectFileError, RunFault, whole_pages,
+    BindCall, FileMapping, GpuAccess, InProcess, InProcessExecutor, InProcessSession, MemoryBind,
+    MemoryChange, MemoryError, MemoryRun, MemoryWatch, ObjectFile, ObjectFileError, RunFault,
+    whole_pages,
 };
 
 pub const TRANSFER_LEN: usize = 16 << 20;
@@ -58,10 +59,19 @@ pub trait Executor: Send + Sync {
     /// Fails when the device cannot be queried.
     fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno>;
 
+    /// Opens a session of the group `group` on the host file `file` of the device. A call of the
+    /// session names the files of the sessions of its group alone.
+    ///
     /// # Errors
     ///
-    /// Fails when the executor cannot open a session, such as for a device that is gone.
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno>;
+    /// Fails when the executor cannot open a session, such as for a device that is gone, or with
+    /// `ENODEV` for a file that the device does not have.
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno>;
 
     fn health(&self) -> Health;
 
@@ -90,8 +100,13 @@ impl<E: Executor + ?Sized> Executor for Box<E> {
         (**self).identity()
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        (**self).open(events)
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        (**self).open(group, events, file)
     }
 
     fn health(&self) -> Health {
@@ -120,8 +135,13 @@ impl<E: Executor + ?Sized> Executor for Arc<E> {
         (**self).identity()
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        (**self).open(events)
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        (**self).open(group, events, file)
     }
 
     fn health(&self) -> Health {
@@ -146,12 +166,31 @@ impl<E: Executor + ?Sized> Executor for Arc<E> {
 }
 
 impl<E: InProcessExecutor + ?Sized> InProcessExecutor for Box<E> {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
-        (**self).open_in_process(events)
+    fn open_in_process(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
+        (**self).open_in_process(group, events, file)
     }
 }
 
 pub type Events = Arc<dyn Fn(SessionEvent) + Send + Sync>;
+
+/// A group of sessions of an executor, such as the sessions of one client, whose calls name the
+/// files of one another and of no session outside the group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SessionGroup(u64);
+
+impl SessionGroup {
+    /// A group that differs from every other group of the process.
+    #[must_use]
+    pub fn distinct() -> SessionGroup {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        SessionGroup(LAST.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[must_use]
 pub fn discard_events() -> Events {
@@ -317,7 +356,26 @@ pub trait Session: Send {
         args: &[u8],
         segments: &[u8],
     ) -> Result<Executed<Vec<u8>>, CallError> {
-        match self.run(SessionRequest::Call { nr, args, segments })? {
+        let max_return_segments = max_called_segments(args.len()).ok_or(Errno::EINVAL)?;
+        self.call_bounded(nr, args, segments, max_return_segments)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn call_bounded(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+        max_return_segments: u32,
+    ) -> Result<Executed<Vec<u8>>, CallError> {
+        match self.run(SessionRequest::Call {
+            nr,
+            args,
+            segments,
+            max_return_segments,
+        })? {
             SessionReply::Executed(executed) => Ok(executed),
             _ => Err(unexpected()),
         }
@@ -332,7 +390,26 @@ pub trait Session: Send {
         args: &[u8],
         segments: &[u8],
     ) -> Result<CallOutcome, CallError> {
-        Ok(CallOutcome::Ready(self.call(nr, args, segments)?))
+        let max_return_segments = max_called_segments(args.len()).ok_or(Errno::EINVAL)?;
+        self.call_deferred_bounded(nr, args, segments, max_return_segments)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn call_deferred_bounded(
+        &mut self,
+        nr: u32,
+        args: &[u8],
+        segments: &[u8],
+        max_return_segments: u32,
+    ) -> Result<CallOutcome, CallError> {
+        Ok(CallOutcome::Ready(self.call_bounded(
+            nr,
+            args,
+            segments,
+            max_return_segments,
+        )?))
     }
 
     /// # Errors
@@ -374,6 +451,13 @@ pub trait Session: Send {
     /// Fails as [`Session::run`] fails.
     fn watch_queue(&mut self, watch: QueueWatch) -> Result<(), CallError> {
         done(&self.run(SessionRequest::WatchQueue(watch))?)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn watch_file(&mut self, watch: WatchId) -> Result<(), CallError> {
+        done(&self.run(SessionRequest::WatchFile(watch))?)
     }
 
     /// # Errors
@@ -434,6 +518,16 @@ pub trait Session: Send {
     /// Fails as [`Session::run`] fails.
     fn watch_timeline(&mut self, timeline: TimelineId, point: u64) -> Result<(), CallError> {
         done(&self.run(SessionRequest::WatchTimeline { timeline, point })?)
+    }
+
+    /// # Errors
+    ///
+    /// Fails as [`Session::run`] fails.
+    fn default_bind_queue(&mut self, vm: SessionVm) -> Result<QueueId, CallError> {
+        match self.run(SessionRequest::DefaultBindQueue(vm))? {
+            SessionReply::DefaultBindQueue(queue) => Ok(queue),
+            _ => Err(unexpected()),
+        }
     }
 
     /// Waits for any in-flight asynchronous binds with retained guest-memory mappings to complete.
@@ -522,7 +616,7 @@ impl From<CallError> for Cause {
 
 #[must_use]
 pub fn errno(error: &io::Error) -> Errno {
-    error.raw_os_error().map_or(Errno::EIO, wire_errno_from_raw)
+    wire_errno_from_io(error)
 }
 
 #[must_use]

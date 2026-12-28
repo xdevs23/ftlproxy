@@ -12,7 +12,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::parameter::Parameters;
 use crate::pattern::FillError;
 use crate::value::ValueNotFound;
-use crate::{Action, Argument, DriverIoctlsError, DrmIoctls, Identity, Pattern, Run, Values};
+use crate::{
+    Action, Argument, CallerSizedIoctl, DriverIoctlsError, DrmIoctls, Identity, Pattern, Run,
+    Values,
+};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -93,10 +96,12 @@ impl Plan {
             Expected::Call { nr, .. } => Some(*nr),
             Expected::Request(_) | Expected::SessionClosed => None,
         });
+        let actions = (self.steps.iter()).filter_map(|step| step.action.unscoped_driver_ioctl());
         self.around_calls
             .iter()
             .map(|around| around.call)
             .chain(calls)
+            .chain(actions)
     }
 
     /// # Errors
@@ -300,6 +305,10 @@ impl Step {
                 errno: drm.errno,
                 driver: drm.driver.clone(),
                 commands: drm.commands.clone(),
+            }),
+            Action::CallerSizedIoctl(call) => Action::CallerSizedIoctl(CallerSizedIoctl {
+                node: path(&call.node)?,
+                ..call.clone()
             }),
             Action::TransportDevice => Action::TransportDevice,
             Action::PresentedDevice => Action::PresentedDevice,

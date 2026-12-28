@@ -6,9 +6,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use ftlproxy_exec_local::{Local, WakeSignal};
-use ftlproxy_executor::{Executor, discard_events};
+use ftlproxy_executor::{Executor, SessionGroup, discard_events};
 use ftlproxy_vendors_host::Vendor;
-use ftlproxy_wire::{Errno, Health};
+use ftlproxy_wire::{Errno, Health, SessionFile};
 
 fn xe_vendor() -> Vendor {
     Vendor::from_drm_name(ftlproxy_xe::DRIVER_NAME.as_bytes()).unwrap()
@@ -63,7 +63,16 @@ fn a_node_that_another_driver_answers_on_after_the_open_is_lost_and_opens_no_ses
     relink(&link, &second);
 
     assert_eq!(local.health(), Health::Lost);
-    assert_eq!(local.open(discard_events()).err(), Some(Errno::ENODEV));
+    assert_eq!(
+        local
+            .open(
+                SessionGroup::distinct(),
+                discard_events(),
+                SessionFile::Render
+            )
+            .err(),
+        Some(Errno::ENODEV)
+    );
     assert_eq!(local.identity().err(), Some(Errno::ENODEV));
 
     relink(&link, &first);

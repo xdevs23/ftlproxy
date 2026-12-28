@@ -209,9 +209,10 @@ fn session(path: &PathBuf, id: u32, exports: &Arc<Exports>) -> LocalSession<Vend
         page_size(),
         SessionTables {
             exports: exports.clone(),
-            timelines: Arc::default(),
+            ..SessionTables::default()
         },
     )
+    .unwrap()
 }
 
 fn create(session: &mut LocalSession<Vendor>) -> ObjectId {

@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::session;
-use crate::tests::{assert_same, fence, object, queue_watch, timeline, watch};
+use crate::tests::{assert_same, created_vm, fence, object, queue_watch, timeline, watch};
 use crate::{HEADER_LEN, RequestId, WireError};
 
 #[test]
@@ -24,17 +24,19 @@ fn session_requests_survive_encoding() {
             ..range
         })
         .unwrap();
-    let requests: [session::SessionRequest<&[u8]>; 13] = [
+    let requests: [session::SessionRequest<&[u8]>; 16] = [
         session::SessionRequest::Call {
             nr: 0x41,
             args: &[1, 2, 3, 4],
             segments: &[1, 0, 0, 0, 9],
+            max_return_segments: 4096,
         },
         session::SessionRequest::Read(range),
         session::SessionRequest::Write(list.shared()),
         session::SessionRequest::ReadChanged(ranges.shared()),
         session::SessionRequest::Watch(watch()),
         session::SessionRequest::WatchQueue(queue_watch()),
+        session::SessionRequest::WatchFile(session::WatchId(u32::MAX)),
         session::SessionRequest::CancelWatch {
             watch: session::WatchId(5),
         },
@@ -55,6 +57,8 @@ fn session_requests_survive_encoding() {
             timeline: timeline(4),
             point: 20,
         },
+        session::SessionRequest::DefaultBindQueue(session::SessionVm::OfFile),
+        session::SessionRequest::DefaultBindQueue(created_vm(u32::MAX)),
     ];
     for request in requests {
         let mut frame = Vec::new();

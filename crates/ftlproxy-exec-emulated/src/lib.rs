@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::num::NonZeroU64;
@@ -9,25 +9,26 @@ use std::os::unix::thread::RawPthread;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::walk::{
-    Binding, BoundObject, Dir, Field, Link, Name, RecordList, Registry, Report, Rule,
-    SubmittedWork, Syncs, Visitor, Walk,
+    BindQueue, Binding, BoundObject, Completion, Dir, Field, Link, Name, RecordList, Registry,
+    Report, Rule, SignalSyncs, SubmittedWork, SyncArray, Visitor, VmRef, WaitSyncs, Walk,
 };
-use ftlproxy_exec_objects::Objects;
+use ftlproxy_exec_objects::{Objects, Vms};
 use ftlproxy_exec_snapshot::{Replay, Snapshot};
 use ftlproxy_executor::{
     BindCall, CallError, DisplayFiles, Events, Executor, InProcess, InProcessExecutor,
     InProcessSession, MemoryBind, MemoryChange, MemoryError, MemoryWatch, ObjectFile,
-    ObjectFileError, Session, errno,
+    ObjectFileError, Session, SessionGroup, errno,
 };
 use ftlproxy_host_driver::{DeviceFile, Mapped, Node, wire_errno};
 use ftlproxy_mutex_lock::lock;
 use ftlproxy_walk::{walk_each, walk_each_record};
 use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
-    Executed, ExportId, ObjectId, SessionReply, SessionRequest, SessionVm, VmId, Watch,
+    Executed, ExportId, ObjectId, QueueId, SessionReply, SessionRequest, SessionVm, VmId, Watch,
 };
-use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionId};
+use ftlproxy_wire::{Called, DeviceIdentity, Errno, Health, SessionFile, SessionId, SessionIds};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 
 use exports::{Export, Exports};
@@ -37,7 +38,7 @@ mod exports;
 pub struct Emulated<R> {
     registry: R,
     replay: Replay,
-    sessions: AtomicU32,
+    sessions: SessionIds,
     buffers: Arc<Buffers>,
     exports: Arc<Exports>,
     page: NonZeroU64,
@@ -63,27 +64,33 @@ impl<R> Emulated<R> {
         Emulated {
             registry,
             replay: Replay::new(snapshot),
-            sessions: AtomicU32::new(0),
+            sessions: SessionIds::default(),
             buffers: Arc::default(),
             exports: Arc::default(),
             page,
         }
     }
 
-    fn session(&self, events: Events) -> Result<EmulatedSession<R>, Errno>
+    fn session(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<EmulatedSession<R>, Errno>
     where
-        R: Registry + Copy,
+        R: FileRegistry + Copy,
     {
-        let id = SessionId(self.sessions.fetch_add(1, Ordering::Relaxed) + 1);
-        let file_vm = self.registry.file_vm().map(|_| SessionVm::OfFile);
+        let registry = self.registry.on(file).ok_or(Errno::ENODEV)?;
+        let id = self.sessions.next().ok_or(Errno::ENOMEM)?;
         Ok(EmulatedSession {
             id,
-            registry: self.registry,
-            replay: self.replay.open(events)?,
+            registry,
+            replay: self.replay.open(group, events, file)?,
             state: State {
                 objects: Objects::default(),
-                vms: file_vm.into_iter().collect(),
+                vms: Vms::new(registry.file_vm()),
                 last_vm: 0,
+                last_queue: 0,
                 files: HashMap::new(),
                 buffers: self.buffers.clone(),
             },
@@ -93,19 +100,29 @@ impl<R> Emulated<R> {
     }
 }
 
-impl<R: Registry + Copy + Send + Sync + 'static> InProcessExecutor for Emulated<R> {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
-        Ok(Box::new(self.session(events)?))
+impl<R: FileRegistry + Copy + Send + Sync + 'static> InProcessExecutor for Emulated<R> {
+    fn open_in_process(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
+        Ok(Box::new(self.session(group, events, file)?))
     }
 }
 
-impl<R: Registry + Copy + Send + Sync + 'static> Executor for Emulated<R> {
+impl<R: FileRegistry + Copy + Send + Sync + 'static> Executor for Emulated<R> {
     fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
         self.replay.identity()
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        Ok(Box::new(self.session(events)?))
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        Ok(Box::new(self.session(group, events, file)?))
     }
 
     fn health(&self) -> Health {
@@ -136,8 +153,9 @@ struct EmulatedSession<R> {
 
 struct State {
     objects: Objects,
-    vms: HashSet<SessionVm>,
+    vms: Vms,
     last_vm: u32,
+    last_queue: u32,
     files: HashMap<ObjectId, Arc<File>>,
     buffers: Arc<Buffers>,
 }
@@ -150,17 +168,16 @@ impl<R: Registry + Send> Session for EmulatedSession<R> {
     fn run(&mut self, request: SessionRequest<&[u8]>) -> Result<SessionReply<Vec<u8>>, CallError> {
         let state = &mut self.state;
         match request {
-            SessionRequest::Call { nr, args, segments } => {
-                match state.call(&self.registry, self.page, nr, args, segments) {
-                    Some(called) => Ok(SessionReply::Executed(Executed {
-                        called,
-                        fence: None,
-                        banned_queue: None,
-                        bind_queue: None,
-                    })),
-                    None => self.replay.run(request),
-                }
-            }
+            SessionRequest::Call {
+                nr, args, segments, ..
+            } => match state.call(&self.registry, self.page, nr, args, segments) {
+                Some(called) => Ok(SessionReply::Executed(Executed {
+                    called,
+                    fence: None,
+                    banned_queue: None,
+                })),
+                None => self.replay.run(request),
+            },
             SessionRequest::Read(range) => {
                 Ok(SessionReply::Bytes(state.objects.read(&InMemory, range)?))
             }
@@ -177,8 +194,12 @@ impl<R: Registry + Send> Session for EmulatedSession<R> {
             SessionRequest::Import(export) => {
                 Ok(SessionReply::Imported(state.import(export, &self.exports)?))
             }
+            SessionRequest::DefaultBindQueue(vm) => Ok(SessionReply::DefaultBindQueue(
+                state.default_bind_queue(vm)?,
+            )),
             SessionRequest::Watch(_)
             | SessionRequest::WatchQueue(_)
+            | SessionRequest::WatchFile(_)
             | SessionRequest::CancelWatch { .. }
             | SessionRequest::ExportTimeline
             | SessionRequest::SignalTimeline { .. }
@@ -216,7 +237,6 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
             called,
             fence: None,
             banned_queue: None,
-            bind_queue: None,
         })
     }
 
@@ -227,7 +247,7 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
     fn unbind(&mut self, vm: SessionVm, _: u64, _: u64) -> Result<(), MemoryError> {
         self.state
             .vms
-            .contains(&vm)
+            .contains(vm)
             .then_some(())
             .ok_or(MemoryError::UnknownVm(vm))
     }
@@ -251,6 +271,14 @@ impl<R: Registry + Send> InProcess for EmulatedSession<R> {
 }
 
 impl State {
+    fn default_bind_queue(&mut self, vm: SessionVm) -> Result<QueueId, Errno> {
+        let last_queue = &mut self.last_queue;
+        self.vms.default_bind_queue(vm, |_| {
+            *last_queue = last_queue.checked_add(1).ok_or(Errno::ENOMEM)?;
+            QueueId::new(*last_queue).ok_or(Errno::ENOMEM)
+        })
+    }
+
     fn file(&mut self, object: ObjectId, len: u64) -> Result<Arc<File>, Errno> {
         if let Some(file) = self.files.get(&object) {
             return Ok(file.clone());
@@ -358,6 +386,31 @@ impl Emulate<'_, '_> {
         }
     }
 
+    fn check_work(&self, work: SubmittedWork) -> Result<(), Errno> {
+        match (work, work.syncobj_bind_queue()) {
+            (SubmittedWork::Exec { .. }, _) => Err(Errno::EOPNOTSUPP),
+            (SubmittedWork::Bind { .. }, Some(BindQueue::Default)) => {
+                let vm = self.vm.ok_or(Errno::EINVAL)?;
+                if self.state.vms.bind_queue(vm).is_some() {
+                    Ok(())
+                } else {
+                    Err(Errno::EINVAL)
+                }
+            }
+            (SubmittedWork::Bind { .. }, Some(BindQueue::Named(_)) | None) => Ok(()),
+        }
+    }
+
+    fn skip_syncs(&mut self, work: SubmittedWork, counts: &[u32]) -> Result<(), Errno> {
+        self.check_work(work)?;
+        for &count in counts {
+            if count != 0 {
+                self.skip_segment()?;
+            }
+        }
+        Ok(())
+    }
+
     fn object(&self, id: u32) -> Result<ObjectId, Errno> {
         let id = ObjectId::new(id).ok_or(Errno::ENOENT)?;
         self.state.objects.handle(id).map(|_| id)
@@ -368,12 +421,12 @@ impl Emulate<'_, '_> {
     }
 
     fn check_vm(&self, vm: SessionVm, missing: Errno) -> Result<(), Errno> {
-        self.state.vms.contains(&vm).then_some(()).ok_or(missing)
+        self.state.vms.contains(vm).then_some(()).ok_or(missing)
     }
 
-    fn created_vm(&self, id: u32, missing: Errno) -> Result<SessionVm, Errno> {
-        let vm = VmId::new(id).map(SessionVm::Created).ok_or(missing)?;
-        self.check_vm(vm, missing).map(|()| vm)
+    fn created_vm(&self, id: u32, missing: Errno) -> Result<VmId, Errno> {
+        let vm = VmId::new(id).ok_or(missing)?;
+        self.check_vm(SessionVm::Created(vm), missing).map(|()| vm)
     }
 }
 
@@ -435,19 +488,21 @@ impl Visitor for Emulate<'_, '_> {
         walk_each::<L, _>(&mut links, self).map_err(|error| error.or_size(Errno::EINVAL))
     }
 
-    fn syncs<S: Syncs>(
+    fn syncs<S: WaitSyncs + SignalSyncs>(
         &mut self,
-        _: &mut u64,
-        count: &mut u32,
-        at: SubmittedWork,
+        SyncArray { count, .. }: SyncArray<'_>,
+        work: SubmittedWork,
     ) -> Result<(), Errno> {
-        if matches!(at, SubmittedWork::Exec { .. }) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        if *count != 0 {
-            self.skip_segment()?;
-        }
-        Ok(())
+        self.skip_syncs(work, &[*count])
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        waits: SyncArray<'_>,
+        signals: SyncArray<'_>,
+        work: SubmittedWork,
+    ) -> Result<(), Errno> {
+        self.skip_syncs(work, &[*waits.count, *signals.count])
     }
 
     fn record_list<R: RecordList>(
@@ -456,9 +511,7 @@ impl Visitor for Emulate<'_, '_> {
         count: &mut u32,
         work: SubmittedWork,
     ) -> Result<(), Errno> {
-        if matches!(work, SubmittedWork::Exec { .. }) {
-            return Err(Errno::EOPNOTSUPP);
-        }
+        self.check_work(work)?;
         if *count != 0 {
             let mut records = self.next_segment()?;
             walk_each_record::<R, _>(&mut records, self, work)
@@ -507,25 +560,37 @@ impl Visitor for Emulate<'_, '_> {
                     drop(self.state.files.remove(&object));
                 }
             }
-            Name::Vm { unknown } => self.vm = Some(self.created_vm(*field, unknown)?),
-            Name::NewVm { .. } if commit => {
-                self.state.last_vm += 1;
+            Name::Vm { unknown } => {
+                self.vm = Some(SessionVm::Created(self.created_vm(*field, unknown)?));
+            }
+            Name::NewVm { completion } if commit => {
+                self.state.last_vm = self.state.last_vm.checked_add(1).ok_or(Errno::ENOMEM)?;
                 let vm = VmId::new(self.state.last_vm).ok_or(Errno::ENOMEM)?;
                 *field = vm.get();
-                let _new_vm = self.state.vms.insert(SessionVm::Created(vm));
+                self.state.vms.add(vm, completion)?;
             }
             Name::ClosedVm { unknown } => {
                 let vm = self.created_vm(*field, unknown)?;
                 if commit {
-                    let _closed_vm = self.state.vms.remove(&vm);
+                    self.state.vms.remove(vm)?;
                 }
             }
             Name::NewObject { .. } | Name::NewVm { .. } | Name::VmAttributes { .. } => {}
-            Name::Queue { .. } | Name::NewQueue { .. } | Name::ClosedQueue { .. } => {
+            Name::Queue { .. }
+            | Name::NewQueue { .. }
+            | Name::ClosedQueue { .. }
+            | Name::CharacterFile
+            | Name::Gpu { .. } => {
                 return Err(Errno::EOPNOTSUPP);
             }
         }
         Ok(())
+    }
+
+    fn completion(&mut self, vm: VmRef, unknown: Errno) -> Result<Option<Completion>, Errno> {
+        self.answers = true;
+        let vm = vm.session_vm().ok_or(unknown)?;
+        self.state.vms.completion(vm).map(Some).ok_or(unknown)
     }
 
     fn file_vm(&mut self) -> Result<(), Errno> {

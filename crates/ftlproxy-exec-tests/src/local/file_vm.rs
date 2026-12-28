@@ -3,24 +3,29 @@
 //! The local session of a driver whose files each own one implicit VM, which its queues and its
 //! binds use without naming it: the stand-in driver.
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use ftlproxy_core::walk::Completion;
 use ftlproxy_exec_local::{LocalSession, SessionTables};
 use ftlproxy_executor::{
-    BindCall, CallError, GpuAccess, InProcess, MemoryChange, MemoryError, MemoryRun, Session,
+    BindCall, CallError, Events, GpuAccess, InProcess, MemoryChange, MemoryError, MemoryRun,
+    Session,
 };
 use ftlproxy_file_vm_stand_in::StandIn;
 use ftlproxy_file_vm_stand_in::uapi::{
-    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE,
-    IOCTL_POINTER_TREE, IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_RECORD_SUBMIT, IOCTL_SUBMIT,
-    IOCTL_UNION_OP, IOCTL_VA, PointerGroup, PointerItem, PointerTree, QueueCreate, QueueDestroy,
-    RECORD_KIND_BATCH, RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn, RecordSubmitOut, Submit,
+    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_MESSAGE,
+    IOCTL_POINTER_TREE, IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_RECORD_SUBMIT,
+    IOCTL_SPLIT_SUBMIT, IOCTL_SUBMIT, IOCTL_UNION_OP, IOCTL_VA, MESSAGE_REVERSE, Message,
+    PointerGroup, PointerItem, PointerTree, QueueCreate, QueueDestroy, RECORD_KIND_BATCH,
+    RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn, RecordSubmitOut, SplitSubmit, Submit,
     SubmitRecord, SyncPoint, UnionOp, UnionOpIn, UnionOpOut, VA_OP_MAP, VA_OP_MAP_MEMORY,
     VA_OP_UNMAP, Va, VaOp,
 };
 use ftlproxy_host_driver::page_size;
+use ftlproxy_mutex_lock::lock;
+use ftlproxy_uapi::drm::{_IOC_SIZEMASK, _IOC_SIZESHIFT};
 use ftlproxy_uapi::ioc_nr;
 use ftlproxy_wire::session::{Fence, ObjectId, SessionEvent, SessionVm};
 use ftlproxy_wire::{Errno, SessionId};
@@ -31,28 +36,66 @@ use self::node::{SeenGroup, SeenPointerTree, SeenUnionOp, StandInNode, node_file
 use super::bytes::read;
 use super::{fence, list};
 
+mod bind_queue;
 mod node;
+mod queue_with_object;
 
 const GUEST_MEMORY_AT: u64 = 0x10_0000;
 const HOST_OBJECT_AT: u64 = 0x20_0000;
 
 type StandInSession = LocalSession<StandIn>;
 
-fn session(
-    file_vm: Option<Completion>,
-) -> (Arc<StandInNode>, StandInSession, Receiver<SessionEvent>) {
-    let node = Arc::new(StandInNode::new());
+struct StandInSetup {
+    node: Arc<StandInNode>,
+    session: StandInSession,
+}
+
+/// Events that a session sent to a test that expects none. They fail the test when the session
+/// goes, in the thread of the test, which drops the last copy of the events callback after the
+/// threads of the session ended.
+#[derive(Default)]
+struct UnexpectedEvents(Mutex<Vec<SessionEvent>>);
+
+impl Drop for UnexpectedEvents {
+    fn drop(&mut self) {
+        let sent = lock(&self.0);
+        if !thread::panicking() {
+            assert!(
+                sent.is_empty(),
+                "the session sent {sent:?}, which the test does not expect"
+            );
+        }
+    }
+}
+
+/// A session for a test that does not complete work, so the session does not send events.
+fn session(file_vm: Option<Completion>) -> StandInSetup {
+    let unexpected = UnexpectedEvents::default();
+    session_with_events(
+        file_vm,
+        Arc::new(move |event| lock(&unexpected.0).push(event)),
+    )
+}
+
+fn watched_session(file_vm: Option<Completion>) -> (StandInSetup, Receiver<SessionEvent>) {
     let (sender, events) = mpsc::channel();
+    let setup = session_with_events(file_vm, Arc::new(move |event| sender.send(event).unwrap()));
+    (setup, events)
+}
+
+fn session_with_events(file_vm: Option<Completion>, events: Events) -> StandInSetup {
+    let node = Arc::new(StandInNode::new());
     let session = LocalSession::new(
         SessionId(1),
         StandIn::new(file_vm),
         node_file(&node),
-        Arc::new(move |event| sender.send(event).unwrap()),
+        events,
         None,
         page_size(),
         SessionTables::default(),
-    );
-    (node, session, events)
+    )
+    .unwrap();
+    StandInSetup { node, session }
 }
 
 fn call<T: FromBytes + IntoBytes + Immutable>(
@@ -80,6 +123,7 @@ fn create_object(session: &mut StandInSession, flags: u32) -> Result<u32, Errno>
         size: page(),
         flags,
         handle: 0,
+        map_offset: 0,
     };
     Ok(call(session, IOCTL_GEM_CREATE, &create, &[])?.0.handle)
 }
@@ -149,6 +193,7 @@ fn map_guest_memory(session: &mut StandInSession, memory: &Arc<MmapRegion>) -> R
         }],
         args: va.as_bytes(),
         segments: &segments,
+        max_return_segments: u32::MAX,
     };
     let executed = session.bind_call(bind).map_err(|error| error.errno())?;
     assert_eq!(executed.called.result?, Vec::<u8>::new());
@@ -167,7 +212,7 @@ fn submit(session: &mut StandInSession, queue: u32) -> Option<Fence> {
 
 #[test]
 fn a_queue_uses_the_vm_of_the_file_without_any_ioctl_that_creates_a_vm() {
-    let (node, mut session, _) = session(Some(Completion::Syncobj));
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
     assert_eq!(create_queue(&mut session), Ok(1), "the id of the executor");
     assert_eq!(node.commands(), [IOCTL_QUEUE_CREATE]);
     assert_eq!(node.fake().state().queues.len(), 1);
@@ -175,7 +220,7 @@ fn a_queue_uses_the_vm_of_the_file_without_any_ioctl_that_creates_a_vm() {
 
 #[test]
 fn a_host_object_and_guest_memory_map_into_the_vm_of_the_file() {
-    let (node, mut session, _) = session(Some(Completion::Syncobj));
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
     let object = create_host_object(&mut session);
     map_object(&mut session, object).unwrap();
     let memory = guest_memory();
@@ -196,7 +241,7 @@ fn a_host_object_and_guest_memory_map_into_the_vm_of_the_file() {
 
 #[test]
 fn work_in_the_vm_of_the_file_signals_its_timeline_and_its_bytes_come_back_before_a_clean_close() {
-    let (node, mut session, events) = session(Some(Completion::Syncobj));
+    let (StandInSetup { node, mut session }, events) = watched_session(Some(Completion::Syncobj));
     let queue = create_queue(&mut session).unwrap();
     let object = create_host_object(&mut session);
     map_object(&mut session, object).unwrap();
@@ -240,7 +285,7 @@ fn work_in_the_vm_of_the_file_signals_its_timeline_and_its_bytes_come_back_befor
 
 #[test]
 fn a_driver_whose_files_own_no_vm_refuses_queues_and_binds_that_use_one() {
-    let (node, mut session, _) = session(None);
+    let StandInSetup { node, mut session } = session(None);
     let object = create_host_object(&mut session);
 
     assert_eq!(create_queue(&mut session), Err(Errno::EINVAL));
@@ -265,7 +310,7 @@ fn a_driver_whose_files_own_no_vm_refuses_queues_and_binds_that_use_one() {
 
 #[test]
 fn an_object_private_to_the_vm_of_the_file_binds_in_it_and_refuses_export() {
-    let (_node, mut session, _) = session(Some(Completion::Syncobj));
+    let mut session = session(Some(Completion::Syncobj)).session;
     let private = create_object(&mut session, GEM_CREATE_HOST | GEM_CREATE_VM_PRIVATE).unwrap();
     map_object(&mut session, private).unwrap();
     assert!(matches!(
@@ -276,7 +321,7 @@ fn an_object_private_to_the_vm_of_the_file_binds_in_it_and_refuses_export() {
 
 #[test]
 fn union_ioctl_preserves_output_arm_and_scrubs_non_overlapping_input_on_host() {
-    let (node, mut session, _) = session(Some(Completion::Syncobj));
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
     let obj_a = create_host_object(&mut session);
     let obj_b = create_host_object(&mut session);
     let host_handles: Vec<u32> = {
@@ -334,7 +379,7 @@ fn union_ioctl_preserves_output_arm_and_scrubs_non_overlapping_input_on_host() {
 
 #[test]
 fn pointer_tree_rebuilds_three_levels_of_host_pointers_and_scrubs_them() {
-    let (node, mut session, _) = session(Some(Completion::Syncobj));
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
     let obj_a = create_host_object(&mut session);
     let obj_b = create_host_object(&mut session);
     let host_handles: Vec<u32> = {
@@ -409,7 +454,7 @@ fn pointer_tree_rebuilds_three_levels_of_host_pointers_and_scrubs_them() {
 
 #[test]
 fn record_list_exec_translates_waits_injects_timeline_signal_and_returns_union_scalar() {
-    let (node, mut session, events) = session(Some(Completion::Syncobj));
+    let (StandInSetup { node, mut session }, events) = watched_session(Some(Completion::Syncobj));
     let queue_a = create_queue(&mut session).unwrap();
     let queue_b = create_queue(&mut session).unwrap();
     let obj = create_host_object(&mut session);
@@ -503,4 +548,119 @@ fn record_list_exec_translates_waits_injects_timeline_signal_and_returns_union_s
         input,
         "failed record_list exec scrubs all fields back to request"
     );
+}
+
+#[test]
+fn the_host_appends_the_completion_signal_only_to_the_signal_array_of_a_split_submission() {
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
+    let first = create_queue(&mut session).unwrap();
+    let second = create_queue(&mut session).unwrap();
+    assert_eq!(submit(&mut session, first), Some(fence(first, 1)));
+    let first_timeline = node.fake().state().submitted[0].0;
+
+    let waits = [SyncPoint {
+        handle: first,
+        pad: 0,
+        point: 1,
+    }];
+    let split = SplitSubmit {
+        queue: second,
+        num_waits: 1,
+        address: GUEST_MEMORY_AT,
+        ..SplitSubmit::default()
+    };
+    let segments = list(&[waits.as_bytes()]);
+    let (returned, returned_fence) =
+        call(&mut session, IOCTL_SPLIT_SUBMIT, &split, &segments).unwrap();
+
+    assert_eq!(returned_fence, Some(fence(second, 1)));
+    assert_eq!(
+        returned, split,
+        "the guest gets back the counts and addresses that it sent"
+    );
+    let state = node.fake().state();
+    assert_eq!(
+        state.waited,
+        [(first_timeline, 1)],
+        "the host does not append a signal to the wait array"
+    );
+    let [first_signal, (second_timeline, 1)] = state.submitted[..] else {
+        panic!(
+            "{:?} are not the signals of the two submissions",
+            state.submitted
+        );
+    };
+    assert_eq!(first_signal, (first_timeline, 1));
+    assert_ne!(
+        second_timeline, first_timeline,
+        "each queue has its timeline"
+    );
+}
+
+#[test]
+fn a_caller_sized_call_runs_on_the_node_with_a_command_that_encodes_the_call_length() {
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
+    let message = Message {
+        kind: MESSAGE_REVERSE,
+        pad: 0,
+    };
+    let args = [message.as_bytes(), b"payload"].concat();
+
+    let executed = session.call(ioc_nr(IOCTL_MESSAGE), &args, &[]).unwrap();
+
+    assert_eq!(executed.called.result, Ok(Vec::new()));
+    assert_eq!(
+        executed.called.args,
+        [message.as_bytes(), b"daolyap"].concat(),
+        "the returned bytes contain the message, then the payload that the node reversed"
+    );
+    let size_field = _IOC_SIZEMASK << _IOC_SIZESHIFT;
+    let call_length = u32::try_from(args.len()).unwrap() << _IOC_SIZESHIFT;
+    assert_eq!(
+        node.commands(),
+        [(IOCTL_MESSAGE & !size_field) | call_length]
+    );
+}
+
+#[test]
+fn a_caller_sized_call_shorter_than_the_struct_fails_with_einval() {
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
+    let message = Message {
+        kind: MESSAGE_REVERSE,
+        pad: 0,
+    };
+
+    let refused = session.call(
+        ioc_nr(IOCTL_MESSAGE),
+        &message.as_bytes()[..size_of::<Message>() - 1],
+        &[],
+    );
+
+    assert_eq!(
+        refused.map_err(|error| error.errno()).err(),
+        Some(Errno::EINVAL)
+    );
+    assert_eq!(
+        node.commands(),
+        Vec::<u32>::new(),
+        "the executor does not send a call shorter than the struct to the node"
+    );
+}
+
+#[test]
+fn a_message_of_an_unknown_kind_fails_with_einval_and_does_not_run_on_the_node() {
+    let StandInSetup { node, mut session } = session(Some(Completion::Syncobj));
+    let message = Message {
+        kind: MESSAGE_REVERSE + 1,
+        pad: 0,
+    };
+    let args = [message.as_bytes(), b"payload"].concat();
+
+    let refused = session.call(ioc_nr(IOCTL_MESSAGE), &args, &[]);
+
+    assert_eq!(
+        refused.map_err(|error| error.errno()).err(),
+        Some(Errno::EINVAL)
+    );
+    assert_eq!(node.commands(), Vec::<u32>::new());
 }

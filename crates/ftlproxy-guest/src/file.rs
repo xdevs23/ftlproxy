@@ -13,7 +13,9 @@
 //! the fences of its work are.
 
 use ftlproxy_core::driver::DriverState;
-use ftlproxy_core::walk::{CallerMemory, Completion, MemoryObject, Queue, Registry};
+use ftlproxy_core::walk::{
+    CallerMemory, Completion, DeviceFact, FactObject, MemoryObject, ObjectFact, Queue, Registry,
+};
 use ftlproxy_vm::{Bindings, List};
 use ftlproxy_wire::session::{Fence, ObjectId, QueueId, SessionVm};
 use ftlproxy_wire::{Buffer, Errno, OutOfMemory, SessionId};
@@ -101,8 +103,24 @@ pub trait File {
 
     /// # Errors
     ///
-    /// Fails with `ENOENT` for a handle that does not exist.
-    fn mmap_offset(&mut self, handle: u32) -> Result<u64, Errno>;
+    /// Fails with `ENOENT` for a handle that does not exist, with `EIO` for [`FactObject::New`] in
+    /// a call that did not allocate an object, and with the error from setting up the mmap offset.
+    fn object_fact(&mut self, object: FactObject, fact: ObjectFact) -> Result<u64, Errno>;
+
+    /// # Errors
+    ///
+    /// Fails with `EINVAL` for a file whose device has no such fact.
+    fn device_fact(&mut self, fact: DeviceFact) -> Result<u32, Errno>;
+
+    /// The session of the file of a character device of the vendor for the GPU that the caller
+    /// holds as the file descriptor `fd`, which opens on the host for a file without one yet, or
+    /// `None` for a descriptor of any other file.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of opening the session, or with `ECANCELED` for a file whose session
+    /// ended.
+    fn character_file(&mut self, fd: u32) -> Result<Option<SessionId>, Errno>;
 
     /// # Errors
     ///
@@ -126,15 +144,16 @@ pub trait File {
 
     /// # Errors
     ///
-    /// Fails with `ENOMEM` when the room was not made.
+    /// Fails with `ENOMEM` when the room was not made, and with `EIO` when the file already has a
+    /// queue with the id `id`.
     fn add_queue(&mut self, id: QueueId, queue: Queue) -> Result<(), Errno>;
 
-    /// Records the synthetic default bind queue of a newly created VM without exposing it as a
-    /// user queue.
+    /// Records `id` as the default bind queue of a VM, without exposing it as a user queue.
     ///
     /// # Errors
     ///
-    /// Fails with `ENOMEM` when the room was not made.
+    /// Fails with `ENOMEM` when the room was not made, and with `EIO` when the file already has a
+    /// queue with the id `id`.
     fn add_bind_queue(&mut self, id: QueueId) -> Result<(), Errno>;
 
     /// # Errors
@@ -281,7 +300,7 @@ pub fn enter_file_vm<R: Registry, V: VmMap>(registry: &R, vms: &mut V) -> Result
 pub struct Vm<L> {
     /// How its work makes known that it completed.
     pub completion: Completion,
-    /// The default bind queue for this VM when it completes by timeline syncobj.
+    /// The default bind queue of the VM, once the host created it.
     pub bind_queue: Option<QueueId>,
     /// What its GPU addresses map.
     pub bindings: Bindings<L>,

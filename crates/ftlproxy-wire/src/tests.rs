@@ -3,10 +3,12 @@
 use alloc::format;
 use alloc::vec::Vec;
 use core::fmt::Debug;
+use core::sync::atomic::AtomicU32;
 
 use crate::session;
 use crate::{
-    Buffer, DeviceIdentity, DrmVersion, Errno, OutOfMemory, PciConfigHeader, Request, RequestId,
+    Buffer, CharacterMinors, DeviceIdentity, DrmVersion, Errno, NO_FILE, OutOfMemory,
+    PciConfigHeader, Request, RequestId, SessionId, SessionIds,
 };
 
 pub(crate) fn assert_same(decoded: impl Debug, original: impl Debug) {
@@ -19,6 +21,12 @@ pub(crate) fn request_frame(request: &Request<&[u8]>, id: u64) -> Vec<u8> {
     frame
 }
 
+const CHARACTER_MINORS: [u8; 8] = {
+    let [a, b, c, d] = 255_u32.to_ne_bytes();
+    let [e, f, g, h] = 3_u32.to_ne_bytes();
+    [a, b, c, d, e, f, g, h]
+};
+
 pub(crate) fn device() -> DeviceIdentity<&'static [u8]> {
     DeviceIdentity {
         pci_config: PciConfigHeader(core::array::from_fn(|index| u8::try_from(index).unwrap())),
@@ -30,6 +38,7 @@ pub(crate) fn device() -> DeviceIdentity<&'static [u8]> {
             date: b"0",
             desc: b"Stub Graphics",
         },
+        character_minors: CharacterMinors::new(&CHARACTER_MINORS[..]).unwrap(),
     }
 }
 
@@ -133,8 +142,12 @@ pub(crate) fn queue_watch() -> session::QueueWatch {
     }
 }
 
-fn queue(id: u32) -> session::QueueId {
+pub(crate) fn queue(id: u32) -> session::QueueId {
     session::QueueId(core::num::NonZeroU32::new(id).unwrap())
+}
+
+pub(crate) fn created_vm(id: u32) -> session::SessionVm {
+    session::SessionVm::Created(session::VmId::new(id).unwrap())
 }
 
 pub(crate) fn fence(queue_id: u32, point: u64) -> session::Fence {
@@ -142,4 +155,20 @@ pub(crate) fn fence(queue_id: u32, point: u64) -> session::Fence {
         queue: queue(queue_id),
         point: core::num::NonZeroU64::new(point).unwrap(),
     }
+}
+
+#[test]
+fn session_ids_start_at_one_and_each_comes_once() {
+    let ids = SessionIds::default();
+    assert_eq!(
+        [ids.next(), ids.next()],
+        [Some(SessionId(1)), Some(SessionId(2))]
+    );
+}
+
+#[test]
+fn session_ids_run_out_before_the_id_that_names_no_file() {
+    let ids = SessionIds(AtomicU32::new(NO_FILE - 2));
+    assert_eq!(ids.next(), Some(SessionId(NO_FILE - 1)));
+    assert_eq!([ids.next(), ids.next()], [None, None]);
 }

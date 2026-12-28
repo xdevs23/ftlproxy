@@ -7,7 +7,8 @@ use std::vec::Vec;
 
 use ftlproxy_core::walk::{
     Binding, BoundObject, CallerSpan, Dir, Feature, Field, Link, MemoryObject, Name, Queue,
-    RecordList, Report, Rule, SubmittedWork, SyncUse, Syncs, Visitor, Walk,
+    RecordList, Report, Rule, SignalSyncs, SubmittedWork, SyncArray, SyncUse, Visitor, WaitSyncs,
+    Walk,
 };
 use ftlproxy_wire::Errno;
 
@@ -96,14 +97,22 @@ impl Visitor for Recorder {
         Ok(())
     }
 
-    fn syncs<S: Syncs>(
+    fn syncs<S: WaitSyncs + SignalSyncs>(
         &mut self,
-        _: &mut u64,
-        count: &mut u32,
+        SyncArray { count, .. }: SyncArray<'_>,
         at: SubmittedWork,
     ) -> Result<(), ()> {
         self.seen.push(Seen::Syncs(*count, at));
         Ok(())
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        _: SyncArray<'_>,
+        _: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), ()> {
+        unreachable!("xe submissions have one array of sync entries")
     }
 
     fn record_list<R: RecordList>(

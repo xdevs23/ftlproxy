@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::convert::Infallible;
 use std::error::Error;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -16,7 +18,7 @@ use ftlproxy_backend::{DisplayConfig, DisplayLimits, HelloReplies, Immediate, Se
 use ftlproxy_causes::causes;
 use ftlproxy_exec::{Opened, Source};
 use ftlproxy_exec_wrappers::Logged;
-use ftlproxy_executor::{CallError, Executor, InProcessExecutor, discard_events};
+use ftlproxy_executor::{CallError, Executor, InProcessExecutor, SessionGroup, discard_events};
 use ftlproxy_host_driver::HostDriver;
 use ftlproxy_host_driver::region::RegionSizeError;
 use ftlproxy_inherited_fd::{ListenerKind, clone_unix_listener};
@@ -292,25 +294,34 @@ fn region_size<H>(
     vendor: Vendor,
     log: &Log,
 ) -> Result<Option<NonZeroU64>, RelayError<H>> {
-    let mut session = executor
-        .open(discard_events())
-        .map_err(RelayError::RegionSession)?;
+    let group = SessionGroup::distinct();
+    let mut sessions = HashMap::new();
     let mut stopped = None;
-    let size = vendor.shared_region_size(&mut |nr, args, segments| match session
-        .call(nr, args, segments)
-    {
-        Ok(executed) => Some(executed.called),
-        Err(CallError::Refused(errno)) => Some(Called {
-            result: Err(errno),
-            args: args.to_vec(),
-        }),
-        Err(error) => {
-            stopped = Some(error);
-            None
+    let size = vendor.shared_region_size(&mut |file, nr, args, segments| {
+        let session = match sessions.entry(file) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(unopened) => match executor.open(group, discard_events(), file) {
+                Ok(session) => unopened.insert(session),
+                Err(errno) => {
+                    stopped = Some(RelayError::RegionSession(errno));
+                    return None;
+                }
+            },
+        };
+        match session.call(nr, args, segments) {
+            Ok(executed) => Some(executed.called),
+            Err(CallError::Refused(errno)) => Some(Called {
+                result: Err(errno),
+                args: args.to_vec(),
+            }),
+            Err(error) => {
+                stopped = Some(RelayError::RegionCall(error));
+                None
+            }
         }
     });
     if let Some(error) = stopped {
-        return Err(RelayError::RegionCall(error));
+        return Err(error);
     }
     match size {
         Err(RegionSizeError::NoQuery(errno)) => {

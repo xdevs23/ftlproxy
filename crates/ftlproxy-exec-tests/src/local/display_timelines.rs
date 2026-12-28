@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
+use ftlproxy_core::character::VendorFile;
 use ftlproxy_exec_emulated::Emulated;
 use ftlproxy_exec_held::Held;
-use ftlproxy_exec_local::{Exports, LocalSession, SessionTables, Timelines};
+use ftlproxy_exec_local::{Exports, GroupFiles, LocalSession, SessionTables, Timelines};
 use ftlproxy_exec_snapshot::{Origin, Replay, Snapshot, SnapshotDrm, SnapshotIdentity};
 use ftlproxy_exec_wrappers::{Logged, Policed};
-use ftlproxy_executor::{CallError, DisplayFiles, Events, Executor, Session};
+use ftlproxy_executor::{CallError, DisplayFiles, Events, Executor, Session, SessionGroup};
 use ftlproxy_host_driver::page_size;
 use ftlproxy_log::Log;
 use ftlproxy_vendors_host::Vendor;
 use ftlproxy_wire::session::{ExportId, SessionEvent, TimelineId};
-use ftlproxy_wire::{DeviceIdentity, Errno, Health, PciConfigHeader, SessionId};
+use ftlproxy_wire::{DeviceIdentity, Errno, Health, PciConfigHeader, SessionFile, SessionId};
 use ftlproxy_xe::Xe;
 
 use super::{create_queue, create_vm, exec, fence};
@@ -38,8 +40,11 @@ fn session_with_timelines(
         SessionTables {
             exports: Arc::new(Exports::default()),
             timelines,
+            character_files: GroupFiles::default(),
+            gpu: None,
         },
-    );
+    )
+    .unwrap();
     (session, events)
 }
 
@@ -227,7 +232,7 @@ impl Executor for DummyDisplayExecutor {
         Err(Errno::ENODEV)
     }
 
-    fn open(&self, _: Events) -> Result<Box<dyn Session>, Errno> {
+    fn open(&self, _: SessionGroup, _: Events, _: SessionFile) -> Result<Box<dyn Session>, Errno> {
         Err(Errno::ENODEV)
     }
 
@@ -259,7 +264,11 @@ fn display_files_forwards_through_wrappers_and_is_none_for_replay_and_emulated()
     let policed = Policed::new(DummyDisplayExecutor, xe_vendor());
     assert!(policed.display_files().is_some());
 
-    let logged = Logged::new(policed, Arc::new(Log::lifecycle_on_stderr()), Xe);
+    let logged = Logged::new(
+        policed,
+        Arc::new(Log::lifecycle_on_stderr()),
+        VendorFile::render(Xe),
+    );
     assert!(logged.display_files().is_some());
 
     let (ours, peer) = UnixStream::pair().unwrap();
@@ -282,12 +291,14 @@ fn display_files_forwards_through_wrappers_and_is_none_for_replay_and_emulated()
                 date: "0".into(),
                 desc: "test".into(),
             },
+            character_minors: Vec::new(),
         },
         calls: Vec::new(),
+        character_calls: BTreeMap::new(),
     };
     let replay = Replay::new(snapshot.clone());
     assert!(replay.display_files().is_none());
 
-    let emulated = Emulated::new(Xe, snapshot, page_size());
+    let emulated = Emulated::new(VendorFile::render(Xe), snapshot, page_size());
     assert!(emulated.display_files().is_none());
 }

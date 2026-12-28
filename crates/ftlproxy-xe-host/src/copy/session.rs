@@ -3,7 +3,7 @@
 use std::mem;
 use std::sync::Arc;
 
-use ftlproxy_core::walk::{Signal, Syncs};
+use ftlproxy_core::walk::Signal;
 use ftlproxy_host_driver::copy::{CopyEngine, CopyFailure, ObjectHandle, Part};
 use ftlproxy_host_driver::{HostDriver, Node, call, page_size};
 use ftlproxy_uapi::drm::{
@@ -195,7 +195,7 @@ impl CopySession {
 
     fn exec(&mut self, address: u64) -> Result<(), CopyError> {
         self.point += 1;
-        let signal = Sync::signal(Signal::Timeline {
+        let signal = Sync::signal_entry(Signal::Timeline {
             handle: self.timeline.handle,
             point: self.point,
         });

@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use ftlproxy_log::{Event as LogEvent, Log};
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_wire::SessionId;
+use ftlproxy_wire::{SessionId, SessionIds};
 use virtio_queue::DescriptorChain;
 use vm_memory::{GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap};
 
@@ -20,7 +20,7 @@ use crate::session::Message;
 #[derive(Default)]
 pub(crate) struct Sessions {
     pub(crate) open: HashMap<SessionId, Arc<Sender<Message>>>,
-    pub(crate) last: u32,
+    pub(crate) ids: SessionIds,
     pub(crate) threads: Vec<JoinHandle<()>>,
 }
 

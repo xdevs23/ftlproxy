@@ -4,11 +4,13 @@
 
 use std::convert::Infallible;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
+use std::iter;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{self, Command, ExitCode, ExitStatus};
@@ -16,7 +18,7 @@ use std::process::{self, Command, ExitCode, ExitStatus};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser};
 use ftlproxy_host_driver::device_file::drm_version;
-use ftlproxy_host_driver::pick_vendor;
+use ftlproxy_host_driver::{HostDriver, pick_vendor};
 use ftlproxy_qemu::{SocketPath, SocketPathError, TransportDevice};
 use ftlproxy_render_nodes::KernelDevices;
 use ftlproxy_report::print_failure;
@@ -65,9 +67,10 @@ enum Cli {
         #[arg(long, value_parser = parse_socket_path)]
         socket: SocketPath,
     },
-    /// Prints the path of the node of the render node that serve runs the relay on, after the
-    /// checks that serve applies to it and after opening it as this user, for a VM whose relay
-    /// another program runs as this user.
+    /// Prints the paths of the device files that serve lets the relay open, one per line: the node
+    /// of the render node that it runs the relay on, after the checks that serve applies to it and
+    /// after opening it as this user, then the host files of the character devices of its vendor,
+    /// for a VM whose relay another program runs as this user.
     RenderNode(RenderNodeChoice),
     /// Runs the relay on the render node as the service of serve runs it, with the listening
     /// socket of the VM as its standard input, for a VM whose socket another program listens on.
@@ -178,7 +181,9 @@ fn serve(arguments: &Serve) -> Result<Infallible, LaunchError> {
             vm: arguments.vm.clone(),
             error,
         })?;
-    let render_node = arguments.render_node.choose(&KernelDevices::running())?;
+    let kernel = KernelDevices::running();
+    let render_node = arguments.render_node.choose(&kernel)?;
+    let character_files = character_files(&render_node, &kernel)?;
     let sigterm = SigSet::from_iter([Signal::SIGTERM]);
     sigterm.thread_block().map_err(LaunchError::BlockSigterm)?;
     let relay = RelayProgram::hold()?;
@@ -193,6 +198,7 @@ fn serve(arguments: &Serve) -> Result<Infallible, LaunchError> {
         qemu_group: &arguments.qemu_group,
         display_socket: display_socket.as_ref(),
         render_node: &render_node,
+        character_files: &character_files,
         relay_command: relay.command_on(&render_node, &display),
     };
     eprintln!("{}", HostChanges(&served));
@@ -270,10 +276,39 @@ fn print_usable_render_node(
             error,
         }
     })?;
-    (out.write_all(render_node.path().as_os_str().as_bytes()))
-        .and_then(|()| out.write_all(b"\n"))
+    let character_files = character_files(&render_node, kernel)?;
+    iter::once(render_node.path())
+        .chain(character_files.iter().map(PathBuf::as_path))
+        .try_for_each(|path| {
+            out.write_all(path.as_os_str().as_bytes())
+                .and_then(|()| out.write_all(b"\n"))
+        })
         .and_then(|()| out.flush())
         .map_err(LaunchError::WriteRenderNode)
+}
+
+/// The host files of the character devices of the vendor whose driver binds the GPU of
+/// `render_node`, which the launcher learns without opening a device file.
+fn character_files(
+    render_node: &RenderNode,
+    kernel: &KernelDevices,
+) -> Result<Vec<PathBuf>, LaunchError> {
+    let unread = |error| LaunchError::RenderNodeDriverUnread {
+        path: render_node.path().to_owned(),
+        error,
+    };
+    let device = fs::metadata(render_node.path()).map_err(unread)?.rdev();
+    let driver = kernel.driver(device).map_err(unread)?;
+    let Some(vendor) = driver.as_deref().and_then(Vendor::of_character_driver) else {
+        return Ok(Vec::new());
+    };
+    (vendor.character_nodes())
+        .map(|(index, _)| vendor.character_file(index, render_node.path()))
+        .collect::<Result<_, _>>()
+        .map_err(|error| LaunchError::CharacterFileUnknown {
+            render_node: render_node.path().to_owned(),
+            error,
+        })
 }
 
 fn run_relay(arguments: &Relay) -> Result<Infallible, LaunchError> {

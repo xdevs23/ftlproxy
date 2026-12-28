@@ -64,7 +64,9 @@ impl Registrations {
 
     #[must_use]
     pub fn source(&self) -> String {
-        let variants = (self.registered.iter()).map(|name| format_ident!("{}", variant_name(name)));
+        let variants = variant_names(&self.registered)
+            .into_iter()
+            .map(|variant| format_ident!("{variant}"));
         let crates = (self.registered.iter()).map(|name| format_ident!("{}", crate_ident(name)));
         quote! { registrations! { #(#variants => #crates),* } }.to_string()
     }
@@ -91,8 +93,45 @@ fn crate_ident(name: &str) -> String {
     name.replace('-', "_")
 }
 
-fn variant_name(name: &str) -> String {
-    name.split(['-', '_'])
+/// The variants of the crates `names`: each name in upper camel case without the words that every
+/// name has at its start or at its end, so that crates named after one scheme differ in the words
+/// that tell them apart. Each variant keeps at least one word and starts with a letter, and a lone
+/// name keeps all.
+fn variant_names(names: &[String]) -> Vec<String> {
+    let words: Vec<Vec<&str>> = (names.iter())
+        .map(|name| name.split(['-', '_']).collect())
+        .collect();
+    let shortest = words.iter().map(Vec::len).min().unwrap_or(0);
+    let most = if words.len() > 1 { shortest - 1 } else { 0 };
+    let leading = (0..=shared_words(&words, most))
+        .rev()
+        .find(|&first| words.iter().all(|words| starts_with_letter(words[first])))
+        .unwrap_or(0);
+    let reversed: Vec<Vec<&str>> = (words.iter())
+        .map(|words| words.iter().rev().copied().collect())
+        .collect();
+    let trailing = shared_words(&reversed, most - leading);
+    (words.iter())
+        .map(|words| upper_camel_case(&words[leading..words.len() - trailing]))
+        .collect()
+}
+
+/// How many of the first `most` words every name of `names` shares.
+fn shared_words(names: &[Vec<&str>], most: usize) -> usize {
+    (0..most)
+        .take_while(|&index| names.iter().all(|name| name[index] == names[0][index]))
+        .count()
+}
+
+fn starts_with_letter(word: &str) -> bool {
+    word.chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+}
+
+fn upper_camel_case(words: &[&str]) -> String {
+    words
+        .iter()
         .flat_map(|word| {
             let mut characters = word.chars();
             characters

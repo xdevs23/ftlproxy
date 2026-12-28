@@ -7,7 +7,7 @@ use ftlproxy_wire::pages::PageRun;
 use ftlproxy_xe::nr::GEM_CREATE;
 use ftlproxy_xe::nr::GEM_MMAP_OFFSET;
 
-use super::file::PAGES;
+use super::file::{PAGES, mmap_offset};
 use super::{CREATOR, FIRST_ID, Setup, gem_create, id};
 
 #[test]
@@ -83,7 +83,7 @@ fn the_offset_of_an_object_comes_from_the_guest_and_takes_no_flag() {
         ..Default::default()
     };
     setup.forward(GEM_MMAP_OFFSET, &mut args).unwrap();
-    assert_eq!(args.offset, u64::from(handle) << 20);
+    assert_eq!(args.offset, mmap_offset(handle));
     args.handle = handle + 1;
     assert_eq!(
         setup.forward(GEM_MMAP_OFFSET, &mut args),

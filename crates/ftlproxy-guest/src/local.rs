@@ -2,6 +2,7 @@
 
 use ftlproxy_core::driver::{Condition, GuestServices};
 use ftlproxy_core::rewrite::ClockId;
+use ftlproxy_core::walk::{FactObject, ObjectFact};
 use ftlproxy_wire::Errno;
 use ftlproxy_wire::session::QueueId;
 
@@ -33,7 +34,8 @@ impl<'a, F, M> LocalCall<'a, F, M> {
 
 impl<F: File, M: UserMemory> GuestServices for LocalCall<'_, F, M> {
     fn mmap_offset(&mut self, handle: u32) -> Result<u64, Errno> {
-        self.file.mmap_offset(handle)
+        let object = FactObject::Handle(handle);
+        self.file.object_fact(object, ObjectFact::MmapOffset)
     }
 
     fn check_queue(&mut self, queue: QueueId) -> Result<(), Errno> {

@@ -10,7 +10,7 @@ use ftlproxy_uapi::narrow_u32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// Creates an object of `size` bytes, in guest RAM unless `flags` has [`GEM_CREATE_HOST`], and
-/// writes its handle.
+/// writes its handle and the offset at which `mmap` on the file maps it.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
 )]
@@ -19,6 +19,19 @@ pub struct GemCreate {
     pub size: u64,
     pub flags: u32,
     pub handle: u32,
+    pub map_offset: u64,
+}
+
+/// Writes the size of the object `handle` and the offset at which `mmap` on the file maps it.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct GemInfo {
+    pub handle: u32,
+    pub pad: u32,
+    pub size: u64,
+    pub map_offset: u64,
 }
 
 /// The flag of [`GemCreate`] that places the object on the host.
@@ -47,6 +60,21 @@ pub struct QueueDestroy {
     pub queue: u32,
     pub pad: u32,
 }
+
+/// Creates a queue in the implicit VM of the file together with an object of
+/// [`QUEUE_OBJECT_SIZE`] bytes on the host, and writes the id of the queue and the handle of the
+/// object.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct QueueWithObjectCreate {
+    pub queue: u32,
+    pub object: u32,
+}
+
+/// The size of the object that [`QueueWithObjectCreate`] creates.
+pub const QUEUE_OBJECT_SIZE: u64 = 0x1000;
 
 /// Runs the `num_ops` operations at `ops` on the GPU addresses of the implicit VM of the file:
 /// the struct names no VM.
@@ -84,6 +112,23 @@ pub const VA_OP_MAP_MEMORY: u32 = 2;
 /// The operation of a [`VaOp`] that unmaps a range.
 pub const VA_OP_UNMAP: u32 = 3;
 
+/// Runs the `num_ops` operations at `ops` on the GPU addresses of the implicit VM of the file on its
+/// default bind queue, after the `num_waits` sync entries at `waits`, and signals the `num_signals`
+/// sync entries at `signals` once they ran.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct AsyncVa {
+    pub num_ops: u32,
+    pub num_waits: u32,
+    pub ops: u64,
+    pub waits: u64,
+    pub num_signals: u32,
+    pub pad: u32,
+    pub signals: u64,
+}
+
 /// Runs the batch at `address` on the queue `queue`, with the `num_syncs` sync entries at `syncs`.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -115,6 +160,36 @@ pub const SYNC_SIGNAL: u32 = 1;
 
 /// The flag of a [`SyncEntry`] that writes a user fence.
 pub const SYNC_USER_FENCE: u32 = 2;
+
+/// Runs the batch at `address` on the queue `queue` after the `num_waits` sync entries at `waits`,
+/// and signals the `num_signals` sync entries at `signals` once it ran.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct SplitSubmit {
+    pub queue: u32,
+    pub num_waits: u32,
+    pub waits: u64,
+    pub num_signals: u32,
+    pub pad: u32,
+    pub signals: u64,
+    pub address: u64,
+}
+
+/// A message of the kind `kind`, whose bytes follow the struct in an argument of the length that
+/// the caller sets in the command.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct Message {
+    pub kind: u32,
+    pub pad: u32,
+}
+
+/// The kind of [`Message`] whose bytes the driver returns in reverse order.
+pub const MESSAGE_REVERSE: u32 = 1;
 
 /// Input arm of [`UnionOp`]: its first 16 bytes overlap [`UnionOpOut`].
 #[derive(
@@ -255,7 +330,6 @@ pub struct BatchInfo {
     pub address: u64,
 }
 
-/// One timeline syncobj point of a [`RECORD_KIND_WAIT`] or [`RECORD_KIND_SIGNAL`] record.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
 )]
@@ -296,3 +370,19 @@ pub const IOCTL_POINTER_TREE: u32 = iowr(DRM_COMMAND_BASE + 6, size_of::<Pointer
 
 /// The command of [`RecordSubmit`].
 pub const IOCTL_RECORD_SUBMIT: u32 = iowr(DRM_COMMAND_BASE + 7, size_of::<RecordSubmit>());
+
+/// The command of [`Message`].
+pub const IOCTL_MESSAGE: u32 = iowr(DRM_COMMAND_BASE + 8, size_of::<Message>());
+
+/// The command of [`SplitSubmit`].
+pub const IOCTL_SPLIT_SUBMIT: u32 = iowr(DRM_COMMAND_BASE + 9, size_of::<SplitSubmit>());
+
+/// The command of [`AsyncVa`].
+pub const IOCTL_ASYNC_VA: u32 = iowr(DRM_COMMAND_BASE + 10, size_of::<AsyncVa>());
+
+/// The command of [`GemInfo`].
+pub const IOCTL_GEM_INFO: u32 = iowr(DRM_COMMAND_BASE + 11, size_of::<GemInfo>());
+
+/// The command of [`QueueWithObjectCreate`].
+pub const IOCTL_QUEUE_WITH_OBJECT_CREATE: u32 =
+    iowr(DRM_COMMAND_BASE + 12, size_of::<QueueWithObjectCreate>());

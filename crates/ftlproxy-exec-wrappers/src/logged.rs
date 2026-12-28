@@ -4,13 +4,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ftlproxy_core::EngineClass;
+use ftlproxy_core::character::FileRegistry;
 use ftlproxy_core::walk::{
-    Dir, Field, Link, Name, Queue, RecordList, Registry, Rule, SubmittedWork, Syncs, Visitor, Walk,
+    Dir, Field, Link, Name, Queue, RecordList, Registry, Rule, SignalSyncs, SubmittedWork,
+    SyncArray, Visitor, WaitSyncs, Walk,
 };
 use ftlproxy_executor::{
-    BindCall, CallError, CallOutcome, DeferredBind, DisplayFiles, Events, Executor, InProcess,
-    InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch, ObjectFile,
-    ObjectFileError, Session,
+    BindCall, CallError, CallOutcome, DeferredBind, DisplayFiles, Events, Executor, FileMapping,
+    InProcess, InProcessExecutor, InProcessSession, MemoryBind, MemoryError, MemoryWatch,
+    ObjectFile, ObjectFileError, Session, SessionGroup,
 };
 use ftlproxy_log::{CallQueue, Event, GpuBytes, Log, ObjectBytes, Requested};
 use ftlproxy_walk::Counterpart;
@@ -19,7 +21,7 @@ use ftlproxy_wire::segment::Segments;
 use ftlproxy_wire::session::{
     Executed, ExportId, ObjectId, Range, SessionReply, SessionRequest, SessionVm, Watch,
 };
-use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionId, WireError};
+use ftlproxy_wire::{DeviceIdentity, Errno, Health, SessionFile, SessionId, WireError};
 
 pub struct Logged<E, R> {
     inner: E,
@@ -27,7 +29,7 @@ pub struct Logged<E, R> {
     registry: R,
 }
 
-impl<E: Executor, R: Registry + Copy + Send + Sync + 'static> Logged<E, R> {
+impl<E: Executor, R: FileRegistry + Copy + Send + Sync + 'static> Logged<E, R> {
     pub fn new(inner: E, log: Arc<Log>, registry: R) -> Logged<E, R> {
         Logged {
             inner,
@@ -38,29 +40,40 @@ impl<E: Executor, R: Registry + Copy + Send + Sync + 'static> Logged<E, R> {
 
     fn logged<S: Session + ?Sized>(
         &self,
-        session: Result<Box<S>, Errno>,
+        file: SessionFile,
+        open: impl FnOnce() -> Result<Box<S>, Errno>,
     ) -> Result<LoggedSession<S, R>, Errno> {
-        self.log.write(match &session {
-            Ok(session) => Event::SessionOpened {
+        let opened = (self.registry.on(file).ok_or(Errno::ENODEV))
+            .and_then(|registry| Ok((open()?, registry)));
+        self.log.write(match &opened {
+            Ok((session, _)) => Event::SessionOpened {
                 session: session.id().0,
             },
             Err(errno) => Event::SessionRefused { errno: errno.get() },
         });
+        let (inner, registry) = opened?;
         Ok(LoggedSession {
-            inner: session?,
+            inner,
             log: self.log.clone(),
-            registry: self.registry,
+            registry,
         })
     }
 }
 
-impl<E: Executor, R: Registry + Copy + Send + Sync + 'static> Executor for Logged<E, R> {
+impl<E: Executor, R: FileRegistry + Copy + Send + Sync + 'static> Executor for Logged<E, R> {
     fn identity(&self) -> Result<DeviceIdentity<Vec<u8>>, Errno> {
         self.inner.identity()
     }
 
-    fn open(&self, events: Events) -> Result<Box<dyn Session>, Errno> {
-        Ok(Box::new(self.logged(self.inner.open(events))?))
+    fn open(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn Session>, Errno> {
+        Ok(Box::new(
+            self.logged(file, || self.inner.open(group, events, file))?,
+        ))
     }
 
     fn health(&self) -> Health {
@@ -89,11 +102,17 @@ impl<E: Executor, R: Registry + Copy + Send + Sync + 'static> Executor for Logge
     }
 }
 
-impl<E: InProcessExecutor, R: Registry + Copy + Send + Sync + 'static> InProcessExecutor
+impl<E: InProcessExecutor, R: FileRegistry + Copy + Send + Sync + 'static> InProcessExecutor
     for Logged<E, R>
 {
-    fn open_in_process(&self, events: Events) -> Result<Box<dyn InProcessSession>, Errno> {
-        Ok(Box::new(self.logged(self.inner.open_in_process(events))?))
+    fn open_in_process(
+        &self,
+        group: SessionGroup,
+        events: Events,
+        file: SessionFile,
+    ) -> Result<Box<dyn InProcessSession>, Errno> {
+        let open = || self.inner.open_in_process(group, events, file);
+        Ok(Box::new(self.logged(file, open)?))
     }
 }
 
@@ -116,14 +135,17 @@ impl<S: Session + ?Sized, R: Registry + Send> Session for LoggedSession<S, R> {
         reply
     }
 
-    fn call_deferred(
+    fn call_deferred_bounded(
         &mut self,
         nr: u32,
         args: &[u8],
         segments: &[u8],
+        max_return_segments: u32,
     ) -> Result<CallOutcome, CallError> {
         let started = Instant::now();
-        let outcome = self.inner.call_deferred(nr, args, segments);
+        let outcome = self
+            .inner
+            .call_deferred_bounded(nr, args, segments, max_return_segments);
         self.log_deferred(nr, args, segments, started, outcome)
     }
 
@@ -198,6 +220,17 @@ impl<S: InProcessSession + ?Sized, R: Registry> InProcess for LoggedSession<S, R
             error: failure(&file),
         });
         file
+    }
+
+    fn file_mapping(&mut self, len: u64) -> Result<FileMapping, CallError> {
+        let mapping = self.inner.file_mapping(len);
+        self.log.write(Event::FileMapping {
+            session: self.inner.id().0,
+            len,
+            writable: mapping.as_ref().ok().map(|mapping| mapping.writable),
+            error: failure(&mapping),
+        });
+        mapping
     }
 }
 
@@ -331,7 +364,9 @@ impl<S: Session + ?Sized, R: Registry> LoggedSession<S, R> {
         let session = self.inner.id().0;
         let errno = reply.as_ref().err().map(|error| error.errno().get());
         let request = match request {
-            SessionRequest::Call { nr, args, segments } => {
+            SessionRequest::Call {
+                nr, args, segments, ..
+            } => {
                 let unexpected = CallError::Refused(Errno::EIO);
                 let executed = match reply {
                     Ok(SessionReply::Executed(executed)) => Ok(executed),
@@ -358,6 +393,7 @@ impl<S: Session + ?Sized, R: Registry> LoggedSession<S, R> {
             },
             SessionRequest::Watch(_) => Requested::Watch,
             SessionRequest::WatchQueue(_) => Requested::WatchQueue,
+            SessionRequest::WatchFile(_) => Requested::WatchFile,
             SessionRequest::CancelWatch { .. } => Requested::CancelWatch,
             SessionRequest::Export(object) => Requested::Export {
                 object: object.get(),
@@ -374,6 +410,7 @@ impl<S: Session + ?Sized, R: Registry> LoggedSession<S, R> {
                 timeline: timeline.get(),
                 point,
             },
+            SessionRequest::DefaultBindQueue(vm) => Requested::DefaultBindQueue { vm },
         };
         let replied = match reply {
             Ok(SessionReply::Bytes(bytes) | SessionReply::Changes(bytes)) => {
@@ -505,13 +542,22 @@ impl Visitor for QueueWalk<'_> {
         sent::chain(self)
     }
 
-    fn syncs<S: Syncs>(
+    fn syncs<S: WaitSyncs + SignalSyncs>(
         &mut self,
-        _: &mut u64,
-        count: &mut u32,
+        SyncArray { count, .. }: SyncArray<'_>,
         _: SubmittedWork,
     ) -> Result<(), WireError> {
         sent::syncs(self, *count).map(drop)
+    }
+
+    fn split_syncs<W: WaitSyncs, S: SignalSyncs>(
+        &mut self,
+        waits: SyncArray<'_>,
+        signals: SyncArray<'_>,
+        _: SubmittedWork,
+    ) -> Result<(), WireError> {
+        sent::syncs(self, *waits.count).map(drop)?;
+        sent::syncs(self, *signals.count).map(drop)
     }
 
     fn record_list<R: RecordList>(

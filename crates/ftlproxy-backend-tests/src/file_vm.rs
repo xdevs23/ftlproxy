@@ -8,21 +8,21 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
-use ftlproxy_backend_objects::{Bind, Failure, Guest, HoldTimes, Objects};
+use ftlproxy_backend_objects::{Bind, Failure, Guest, HoldTimes, Objects, SessionPeers};
 use ftlproxy_core::drm::GemCloseArgs;
-use ftlproxy_core::walk::Completion;
+use ftlproxy_core::walk::{Completion, WalkError};
 use ftlproxy_executor::{
-    BindCall, CallError, InProcess, InProcessSession, MemoryBind, MemoryChange, MemoryError,
-    MemoryWatch, ObjectFile, ObjectFileError, Session,
+    BindCall, CallError, Denied, InProcess, InProcessSession, MemoryBind, MemoryChange,
+    MemoryError, MemoryWatch, ObjectFile, ObjectFileError, Session,
 };
-use ftlproxy_file_vm_stand_in::StandIn;
 use ftlproxy_file_vm_stand_in::uapi::{
-    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE,
-    IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_RECORD_SUBMIT, IOCTL_SUBMIT, IOCTL_VA,
-    QueueCreate, QueueDestroy, RECORD_KIND_BATCH, RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn,
-    RecordSubmitOut, Submit, SubmitRecord, SyncPoint, VA_OP_MAP, VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va,
-    VaOp,
+    BatchInfo, GEM_CREATE_HOST, GEM_CREATE_VM_PRIVATE, GemCreate, IOCTL_GEM_CREATE, IOCTL_MESSAGE,
+    IOCTL_QUEUE_CREATE, IOCTL_QUEUE_DESTROY, IOCTL_RECORD_SUBMIT, IOCTL_SPLIT_SUBMIT, IOCTL_SUBMIT,
+    IOCTL_VA, MESSAGE_REVERSE, Message, QueueCreate, QueueDestroy, RECORD_KIND_BATCH,
+    RECORD_KIND_WAIT, RecordSubmit, RecordSubmitIn, RecordSubmitOut, SplitSubmit, Submit,
+    SubmitRecord, SyncPoint, VA_OP_MAP, VA_OP_MAP_MEMORY, VA_OP_UNMAP, Va, VaOp,
 };
+use ftlproxy_file_vm_stand_in::{Refusal, StandIn};
 use ftlproxy_residency::Residency;
 use ftlproxy_residency_direct::Direct;
 use ftlproxy_residency_mirrored::Mirrored;
@@ -130,9 +130,11 @@ impl StandInSession {
             GemCreate::mut_from_bytes(&mut args).unwrap().handle = self.objects;
         } else if nr == ioc_nr(IOCTL_QUEUE_CREATE) {
             QueueCreate::mut_from_bytes(&mut args).unwrap().queue = QUEUE;
-        } else if nr == ioc_nr(IOCTL_SUBMIT) {
+        } else if nr == ioc_nr(IOCTL_SUBMIT) || nr == ioc_nr(IOCTL_SPLIT_SUBMIT) {
             self.points += 1;
             fence = Some(point(self.points));
+        } else if nr == ioc_nr(IOCTL_MESSAGE) {
+            args[size_of::<Message>()..].reverse();
         } else if nr == ioc_nr(IOCTL_RECORD_SUBMIT) {
             self.points += 1;
             fence = Some(point(self.points));
@@ -149,7 +151,6 @@ impl StandInSession {
             called,
             fence,
             banned_queue: None,
-            bind_queue: None,
         }
     }
 }
@@ -236,7 +237,10 @@ impl FileVmSetup {
                 bind,
                 None,
                 Box::new(guest),
-                unshared(),
+                SessionPeers {
+                    shares: unshared(),
+                    listed: crate::listed_alone(),
+                },
                 Arc::default(),
             ),
             executor,
@@ -263,6 +267,7 @@ impl FileVmSetup {
                 args: args.as_bytes(),
                 segments,
                 pages: &mut list,
+                max_return_segments: u32::MAX,
             },
             |_| Ok(()),
         )?;
@@ -284,6 +289,7 @@ impl FileVmSetup {
             size: PAGE,
             flags,
             handle: 0,
+            map_offset: 0,
         };
         let runs = [PageRun { addr, len: PAGE }];
         let (created, _) = self.forward(IOCTL_GEM_CREATE, &create, &[], Some(&runs))?;
@@ -299,6 +305,7 @@ impl FileVmSetup {
             size: PAGE,
             flags: GEM_CREATE_HOST,
             handle: 0,
+            map_offset: 0,
         };
         let (created, _) = self.forward(IOCTL_GEM_CREATE, &create, &[], None).unwrap();
         created.handle
@@ -397,6 +404,38 @@ fn refused<T: core::fmt::Debug>(result: Result<T, Failure>) -> Errno {
         Err(Failure::Refused { errno, .. }) => errno,
         other => panic!("{other:?} is no refusal"),
     }
+}
+
+fn denied<T: core::fmt::Debug>(result: Result<T, Failure>) -> Option<Refusal> {
+    match result {
+        Err(Failure::Denied {
+            denied: Denied::Walk(WalkError::Visitor(rule)),
+            ..
+        }) => rule.downcast().copied(),
+        other => panic!("{other:?} is not a walk denied by a rule"),
+    }
+}
+
+fn split_submit(
+    queue: QueueId,
+    waits: &[SyncPoint],
+    signals: &[SyncPoint],
+) -> (SplitSubmit, Vec<u8>) {
+    let mut segments = Vec::new();
+    for entries in [waits, signals]
+        .into_iter()
+        .filter(|entries| !entries.is_empty())
+    {
+        segment::append(&mut segments, entries.as_bytes()).unwrap();
+    }
+    let split = SplitSubmit {
+        queue: queue.get(),
+        num_waits: u32::try_from(waits.len()).unwrap(),
+        num_signals: u32::try_from(signals.len()).unwrap(),
+        address: 0x10_0000,
+        ..SplitSubmit::default()
+    };
+    (split, segments)
 }
 
 fn point(point: u64) -> Fence {
@@ -626,4 +665,98 @@ fn record_list_exec_syncs_mirrored_guest_ram_and_returns_union_scalar() {
         "Mirrored reads back changed object pages when record_list exec completes"
     );
     assert_eq!(setup.guest(RAM, 16), [[0x5A; 8], [0x7E; 8]].concat());
+}
+
+#[test]
+fn the_backend_forwards_a_message_with_the_payload_after_the_struct() {
+    let mut setup = FileVmSetup::direct(Some(Completion::Syncobj));
+    let head = size_of::<Message>();
+    let mut args = [0u8; size_of::<Message>() + 10];
+    let reverse = Message {
+        kind: MESSAGE_REVERSE,
+        pad: 0,
+    };
+    args[..head].copy_from_slice(reverse.as_bytes());
+    args[head..].copy_from_slice(b"0123456789");
+    let (returned, fence) = setup.forward(IOCTL_MESSAGE, &args, &[], None).unwrap();
+    assert_eq!(fence, None);
+    assert_eq!(&returned[..head], reverse.as_bytes());
+    assert_eq!(&returned[head..], b"9876543210");
+    assert_eq!(setup.seen(), [Seen::Call(ioc_nr(IOCTL_MESSAGE))]);
+
+    let unknown = Message {
+        kind: MESSAGE_REVERSE + 1,
+        pad: 0,
+    };
+    args[..head].copy_from_slice(unknown.as_bytes());
+    let refused = setup.forward(IOCTL_MESSAGE, &args, &[], None);
+    assert_eq!(denied(refused), Some(Refusal::UnknownMessage));
+    assert_eq!(setup.seen(), [], "the backend did not call the executor");
+}
+
+#[test]
+fn the_backend_writes_mirrored_guest_ram_before_a_split_submission_and_reads_changes_after() {
+    let mut setup = FileVmSetup::mirrored(Some(Completion::Syncobj));
+    let object = setup.create(RAM);
+    setup.va(&[map(object, 0x10_0000)]).unwrap();
+    let queue = setup.queue().unwrap();
+    setup.forget_seen();
+
+    setup
+        .memory
+        .write_slice(&[0x5A; 8], GuestAddress(RAM))
+        .unwrap();
+    let (split, segments) = split_submit(queue, &[], &[]);
+    let (returned, fence) = setup
+        .forward(IOCTL_SPLIT_SUBMIT, &split, &segments, None)
+        .unwrap();
+    assert_eq!((returned, fence), (split, Some(point(1))));
+    assert_eq!(
+        setup.seen(),
+        [
+            Seen::Write(vec![object]),
+            Seen::Call(ioc_nr(IOCTL_SPLIT_SUBMIT))
+        ]
+    );
+
+    assert_eq!(
+        setup.executor.changes.insert(object, (8, vec![0x7E; 8])),
+        None
+    );
+    let signalled = [SessionEvent::FenceSignalled(point(1))];
+    assert_eq!(setup.report(&signalled), signalled);
+    assert_eq!(
+        setup.seen(),
+        [Seen::ReadChanged(vec![object]), Seen::Hold, Seen::Resume]
+    );
+    assert_eq!(setup.guest(RAM, 16), [[0x5A; 8], [0x7E; 8]].concat());
+}
+
+#[test]
+fn the_backend_forwards_a_split_submission_only_with_valid_entries_in_both_arrays() {
+    let mut setup = FileVmSetup::direct(Some(Completion::Syncobj));
+    let queue = setup.queue().unwrap();
+    assert_eq!(setup.submit(queue), point(1));
+    setup.forget_seen();
+
+    let wait = SyncPoint {
+        handle: queue.get(),
+        pad: 0,
+        point: 1,
+    };
+    let (split, segments) = split_submit(queue, &[wait], &[]);
+    let (returned, fence) = setup
+        .forward(IOCTL_SPLIT_SUBMIT, &split, &segments, None)
+        .unwrap();
+    assert_eq!((returned, fence), (split, Some(point(2))));
+    assert_eq!(setup.seen(), [Seen::Call(ioc_nr(IOCTL_SPLIT_SUBMIT))]);
+
+    let at_point_0 = SyncPoint { point: 0, ..wait };
+    let (split, segments) = split_submit(queue, &[at_point_0], &[]);
+    let wait_refused = setup.forward(IOCTL_SPLIT_SUBMIT, &split, &segments, None);
+    assert_eq!(denied(wait_refused), Some(Refusal::TimelinePoint));
+    let (split, segments) = split_submit(queue, &[wait], &[at_point_0]);
+    let signal_refused = setup.forward(IOCTL_SPLIT_SUBMIT, &split, &segments, None);
+    assert_eq!(denied(signal_refused), Some(Refusal::TimelinePoint));
+    assert_eq!(setup.seen(), [], "the backend did not call the executor");
 }

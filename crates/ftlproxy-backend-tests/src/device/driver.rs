@@ -15,7 +15,7 @@ use ftlproxy_uapi::narrow;
 use ftlproxy_uapi_xe::{DRM_XE_GEM_CPU_CACHING_WC, DrmXeGemCreate};
 use ftlproxy_vhost_test_frontend::{self as vhost_frontend, SplitQueue};
 use ftlproxy_wire::session::{Executed, ObjectId};
-use ftlproxy_wire::{Call, Called, Reply, Request, RequestId, SessionId};
+use ftlproxy_wire::{Call, Called, Reply, Request, RequestId, SessionFile, SessionId};
 use ftlproxy_xe::nr::GEM_CREATE;
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -216,7 +216,11 @@ impl Driver {
     }
 
     pub(super) fn open(&mut self, id: u64) -> SessionId {
-        let mut frame = self.request(id, &Request::OpenSession);
+        self.open_file(id, SessionFile::Render)
+    }
+
+    pub(super) fn open_file(&mut self, id: u64, file: SessionFile) -> SessionId {
+        let mut frame = self.request(id, &Request::OpenSession { file });
         let Reply::SessionOpened { session } = reply(&mut frame, id) else {
             panic!("a session opens");
         };
@@ -224,7 +228,12 @@ impl Driver {
     }
 
     pub(super) fn open_unused_session(&mut self, id: u64) {
-        let mut frame = self.request(id, &Request::OpenSession);
+        let mut frame = self.request(
+            id,
+            &Request::OpenSession {
+                file: SessionFile::Render,
+            },
+        );
         assert!(matches!(reply(&mut frame, id), Reply::SessionOpened { .. }));
     }
 

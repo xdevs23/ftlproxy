@@ -3,7 +3,9 @@
 //! The sync entries of `EXEC` and `VM_BIND`, after `xe_sync_entry_parse` in
 //! `drivers/gpu/drm/xe/xe_sync.c` of Linux 7.2.9.
 
-use ftlproxy_core::walk::{Completion, Rule, Signal, SubmittedWork, SyncUse, Syncs, Visitor, Walk};
+use ftlproxy_core::walk::{
+    Completion, Rule, Signal, SignalSyncs, SubmittedWork, SyncUse, Syncs, Visitor, WaitSyncs, Walk,
+};
 use ftlproxy_uapi_xe::{
     DRM_XE_MAX_SYNCS, DRM_XE_SYNC_FLAG_SIGNAL, DRM_XE_SYNC_TYPE_SYNCOBJ,
     DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ, DRM_XE_SYNC_TYPE_USER_FENCE, DrmXeSync,
@@ -67,8 +69,42 @@ impl Walk for Sync {
     }
 }
 
+impl Sync {
+    /// The entry that makes a submission signal `signal` when it completes.
+    #[must_use]
+    pub fn signal_entry(signal: Signal) -> DrmXeSync {
+        match signal {
+            Signal::Timeline { handle, point } => {
+                timeline_syncobj_entry(DRM_XE_SYNC_FLAG_SIGNAL, handle, point)
+            }
+            Signal::UserFence { addr, value } => {
+                let mut sync = DrmXeSync {
+                    flags: DRM_XE_SYNC_FLAG_SIGNAL,
+                    type_: DRM_XE_SYNC_TYPE_USER_FENCE,
+                    timeline_value: value,
+                    ..Default::default()
+                };
+                sync.anon_1.bindgen_union_field = [addr];
+                sync
+            }
+        }
+    }
+}
+
+fn timeline_syncobj_entry(flags: u32, handle: u32, point: u64) -> DrmXeSync {
+    let mut sync = DrmXeSync {
+        flags,
+        type_: DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
+        timeline_value: point,
+        ..Default::default()
+    };
+    let halves: &mut [u32; 2] = zerocopy::transmute_mut!(&mut sync.anon_1.bindgen_union_field);
+    *halves = [handle, 0];
+    sync
+}
+
 impl Syncs for Sync {
-    const MAX_HOST_SYNCS: Option<u32> = Some(DRM_XE_MAX_SYNCS - 1);
+    const MAX_ENTRIES: Option<u32> = Some(DRM_XE_MAX_SYNCS);
 
     fn check(s: &DrmXeSync, work: SubmittedWork) -> Result<(), &'static dyn Rule> {
         let signal = s.flags == DRM_XE_SYNC_FLAG_SIGNAL;
@@ -89,33 +125,16 @@ impl Syncs for Sync {
         }
         Ok(())
     }
+}
 
-    fn signal(signal: Signal) -> DrmXeSync {
-        let mut sync = DrmXeSync {
-            flags: DRM_XE_SYNC_FLAG_SIGNAL,
-            ..Default::default()
-        };
-        match signal {
-            Signal::Timeline { handle, point } => {
-                sync.type_ = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ;
-                let halves: &mut [u32; 2] =
-                    zerocopy::transmute_mut!(&mut sync.anon_1.bindgen_union_field);
-                *halves = [handle, 0];
-                sync.timeline_value = point;
-            }
-            Signal::UserFence { addr, value } => {
-                sync.type_ = DRM_XE_SYNC_TYPE_USER_FENCE;
-                sync.anon_1.bindgen_union_field = [addr];
-                sync.timeline_value = value;
-            }
-        }
-        sync
-    }
-
+impl WaitSyncs for Sync {
     fn wait_on_queue(queue: u32, point: u64) -> DrmXeSync {
-        let handle = queue;
-        let mut sync = Sync::signal(Signal::Timeline { handle, point });
-        sync.flags = 0;
-        sync
+        timeline_syncobj_entry(0, queue, point)
+    }
+}
+
+impl SignalSyncs for Sync {
+    fn signal(signal: Signal) -> Result<DrmXeSync, &'static dyn Rule> {
+        Ok(Sync::signal_entry(signal))
     }
 }

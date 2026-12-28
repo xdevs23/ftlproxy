@@ -23,6 +23,7 @@ mod deferred_bind;
 mod display;
 mod driver;
 mod fake;
+mod file_mapping;
 mod hello_delay;
 mod in_process;
 mod lifecycle;
