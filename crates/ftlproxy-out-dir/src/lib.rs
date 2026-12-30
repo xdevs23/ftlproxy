@@ -84,7 +84,6 @@ impl NextStep for OutFileUnwritten {
     }
 }
 
-#[must_use]
 pub fn finish_build_script(result: Result<(), impl Error + NextStep>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,

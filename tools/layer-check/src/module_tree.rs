@@ -20,7 +20,7 @@ struct Scope {
 impl Scope {
     fn of_mod_rs(file: &Path) -> Scope {
         Scope {
-            directory: file.parent().map(Path::to_owned).unwrap_or_default(),
+            directory: file.parent().map_or_default(Path::to_owned),
             module_directory: None,
             module_files: Presence::Required,
         }

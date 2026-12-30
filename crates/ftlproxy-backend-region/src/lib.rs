@@ -64,7 +64,7 @@ impl Region {
         let huge_page = huge_page.filter(|huge_page| {
             huge_page.get() > page.get()
                 && huge_page.get().is_multiple_of(page.get())
-                && huge_page.get().is_power_of_two()
+                && huge_page.is_power_of_two()
         });
         Region {
             size: size.get(),

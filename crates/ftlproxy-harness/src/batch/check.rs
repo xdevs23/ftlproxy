@@ -42,9 +42,8 @@ fn print_judged_plan(judged: &JudgedPlan) {
             print!("{}", judgement.outcome_lines("", run_dir.display()));
         }
         PlanJudgement::WithoutEvidence { run_dir, state } => {
-            let run_dir = (run_dir.as_ref())
-                .map(|dir| format!(", in {}", dir.display()))
-                .unwrap_or_default();
+            let run_dir =
+                (run_dir.as_ref()).map_or_default(|dir| format!(", in {}", dir.display()));
             let why = match state {
                 PlanWithoutEvidence::RunFailed(failure) => failure.line(),
                 PlanWithoutEvidence::NotRun => "it did not run".to_owned(),

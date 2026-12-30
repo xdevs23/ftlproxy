@@ -106,7 +106,6 @@ impl Hooks for NoHooks {
     type Error = Infallible;
 }
 
-#[must_use]
 pub fn run<H: Hooks>(options: &Options, hooks: &H) -> ExitCode {
     let served = if let Some(dir) = &options.log_dir {
         LogFile::create(dir, "ftlproxy-relay")

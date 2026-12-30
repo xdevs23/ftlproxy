@@ -72,7 +72,6 @@ impl Registrations {
     }
 }
 
-#[must_use]
 pub fn write_registrations(crate_dir: &Path) -> ExitCode {
     finish_build_script(write_registrations_into_out_dir(crate_dir))
 }
