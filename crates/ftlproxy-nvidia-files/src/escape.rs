@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 
 use ftlproxy_host_driver::call;
 use ftlproxy_report::Outcome;
-use ftlproxy_uapi::drm::{_IOC_READ, _IOC_WRITE};
+use ftlproxy_uapi::drm::{IOC_READ, IOC_WRITE};
 use ftlproxy_uapi::{ioc, ioc_resized};
 use ftlproxy_uapi_nvidia::escape::{CARD_INFO, CHECK_VERSION_STR, STATUS_CODE};
 use ftlproxy_uapi_nvidia::rm::{
@@ -150,13 +150,12 @@ impl Escapes<'_> {
     }
 
     pub(crate) fn zeroed(&self, nr: u8, size: usize) -> Result<Report, Failure> {
-        let fits =
-            u32::try_from(size).is_ok_and(|bytes| bytes <= ftlproxy_uapi::drm::_IOC_SIZEMASK);
+        let fits = u32::try_from(size).is_ok_and(|bytes| bytes <= ftlproxy_uapi::drm::IOC_SIZEMASK);
         if !fits {
             return Err(Failure::Oversized(size));
         }
         let mut params = vec![0; size];
-        let cmd = ioc(_IOC_READ | _IOC_WRITE, NV_IOCTL_MAGIC, nr, size);
+        let cmd = ioc(IOC_READ | IOC_WRITE, NV_IOCTL_MAGIC, nr, size);
         // SAFETY: `params` is a zero-initialized mutable buffer matching the size encoded in `cmd`.
         // This diagnostic CLI passes caller-selected `(nr, size)` to the guest kernel module,
         // which forwards only commands with registered walks that reject unmarshaled pointers.

@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use ftlproxy_uapi::drm::{
-    _IOC_READ, _IOC_SIZEMASK, _IOC_WRITE, DRM_COMMAND_BASE, DRM_COMMAND_END, DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE, DRM_COMMAND_END, DRM_IOCTL_BASE, IOC_READ, IOC_SIZEMASK, IOC_WRITE,
 };
 use ftlproxy_uapi::{Ioctl, ioc};
 
@@ -173,7 +173,7 @@ pub struct CallerSizedIoctl {
 impl CallerSizedIoctl {
     pub(crate) fn cmd(&self) -> u32 {
         ioc(
-            _IOC_READ | _IOC_WRITE,
+            IOC_READ | IOC_WRITE,
             DRM_IOCTL_BASE,
             self.nr,
             self.argument.len(),
@@ -206,9 +206,9 @@ impl<'de> Deserialize<'de> for CallerSizedIoctl {
                  has a number from {DRM_COMMAND_BASE:#x} to below {DRM_COMMAND_END:#x}"
             )));
         }
-        if !u32::try_from(argument.len()).is_ok_and(|len| len <= _IOC_SIZEMASK) {
+        if !u32::try_from(argument.len()).is_ok_and(|len| len <= IOC_SIZEMASK) {
             return Err(D::Error::custom(format!(
-                "a caller_sized_ioctl action has {} argument bytes, more than the {_IOC_SIZEMASK} \
+                "a caller_sized_ioctl action has {} argument bytes, more than the {IOC_SIZEMASK} \
                  that a command encodes",
                 argument.len()
             )));

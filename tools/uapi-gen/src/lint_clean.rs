@@ -17,6 +17,7 @@ pub(crate) fn satisfy_lints(file: &mut File) -> syn::Result<()> {
     let mut rewrite = Rewrite {
         error: None,
         renamed_fields: Vec::new(),
+        taken_consts: Vec::new(),
     };
     rewrite.visit_file_mut(file);
     rewrite.error.map_or(Ok(()), Err)
@@ -25,6 +26,7 @@ pub(crate) fn satisfy_lints(file: &mut File) -> syn::Result<()> {
 struct Rewrite {
     error: Option<syn::Error>,
     renamed_fields: Vec<((String, String), Ident)>,
+    taken_consts: Vec<String>,
 }
 
 impl Rewrite {
@@ -39,6 +41,14 @@ impl Rewrite {
 impl VisitMut for Rewrite {
     fn visit_file_mut(&mut self, file: &mut File) {
         file.items.retain(|item| !is_default_impl(item));
+        self.taken_consts = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Const(constant) if constant.ident != "_" => Some(constant.ident.to_string()),
+                _ => None,
+            })
+            .collect();
         visit_mut::visit_file_mut(self, file);
     }
 
@@ -55,9 +65,24 @@ impl VisitMut for Rewrite {
                 }
             }
         } else {
-            let name = item.ident.to_string();
-            if name.chars().any(char::is_lowercase) {
-                item.ident = Ident::new(&snake_case(&name).to_uppercase(), item.ident.span());
+            let original = item.ident.to_string();
+            let mut name = if original.chars().any(char::is_lowercase) {
+                snake_case(&original).to_uppercase()
+            } else {
+                original.clone()
+            };
+            if matches!(item.vis, Visibility::Public(_)) && name.starts_with('_') {
+                let mut candidate = strip_leading_underscores(&name).to_uppercase();
+                while syn::parse_str::<Ident>(&candidate).is_err()
+                    || self.taken_consts.contains(&candidate)
+                {
+                    candidate.push('_');
+                }
+                self.taken_consts.push(candidate.clone());
+                name = candidate;
+            }
+            if name != original {
+                item.ident = Ident::new(&name, item.ident.span());
             }
             document(&mut item.attrs, &item.vis, "constant", &item.ident);
         }
@@ -344,6 +369,20 @@ mod tests {
             pub const SAMPLE_Y8___U8_V8: u32 = 1;
             #[doc = " The constant `ALREADY_UPPER`."]
             pub const ALREADY_UPPER: u32 = 2;
+        "#;
+        assert_eq!(rewritten(code), parsed(expected));
+    }
+
+    #[test]
+    fn public_underscore_constants_strip_leading_underscores_without_colliding() {
+        let code = "pub const _IOC_READ: u32 = 2; pub const _FOO: u32 = 1; pub const FOO: u32 = 2;";
+        let expected = r#"
+            #[doc = " The constant `IOC_READ`."]
+            pub const IOC_READ: u32 = 2;
+            #[doc = " The constant `FOO_`."]
+            pub const FOO_: u32 = 1;
+            #[doc = " The constant `FOO`."]
+            pub const FOO: u32 = 2;
         "#;
         assert_eq!(rewritten(code), parsed(expected));
     }

@@ -3,8 +3,8 @@
 //! The argument structs and the commands of the stand-in driver.
 
 use ftlproxy_uapi::drm::{
-    _IOC_DIRSHIFT, _IOC_NRSHIFT, _IOC_READ, _IOC_SIZESHIFT, _IOC_TYPESHIFT, _IOC_WRITE,
-    DRM_COMMAND_BASE, DRM_IOCTL_BASE,
+    DRM_COMMAND_BASE, DRM_IOCTL_BASE, IOC_DIRSHIFT, IOC_NRSHIFT, IOC_READ, IOC_SIZESHIFT,
+    IOC_TYPESHIFT, IOC_WRITE,
 };
 use ftlproxy_uapi::narrow_u32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -341,10 +341,10 @@ pub struct SyncPoint {
 }
 
 const fn iowr(nr: u32, size: usize) -> u32 {
-    ((_IOC_READ | _IOC_WRITE) << _IOC_DIRSHIFT)
-        | (narrow_u32(size as u64) << _IOC_SIZESHIFT)
-        | ((DRM_IOCTL_BASE as u32) << _IOC_TYPESHIFT)
-        | (nr << _IOC_NRSHIFT)
+    ((IOC_READ | IOC_WRITE) << IOC_DIRSHIFT)
+        | (narrow_u32(size as u64) << IOC_SIZESHIFT)
+        | ((DRM_IOCTL_BASE as u32) << IOC_TYPESHIFT)
+        | (nr << IOC_NRSHIFT)
 }
 
 /// The command of [`GemCreate`].

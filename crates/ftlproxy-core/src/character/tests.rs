@@ -110,8 +110,8 @@ fn a_command_calls_the_ioctl_that_has_it() {
 #[test]
 fn a_command_that_differs_from_the_one_of_its_ioctl_calls_none() {
     let resized = ftlproxy_uapi::ioc_resized(DRM_IOCTL_GEM_CLOSE, 4).unwrap();
-    let other_type = DRM_IOCTL_GEM_CLOSE ^ (1 << ftlproxy_uapi::drm::_IOC_TYPESHIFT);
-    let other_direction = DRM_IOCTL_GEM_CLOSE | (2 << ftlproxy_uapi::drm::_IOC_DIRSHIFT);
+    let other_type = DRM_IOCTL_GEM_CLOSE ^ (1 << ftlproxy_uapi::drm::IOC_TYPESHIFT);
+    let other_direction = DRM_IOCTL_GEM_CLOSE | (2 << ftlproxy_uapi::drm::IOC_DIRSHIFT);
     for cmd in [resized, other_type, other_direction] {
         assert_eq!(called_ioctl(&Control, cmd), None, "{cmd:#x}");
     }

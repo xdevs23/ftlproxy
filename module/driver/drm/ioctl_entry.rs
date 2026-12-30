@@ -145,7 +145,7 @@ unsafe fn run_caller_sized(
     cmd: u32,
 ) -> Result {
     let len = ioc_size(cmd);
-    let takes = (cmd >> drm::_IOC_DIRSHIFT) & drm::_IOC_DIRMASK & drm::_IOC_WRITE != 0;
+    let takes = (cmd >> drm::IOC_DIRSHIFT) & drm::IOC_DIRMASK & drm::IOC_WRITE != 0;
     let (reader, mut writer) = UserSlice::new(user, len).reader_writer();
     let mut args = KVVec::new();
     if takes {

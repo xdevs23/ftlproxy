@@ -8,9 +8,7 @@ use core::ptr::NonNull;
 use ftlproxy_driver::drm::{self, DrmFile, Files, Registration};
 use ftlproxy_driver::function::Function;
 use ftlproxy_driver::pci_driver::{Driver, Probe};
-use ftlproxy_uapi::drm::{
-    _IOC_READ, _IOC_WRITE, DRM_COMMAND_BASE, DRM_COMMAND_END, DRM_IOCTL_BASE,
-};
+use ftlproxy_uapi::drm::{DRM_COMMAND_BASE, DRM_COMMAND_END, DRM_IOCTL_BASE, IOC_READ, IOC_WRITE};
 use ftlproxy_uapi::{ioc, with_ioctl, Ioctl};
 use ftlproxy_uapi_xe::XE_IOCTLS;
 use ftlproxy_wire::{PciConfigHeader, PCI_CONFIG_HEADER_LEN};
@@ -81,7 +79,7 @@ const LAST_DRIVER_IOCTL: u8 = {
 /// The caller-sized ioctl of the spike. Its callee reverses the argument bytes after the first
 /// one, and then fails with `EIO` unless the first byte is 0.
 const REVERSE: Ioctl = Ioctl::new(
-    ioc(_IOC_READ | _IOC_WRITE, DRM_IOCTL_BASE, LAST_DRIVER_IOCTL, 1),
+    ioc(IOC_READ | IOC_WRITE, DRM_IOCTL_BASE, LAST_DRIVER_IOCTL, 1),
     c"SPIKE_REVERSE",
 );
 

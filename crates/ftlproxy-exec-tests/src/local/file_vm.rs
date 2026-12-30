@@ -25,7 +25,7 @@ use ftlproxy_file_vm_stand_in::uapi::{
 };
 use ftlproxy_host_driver::page_size;
 use ftlproxy_mutex_lock::lock;
-use ftlproxy_uapi::drm::{_IOC_SIZEMASK, _IOC_SIZESHIFT};
+use ftlproxy_uapi::drm::{IOC_SIZEMASK, IOC_SIZESHIFT};
 use ftlproxy_uapi::ioc_nr;
 use ftlproxy_wire::session::{Fence, ObjectId, SessionEvent, SessionVm};
 use ftlproxy_wire::{Errno, SessionId};
@@ -614,8 +614,8 @@ fn a_caller_sized_call_runs_on_the_node_with_a_command_that_encodes_the_call_len
         [message.as_bytes(), b"daolyap"].concat(),
         "the returned bytes contain the message, then the payload that the node reversed"
     );
-    let size_field = _IOC_SIZEMASK << _IOC_SIZESHIFT;
-    let call_length = u32::try_from(args.len()).unwrap() << _IOC_SIZESHIFT;
+    let size_field = IOC_SIZEMASK << IOC_SIZESHIFT;
+    let call_length = u32::try_from(args.len()).unwrap() << IOC_SIZESHIFT;
     assert_eq!(
         node.commands(),
         [(IOCTL_MESSAGE & !size_field) | call_length]

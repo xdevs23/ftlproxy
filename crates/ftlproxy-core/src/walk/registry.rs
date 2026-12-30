@@ -3,7 +3,7 @@
 use core::convert::Infallible;
 use core::ops::RangeInclusive;
 
-use ftlproxy_uapi::drm::_IOC_SIZEMASK;
+use ftlproxy_uapi::drm::IOC_SIZEMASK;
 use ftlproxy_uapi::{ioc_nr, ioc_resized, ioc_size};
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -287,7 +287,7 @@ impl<V: Visitor> Ioctl<V> {
     }
 }
 
-const LARGEST_ARGUMENT_SIZE: usize = _IOC_SIZEMASK as usize;
+const LARGEST_ARGUMENT_SIZE: usize = IOC_SIZEMASK as usize;
 
 fn select<W: Walk>(args: &[u8]) -> Option<u32> {
     W::selector(&W::Struct::read_from_prefix(args).ok()?.0)

@@ -5,7 +5,7 @@ extern crate std;
 use core::any::TypeId;
 use std::vec::Vec;
 
-use ftlproxy_uapi::drm::{_IOC_NRSHIFT, _IOC_SIZEMASK, _IOC_SIZESHIFT};
+use ftlproxy_uapi::drm::{IOC_NRSHIFT, IOC_SIZEMASK, IOC_SIZESHIFT};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::super::recorder::{Recorder, Seen};
@@ -15,7 +15,7 @@ use super::*;
 const TOY_SIZE: u32 = 24;
 const _: () = assert!(size_of::<Toy>() == TOY_SIZE as usize);
 
-const TOY_CMD: u32 = (0x40 << _IOC_NRSHIFT) | (TOY_SIZE << _IOC_SIZESHIFT);
+const TOY_CMD: u32 = (0x40 << IOC_NRSHIFT) | (TOY_SIZE << IOC_SIZESHIFT);
 
 #[derive(FromBytes, IntoBytes, Immutable, Default)]
 #[repr(C)]
@@ -193,8 +193,8 @@ fn a_denied_payload_stops_the_walk_before_the_struct() {
 fn a_caller_sized_ioctl_accepts_lengths_from_the_struct_size_to_ioc_sizemask_only() {
     let ioctl = Ioctl::<Recorder>::caller_sized::<ToyWalk, TOY_CMD>();
     let resized =
-        |len: usize| (0x40 << _IOC_NRSHIFT) | (u32::try_from(len).unwrap() << _IOC_SIZESHIFT);
-    let (struct_size, largest_size) = (size_of::<Toy>(), _IOC_SIZEMASK as usize);
+        |len: usize| (0x40 << IOC_NRSHIFT) | (u32::try_from(len).unwrap() << IOC_SIZESHIFT);
+    let (struct_size, largest_size) = (size_of::<Toy>(), IOC_SIZEMASK as usize);
     assert_eq!(ioctl.command(struct_size), Ok(TOY_CMD));
     assert_eq!(ioctl.command(struct_size + 3), Ok(resized(struct_size + 3)));
     assert_eq!(ioctl.command(largest_size), Ok(resized(largest_size)));
@@ -212,7 +212,7 @@ fn a_caller_sized_ioctl_accepts_lengths_from_the_struct_size_to_ioc_sizemask_onl
 #[test]
 fn a_caller_sized_call_of_a_length_that_the_ioctl_does_not_accept_is_not_walked() {
     let ioctl = Ioctl::<Recorder>::caller_sized::<ToyWalk, TOY_CMD>();
-    let (struct_size, largest_size) = (size_of::<Toy>(), _IOC_SIZEMASK as usize);
+    let (struct_size, largest_size) = (size_of::<Toy>(), IOC_SIZEMASK as usize);
     for len in [struct_size - 1, largest_size + 1] {
         let mut args = toy_bytes();
         args.resize(len, 0);

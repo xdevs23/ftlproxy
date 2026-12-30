@@ -4,7 +4,7 @@ extern crate std;
 
 use std::vec::Vec;
 
-use ftlproxy_uapi::drm::{_IOC_NRSHIFT, _IOC_SIZESHIFT};
+use ftlproxy_uapi::drm::{IOC_NRSHIFT, IOC_SIZESHIFT};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use ftlproxy_core::walk::{Fit, Ioctl, Report, Visitor, Walk, WalkError};
@@ -14,7 +14,7 @@ use crate::{Counterpart, LengthsOverflow, Reported, walk_each};
 const TOY_SIZE: u32 = 16;
 const _: () = assert!(size_of::<Toy>() == TOY_SIZE as usize);
 
-const TOY_CMD: u32 = (0x40 << _IOC_NRSHIFT) | (TOY_SIZE << _IOC_SIZESHIFT);
+const TOY_CMD: u32 = (0x40 << IOC_NRSHIFT) | (TOY_SIZE << IOC_SIZESHIFT);
 
 #[derive(FromBytes, IntoBytes, Immutable, Default)]
 #[repr(C)]

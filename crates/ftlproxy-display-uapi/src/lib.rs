@@ -180,7 +180,7 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use ftlproxy_uapi::drm::{_IOC_DIRSHIFT, _IOC_READ, _IOC_TYPESHIFT, _IOC_WRITE};
+    use ftlproxy_uapi::drm::{IOC_DIRSHIFT, IOC_READ, IOC_TYPESHIFT, IOC_WRITE};
     use ftlproxy_uapi::{ioc_nr, ioc_size};
     use zerocopy::{FromBytes, IntoBytes};
 
@@ -205,36 +205,36 @@ mod tests {
         let cases = [
             (
                 IOCTL_EXPORT_BUFFER,
-                _IOC_READ | _IOC_WRITE,
+                IOC_READ | IOC_WRITE,
                 0x01,
                 size_of::<ExportBuffer>(),
             ),
-            (IOCTL_SYNC_BUFFER, _IOC_WRITE, 0x02, size_of::<SyncBuffer>()),
+            (IOCTL_SYNC_BUFFER, IOC_WRITE, 0x02, size_of::<SyncBuffer>()),
             (
                 IOCTL_EXPORT_TIMELINE,
-                _IOC_READ | _IOC_WRITE,
+                IOC_READ | IOC_WRITE,
                 0x03,
                 size_of::<ExportTimeline>(),
             ),
             (
                 IOCTL_SIGNAL_ACQUIRE,
-                _IOC_WRITE,
+                IOC_WRITE,
                 0x04,
                 size_of::<SignalAcquire>(),
             ),
             (
                 IOCTL_WAIT_RELEASE,
-                _IOC_WRITE,
+                IOC_WRITE,
                 0x05,
                 size_of::<WaitRelease>(),
             ),
-            (IOCTL_RELEASE, _IOC_WRITE, 0x06, size_of::<Release>()),
+            (IOCTL_RELEASE, IOC_WRITE, 0x06, size_of::<Release>()),
         ];
 
         for (cmd, expected_dir, expected_nr, expected_size) in cases {
-            assert_eq!(cmd >> _IOC_DIRSHIFT, expected_dir);
+            assert_eq!(cmd >> IOC_DIRSHIFT, expected_dir);
             assert_eq!(
-                (cmd >> _IOC_TYPESHIFT) & 0xff,
+                (cmd >> IOC_TYPESHIFT) & 0xff,
                 u32::from(DISPLAY_IOCTL_MAGIC)
             );
             assert_eq!(ioc_nr(cmd), expected_nr);

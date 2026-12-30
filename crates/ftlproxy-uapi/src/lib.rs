@@ -189,57 +189,57 @@ pub const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u32 {
     let ty = ty as u32;
     let nr = nr as u32;
     assert!(
-        dir <= drm::_IOC_DIRMASK,
+        dir <= drm::IOC_DIRMASK,
         "ioctl direction exceeds _IOC_DIRMASK"
     );
-    assert!(ty <= drm::_IOC_TYPEMASK, "ioctl type exceeds _IOC_TYPEMASK");
-    assert!(nr <= drm::_IOC_NRMASK, "ioctl number exceeds _IOC_NRMASK");
+    assert!(ty <= drm::IOC_TYPEMASK, "ioctl type exceeds _IOC_TYPEMASK");
+    assert!(nr <= drm::IOC_NRMASK, "ioctl number exceeds _IOC_NRMASK");
     assert!(
-        size <= drm::_IOC_SIZEMASK as usize,
+        size <= drm::IOC_SIZEMASK as usize,
         "ioctl argument size exceeds _IOC_SIZEMASK"
     );
     let size = narrow_u32(size as u64);
-    (dir << drm::_IOC_DIRSHIFT)
-        | (ty << drm::_IOC_TYPESHIFT)
-        | (nr << drm::_IOC_NRSHIFT)
-        | (size << drm::_IOC_SIZESHIFT)
+    (dir << drm::IOC_DIRSHIFT)
+        | (ty << drm::IOC_TYPESHIFT)
+        | (nr << drm::IOC_NRSHIFT)
+        | (size << drm::IOC_SIZESHIFT)
 }
 
 /// Encodes a write-only ioctl command (`_IOW`) for argument type `T`.
 #[must_use]
 pub const fn iow<T>(ty: u8, nr: u8) -> u32 {
-    ioc(drm::_IOC_WRITE, ty, nr, size_of::<T>())
+    ioc(drm::IOC_WRITE, ty, nr, size_of::<T>())
 }
 
 /// Encodes a read-write ioctl command (`_IOWR`) for argument type `T`.
 #[must_use]
 pub const fn iowr<T>(ty: u8, nr: u8) -> u32 {
-    ioc(drm::_IOC_READ | drm::_IOC_WRITE, ty, nr, size_of::<T>())
+    ioc(drm::IOC_READ | drm::IOC_WRITE, ty, nr, size_of::<T>())
 }
 
 /// The number field of an ioctl command, as `_IOC_NR` reads it.
 #[must_use]
 pub const fn ioc_nr(cmd: u32) -> u32 {
-    (cmd >> drm::_IOC_NRSHIFT) & drm::_IOC_NRMASK
+    (cmd >> drm::IOC_NRSHIFT) & drm::IOC_NRMASK
 }
 
 /// The type field of an ioctl command, as `_IOC_TYPE` reads it.
 #[must_use]
 pub const fn ioc_type(cmd: u32) -> u32 {
-    (cmd >> drm::_IOC_TYPESHIFT) & drm::_IOC_TYPEMASK
+    (cmd >> drm::IOC_TYPESHIFT) & drm::IOC_TYPEMASK
 }
 
 /// The argument size field of an ioctl command, as `_IOC_SIZE` reads it.
 #[must_use]
 pub const fn ioc_size(cmd: u32) -> usize {
-    ((cmd >> drm::_IOC_SIZESHIFT) & drm::_IOC_SIZEMASK) as usize
+    ((cmd >> drm::IOC_SIZESHIFT) & drm::IOC_SIZEMASK) as usize
 }
 
 /// Whether the callee of an ioctl command writes the argument bytes back to the caller, as the
 /// `_IOC_READ` bit of `_IOC_DIR` tells.
 #[must_use]
 pub const fn ioc_returns(cmd: u32) -> bool {
-    (cmd >> drm::_IOC_DIRSHIFT) & drm::_IOC_DIRMASK & drm::_IOC_READ != 0
+    (cmd >> drm::IOC_DIRSHIFT) & drm::IOC_DIRMASK & drm::IOC_READ != 0
 }
 
 /// The command `cmd` with the argument size `size`, or `None` for a size above `_IOC_SIZEMASK`.
@@ -247,9 +247,9 @@ pub const fn ioc_returns(cmd: u32) -> bool {
 pub fn ioc_resized(cmd: u32, size: usize) -> Option<u32> {
     let size = u32::try_from(size)
         .ok()
-        .filter(|size| *size <= drm::_IOC_SIZEMASK)?;
-    let field = drm::_IOC_SIZEMASK << drm::_IOC_SIZESHIFT;
-    Some((cmd & !field) | (size << drm::_IOC_SIZESHIFT))
+        .filter(|size| *size <= drm::IOC_SIZEMASK)?;
+    let field = drm::IOC_SIZEMASK << drm::IOC_SIZESHIFT;
+    Some((cmd & !field) | (size << drm::IOC_SIZESHIFT))
 }
 
 #[cfg(test)]
@@ -454,8 +454,8 @@ mod tests {
         use super::{drm, ioc_resized, ioc_size, iowr};
 
         let prime = iowr::<drm::DrmPrimeHandle>(b'd', 0x2d);
-        let size_field = drm::_IOC_SIZEMASK << drm::_IOC_SIZESHIFT;
-        let largest_size = drm::_IOC_SIZEMASK as usize;
+        let size_field = drm::IOC_SIZEMASK << drm::IOC_SIZESHIFT;
+        let largest_size = drm::IOC_SIZEMASK as usize;
         for size in [0, 100, largest_size] {
             let resized = ioc_resized(prime, size);
             assert_eq!(resized.map(ioc_size), Some(size));
