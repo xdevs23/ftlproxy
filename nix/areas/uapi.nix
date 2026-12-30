@@ -48,16 +48,16 @@ let
     ]) layouts
   );
 
-  # nixpkgs moves linuxHeaders to the series of linux_latest
-  # (pkgs/os-specific/linux/kernel-headers/default.nix, checked on 2026-11-26).
   uapiHeaders =
     let
-      inherit (pkgs.linuxHeaders) version;
-      stable = ftlproxy.kernels.stable.version;
+      inherit (ftlproxy.kernels) stable;
     in
-    assert lib.assertMsg (lib.versions.majorMinor version == lib.versions.majorMinor stable)
-      "ftlproxy: the uAPI headers of nixpkgs are Linux ${version}, but the stable kernel is ${stable}; lock a nixpkgs whose linuxHeaders has the series of its stable kernel";
-    pkgs.linuxHeaders;
+    if lib.versions.majorMinor pkgs.linuxHeaders.version == lib.versions.majorMinor stable.version then
+      pkgs.linuxHeaders
+    else
+      pkgs.makeLinuxHeaders {
+        inherit (stable) src version;
+      };
 
   project = cargo.project "tools/uapi-gen" (
     [ "tools/uapi-gen" ] ++ crates.sources [ "ftlproxy-causes" ]

@@ -22,7 +22,7 @@
     drivers = [ ];
     programs = [ ];
     vulkanIcds = [ "radeon_icd.x86_64.json" ];
-    blender = pkgs.blender-hip;
+    blender = pkgs.pkgsRocm.blender;
     levelZeroDrivers = [ ];
     media.packages = [ ];
     copyingEnvironment = { };

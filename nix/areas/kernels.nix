@@ -3,12 +3,16 @@
 { pkgs, ... }:
 let
   stableKernelPackagesAttribute = "linuxPackages_latest";
+  kernelPackagesAttributes = {
+    stable = stableKernelPackagesAttribute;
+    k7_3 = "linuxPackages_7_3";
+  };
 in
 {
-  kernels.stable = pkgs.${stableKernelPackagesAttribute}.kernel;
+  kernels = builtins.mapAttrs (_: attribute: pkgs.${attribute}.kernel) kernelPackagesAttributes;
 
   lib = {
-    inherit stableKernelPackagesAttribute;
+    inherit stableKernelPackagesAttribute kernelPackagesAttributes;
 
     kdir = kernel: "${kernel.dev}/lib/modules/${kernel.modDirVersion}/build";
   };

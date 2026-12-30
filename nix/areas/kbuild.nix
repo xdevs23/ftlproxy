@@ -154,7 +154,14 @@ let
 
   describeBuildFailure =
     kernel:
-    "ftlproxy: the build of the modules against Linux ${kernel.version} failed. The checks of this flake build them against Linux ${ftlproxy.kernels.stable.version}, ${ftlproxy.lib.stableKernelPackagesAttribute} of the nixpkgs that the flake uses: with another kernel, build them against that one, and with that kernel, report the error above as a defect in ftlproxy";
+    let
+      supported = lib.concatStringsSep ", " (
+        lib.mapAttrsToList (
+          name: attribute: "Linux ${ftlproxy.kernels.${name}.version} (${attribute})"
+        ) ftlproxy.lib.kernelPackagesAttributes
+      );
+    in
+    "ftlproxy: the build of the modules against Linux ${kernel.version} failed. The checks of this flake build them against ${supported} of the nixpkgs that the flake uses: with another kernel, build them against one of those, and with one of those kernels, report the error above as a defect in ftlproxy";
 
   kbuildModule =
     {
